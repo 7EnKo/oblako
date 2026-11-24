@@ -682,6 +682,19 @@
   let ansTries = 0;
   let ansBusy = false;
 
+  /* Свежий ответ, который служба ещё не выложила: ни текста, ни файла. За ним
+     тоже присматриваем — иначе после перезагрузки он остался бы навсегда
+     «Ответ ещё готовится…». Вопрос при этом никуда не отправляем. */
+  function freshEmptyTail() {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.role !== 'ai') continue;
+      if (String(m.text || '').trim() || (m.blocks && m.blocks.length)) return null;
+      return (m.canceled || isGone(m)) ? null : m;
+    }
+    return null;
+  }
+
   /* Возвращаемся к недополученному ответу снова и снова — пока он не
      появится. Никаких «пары попыток»: ответ может выкладываться и через
      минуту, и через пять, поэтому ждём столько, сколько нужно. */
@@ -694,7 +707,7 @@
     const step = () => {
       ansTimer = 0;
       if (currentId !== token) return;
-      if (!pendingAnswers().length) { ansTries = 0; return; }
+      if (!pendingAnswers().length && !freshEmptyTail()) { ansTries = 0; return; }
       /* Ответ ещё не выложен — показываем живой вид и держим «Остановить». */
       if (liveTakeOver(d)) return;
       ansTries++;
@@ -716,7 +729,7 @@
       })).then(() => refreshNewest(d)).catch(() => {}).then(() => {
         ansBusy = false;
         if (currentId !== token) return;
-        if (!pendingAnswers().length) { ansTries = 0; return; }
+        if (!pendingAnswers().length && !freshEmptyTail()) { ansTries = 0; return; }
         ansTimer = setTimeout(step, ansTries < 20 ? 2000 : (ansTries < 60 ? 5000 : 10000));
       });
     };
@@ -925,7 +938,7 @@
         rememberHist(d);
         /* Ответ ещё не пришёл — значит служба выложит его позже.
            Продолжаем за ним присматривать, сколько бы это ни заняло. */
-        if (pendingAnswers().length) watchAnswers(d);
+        if (pendingAnswers().length || freshEmptyTail()) watchAnswers(d);
         return;
       }
       const atBottom = stickBottom;
@@ -2053,6 +2066,10 @@
        с самого начала и до конца, вживую показывая ход рассуждений. */
     const attach = () => {
       if (attached || !d.chatId) return false;
+      /* После перезагрузки к живому потоку не подключаемся: служба в ответ на
+         такую привязку заводит вопрос и ответ заново. Подключаемся только к
+         тому потоку, который начали на этой же странице. */
+      if (!autoOk && !busy && !stream) { dbg('привязка:после перезагрузки не поднимаем'); return false; }
       const cur = messages.filter((x) => x.id === mid)[0];
       if (!cur || !cur.queryId || !cur.messageId) { dbg('привязка:без номеров'); return false; }
       /* По этим номерам привязка уже не удалась — второй раз не ломимся,
@@ -2873,6 +2890,15 @@
       }
     }
     if (!question) { dbg('сторож:выход', 'вопроса нет'); clearInflight(d); return; }
+
+    /* Перезагрузка ничего не перезапускает: вопрос в беседу заново не
+       отправляем и к живому потоку не подключаемся — именно это приводило к
+       тому, что после обновления страницы ответ начинал грузиться снова.
+       Ответ появится сам, когда служба его выложит: за этим присматривает
+       отдельный наблюдатель. */
+    dbg('сторож:после перезагрузки ничего не перезапускаю');
+    restoreDone = d.id;
+    return;
 
     /* Черновик, собранный до перезагрузки: если он есть, показываем его
        сразу, вместо пустых точек, и не стираем — он останется, даже если
