@@ -1231,7 +1231,7 @@
       if (!list.length) { histHasMore = false; return; }
       histPage = page + pages - 1;
       histHasMore = hasMore;
-      const older = list.filter((m) => !messages.some((x) => x.messageId && x.messageId === m.messageId));
+      const older = dropKnown(list);
       if (!older.length) return;
       const fix = captureAnchor(anchorId);
       messages = older.concat(messages);
@@ -1254,13 +1254,28 @@
   }
 
   /* Показываем предыдущую порцию из своего слепка беседы. */
+  /* Оставляем только то, чего в беседе ещё нет. Сверяем и по номеру
+     сообщения, и по самому тексту: служба может хранить несколько копий
+     одного обмена, а показывать одну и ту же строку дважды незачем. */
+  function dropKnown(list) {
+    const ids = new Set();
+    const keys = new Set();
+    messages.forEach((m) => { if (m.messageId) ids.add(m.messageId); const t = String(m.text || '').trim(); if (t.length >= 8) keys.add(sameKey(m)); });
+    return (list || []).filter((m) => {
+      if (m.messageId && ids.has(m.messageId)) return false;
+      const t = String(m.text || '').trim();
+      if (t.length >= 8 && keys.has(sameKey(m))) return false;
+      return true;
+    });
+  }
+
   async function loadOlderLocal(d) {
     const full = d.msgs || [];
     const shown = messages.length;
     const start = Math.max(0, full.length - shown);
     const from = Math.max(0, start - HIST_SIZE * 2);
     if (from >= start) { histHasMore = false; return; }
-    const older = toUi(full.slice(from, start));
+    const older = dropKnown(toUi(full.slice(from, start)));
     if (!older.length) { histHasMore = false; return; }
     histHasMore = from > 0;
     const fix = captureAnchor(messages.length ? messages[0].id : '');
@@ -1275,11 +1290,22 @@
     storeMsgs(d, messages);
   }
 
+  /* Трогал ли читатель беседу сам. Нужно, чтобы подгрузка старых сообщений
+     шла только по его прокрутке, а не сама собой: при обновлении страницы
+     вид на миг оказывается у начала беседы, и автоподгрузка вытаскивала бы
+     наверх старые записи, которых человек заново не просил. */
+  let logUserAt = 0;
+  function markLogUser() { logUserAt = Date.now(); }
+
   function onLogScroll() {
     if (!logEl || demo) return;
     /* Читатель внизу — держимся за низ; отмотал вверх — больше не дёргаем. */
     stickBottom = (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 140;
-    if (logEl.scrollTop <= 24 && histHasMore && !histBusy) loadOlder();
+    if (logEl.scrollTop > 24 || !histHasMore || histBusy) return;
+    /* Без недавнего движения руки считаем этот подскок перерисовкой, а не
+       листанием: старые сообщения за ним не тянем. */
+    if (Date.now() - logUserAt > 1500) return;
+    loadOlder();
   }
 
   async function removeDialog(id, ev) {
@@ -4182,7 +4208,7 @@
       {#if histBusy && messages.length}
         <div class="hist-note">Подгружаем более старые сообщения…</div>
       {/if}
-      <div class="chat-log" bind:this={logEl} on:scroll={onLogScroll} on:click={closeMenus}>
+      <div class="chat-log" bind:this={logEl} on:scroll={onLogScroll} on:click={closeMenus} on:wheel={markLogUser} on:touchstart={markLogUser} on:pointerdown={markLogUser}>
         {#if !messages.length}
           <div class="mini" style="margin:18px auto">Загружаем беседу…</div>
         {/if}
