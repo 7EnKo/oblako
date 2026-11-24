@@ -1,0 +1,1222 @@
+/* ============================================================
+   Слой данных.
+   Мы на том же адресе, что и сам сайт, поэтому все запросы идут
+   по обычным относительным путям и с теми же куками, что у сайта:
+   вход в аккаунт подхватывается сам, пароли нигде не хранятся.
+   ============================================================ */
+
+import { DEMO_FILES, DEMO_QUOTA, DEMO_USER, DEMO_SEARCH } from './demo.js';
+import { parseAnswer, mergeFiles, dedupeGroups, fileGroupsFromEvent } from './aiAttach.js';
+
+let demoToggle = false;
+export function setDemo(v) { demoToggle = !!v; }
+export function isDemo() { return demoToggle; }
+
+const enc = (o) => Object.keys(o)
+  .filter((k) => o[k] !== undefined && o[k] !== null)
+  .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(o[k]))
+  .join('&');
+
+async function call(path, params) {
+  const url = path + (params ? '?' + enc(params) : '');
+  const t0 = Date.now();
+  tlog('запрос к облаку:', url.slice(0, 160));
+  const res = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  if (!res.ok) {
+    tlog('отказ', res.status, 'за', Date.now() - t0, 'мс', url.slice(0, 120));
+    throw new Error('Сервер ответил кодом ' + res.status);
+  }
+  tlog('ответ получен за', Date.now() - t0, 'мс', url.slice(0, 120));
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); }
+  catch (e) { throw new Error('Ответ сервера не разобрать (возможно, нужно войти в аккаунт)'); }
+  return data;
+}
+
+/* ---------- ключ запроса, который сайт вкладывает в страницу ---------- */
+export async function token() {
+  return (await pageKeys()).bdstoken;
+}
+
+/* Внешние адреса файлов и превью отдаём своим путём, чтобы они открывались
+   и без прямого выхода в интернет — так же, как это делает сайт. */
+function b64u(x) { try { return btoa(unescape(encodeURIComponent(String(x)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; } }
+export function tlog(...a) {
+  try { console.log('%c[облако]', 'color:#2b8a3e;font-weight:bold', ...a); } catch (e) { /* тихо */ }
+}
+export function toLocal(u) {
+  const s = String(u || '');
+  if (!/^https?:\/\//i.test(s)) return s;
+  let h = '';
+  try { h = new URL(s, location.href).host; if (h === location.host) return s; } catch (e) { /* необязательно */ }
+  if (/^storage\.googleapis\.com$/i.test(h)) return s.replace(/^https?:\/\/[^/]+/i, '/tbfiles');
+  const via = '/tbview/file?u=' + b64u(s);
+  tlog('внешний адрес файла отдаю через службу:', h, '→', via.slice(0, 70) + '…');
+  return via;
+}
+
+/* ---------- чтение ---------- */
+export async function list(dir, opt = {}) {
+  if (demoToggle) return await demoList(dir, opt);
+  const q = Object.assign({ dir: dir || '/', page: 1, num: 200, order: 'time', desc: 1, showempty: 0, web: 1 }, opt);
+  const data = await call('/api/list', q);
+  if (data && Array.isArray(data.list)) return data.list;
+  if (data && Array.isArray(data.info)) return data.info;   // некоторые разделы отвечают полем info
+  if (data && data.errno === 0) return [];
+  throw new Error(errText(data));
+}
+
+export async function search(key, opt = {}) {
+  if (demoToggle) return DEMO_SEARCH(key);
+  const q = Object.assign({ key, dir: '/', page: 1, num: 200, recursion: 1, web: 1 }, opt);
+  const data = await call('/api/search', q);
+  if (data && Array.isArray(data.list)) return data.list;
+  if (data && Array.isArray(data.info)) return data.info;
+  if (data && data.errno === 0) return [];
+  throw new Error(errText(data));
+}
+
+export async function favorites(opt = {}) {
+  if (demoToggle) return DEMO_FILES['/избранное'] || [];
+  const q = Object.assign({ page: 1, num: 200, order: 'time', desc: 1 }, opt);
+  const data = await call('/api/favor/list', q);
+  if (data && Array.isArray(data.list)) return data.list;
+  if (data && data.errno === 0) return [];
+  throw new Error(errText(data));
+}
+
+export async function quota() {
+  if (demoToggle) return DEMO_QUOTA;
+  const data = await call('/api/quota', { checkexpire: 1, checkfree: 1 });
+  if (!data || data.errno !== 0) throw new Error(errText(data));
+  const used = num(data.used), total = num(data.total);
+  return { used, total, free: total - used };
+}
+
+export async function user() {
+  if (demoToggle) return DEMO_USER;
+  const data = await call('/api/home/info', {});
+  if (data && data.errno === 0) {
+    const d = data.data || data.info || data;
+    return {
+      name: d.name || d.username || d.baidu_name || d.netdisk_name || 'Мой аккаунт',
+      photo: d.photo || d.avatar_url || '',
+      vip: !!(d.vip_name || d.is_vip)
+    };
+  }
+  throw new Error(errText(data));
+}
+
+/* ссылка на скачивание конкретного файла */
+export async function downloadLink(fsId) {
+  if (demoToggle) return '#';
+  const data = await call('/api/filemetas', { dlink: 1, fsids: JSON.stringify([fsId]) });
+  const first = data && data.info && data.info[0];
+  if (first) return first.dlink || first.dlink_url || (first.dlinks && first.dlinks[0] && first.dlinks[0].dlink) || '';
+  throw new Error(errText(data));
+}
+
+/* ---------- служебное ---------- */
+const num = (v) => (typeof v === 'number' ? v : parseInt(v || 0, 10) || 0);
+
+/* Отправка обычной формы — так с сервисом общается и сам сайт. */
+async function postForm(path, data) {
+  const body = new URLSearchParams();
+  Object.keys(data).forEach((k) => {
+    const v = data[k];
+    if (v !== undefined && v !== null) body.append(k, String(v));
+  });
+  const res = await fetch(path, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+    body
+  });
+  const text = await res.text();
+  let out;
+  try { out = JSON.parse(text); } catch (e) { throw new Error('Ответ сервиса не разобрать'); }
+  if (out && out.errno && out.errno !== 0) {
+    const e = new Error(errText(out));
+    e.errno = out.errno;
+    e.errmsg = out.errmsg || '';
+    throw e;
+  }
+  return out;
+}
+
+/* ---------- загрузка файла с устройства в ваше облако ---------- */
+
+/* Файл кладём в ту же папку, куда его кладёт сам сайт. Шлём частями по 4 МБ —
+   так же, как это делает облако при обычной загрузке. */
+const UP_DIR = '/Upload';
+const UP_PART = 4 * 1024 * 1024;
+const UP_MAX = 2 * 1024 * 1024 * 1024;
+const UP_PLACEHOLDER = '5910a591dd8fc18c32a8f3df4fdc1761';
+
+/* Облако подписывает каждый свой запрос ключами со страницы. Без них проверка
+   безопасности отвечает «need verify» и загрузка не проходит. */
+let keysCache = null;
+function decodeOnce(s) { try { return decodeURIComponent(String(s == null ? '' : s)); } catch (e) { return String(s == null ? '' : s); } }
+/* Ключ на странице лежит внутри маленькой функции и закодирован: сперва
+   раскодируем, потом достаём сам ключ — иначе выйдет «need verify». */
+function pickKey(html, name) {
+  const m = html.match(new RegExp('"' + name + '":"([^"]+)"'))
+    || html.match(new RegExp(name + "['\"]?\\s*[:=]\\s*['\"]([^'\"]+)", 'i'));
+  const v = m ? decodeOnce(m[1]) : '';
+  const inner = v.match(/fn\(\s*["']([0-9A-Fa-f]{32,})["']\s*\)/) || v.match(/["']([0-9A-Fa-f]{32,})["']/);
+  if (inner) return inner[1];
+  if (/^[0-9A-Fa-f]{32,}$/.test(v)) return v;
+  const bare = html.match(/[0-9A-Fa-f]{96,}/);
+  return bare ? bare[0] : v;
+}
+async function pageKeys() {
+  if (keysCache) return keysCache;
+  keysCache = { bdstoken: '', jsToken: '', pcftoken: '' };
+  try {
+    for (const page of ['/russian/main', '/main', '/']) {
+      const res = await fetch(page, { credentials: 'same-origin' });
+      if (!res.ok) continue;
+      const html = await res.text();
+      const k = {
+        bdstoken: pickKey(html, 'bdstoken'),
+        jsToken: pickKey(html, 'jsToken'),
+        pcftoken: pickKey(html, 'pcftoken')
+      };
+      if (k.bdstoken || k.jsToken) { keysCache = k; break; }
+    }
+  } catch (e) { /* ключи остаются пустыми */ }
+  return keysCache;
+}
+
+function cookieOf(name) {
+  try {
+    const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+    return m ? decodeURIComponent(m[1]) : '';
+  } catch (e) { return ''; }
+}
+
+/* Общие подписи запроса — те же, что сайт добавляет к каждой отправке. */
+async function keyParams() {
+  const k = await pageKeys();
+  const out = {
+    app_id: 250528, web: 1, channel: 'dubox', clienttype: 0,
+    jsToken: k.jsToken || '', bdstoken: k.bdstoken || ''
+  };
+  const dev = cookieOf('browserid');
+  if (dev) out.devuid = dev;
+  return out;
+}
+
+function upName(name) {
+  let s = String(name || 'файл').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/^\.+/, '').trim();
+  if (!s) s = 'файл';
+  if (s.length > 120) {
+    const d = s.lastIndexOf('.');
+    s = (d > 0 && d > 100) ? s.slice(0, 100) + s.slice(d) : s.slice(0, 120);
+  }
+  return s;
+}
+
+function upFail(o) {
+  const msg = (o && (o.errmsg || o.error_msg || o.message)) || '';
+  const code = o && (o.errno || o.error_code);
+  const need = /need[ _]?verify/i.test(msg) || String(code) === '4000023';
+  const e = new Error(need
+    ? 'Облако просит подтвердить вход — проверка безопасности не пропустила загрузку.'
+    : (msg || ('Файл не принялся (код ' + (code || '?') + ')')));
+  e.errno = code; e.needVerify = need;
+  return e;
+}
+
+/* Небольшие запросы к сервису загрузки: сначала обычной формой, при отказе — телом JSON. */
+async function postApi(path, fields) {
+  const body = new URLSearchParams();
+  Object.keys(fields).forEach((k) => {
+    const v = fields[k];
+    if (v !== undefined && v !== null) body.append(k, format(fields[k]));
+  });
+  let out = null;
+  try {
+    const res = await fetch(path, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      body
+    });
+    out = JSON.parse(await res.text());
+  } catch (e) { out = null; }
+  if (out && (('errno' in out) || ('error_code' in out) || ('fs_id' in out) || ('uploadid' in out))) return out;
+  try {
+    const res2 = await fetch(path, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(fields)
+    });
+    return JSON.parse(await res2.text());
+  } catch (e) {
+    throw new Error('Сервис загрузки ответил неожиданно — попробуйте ещё раз');
+  }
+}
+
+function format(v) {
+  if (v === true) return '1';
+  if (v === false) return '0';
+  return typeof v === 'object' ? JSON.stringify(v) : String(v);
+}
+
+/* Загрузка одного файла: место под файл -> передача частей -> закрепление в облаке. */
+export async function uploadFile(file, onProgress) {
+  const name = upName(file && file.name);
+  const size = (file && file.size) || 0;
+  if (!size) throw new Error('Пустой файл приложить нельзя');
+  if (size > UP_MAX) throw new Error('Файл больше 2 ГБ — такой к вопросу не приложить');
+
+  const sig = await keyParams();
+  const path = UP_DIR + '/' + name;
+  const dir = path.slice(0, path.lastIndexOf('/') + 1);
+  const pre = await postApi('/api/precreate?' + enc(sig), {
+    path: path, size: size, isdir: 0, autoinit: 1, target_path: dir,
+    local_mtime: Math.floor(Date.now() / 1000),
+    block_list: JSON.stringify([UP_PLACEHOLDER]),
+    file_limit_switch_v34: true
+  });
+  if (pre && pre.errno) throw upFail(pre);
+
+  const uploadid = (pre && (pre.uploadid !== undefined ? pre.uploadid : pre.upload_id)) || '';
+  const upSign = (pre && (pre.uploadsign !== undefined ? pre.uploadsign : pre.upload_sign)) || 0;
+  /* Файл уже есть в облаке — забрали мгновенно. */
+  if (pre && Number(pre.return_type) === 1 && (pre.fs_id || pre.file_id)) {
+    if (onProgress) onProgress(100);
+    return { fs_id: String(pre.fs_id || pre.file_id), server_filename: name, size: size, md5: pre.md5 || '' };
+  }
+
+  const parts = Math.max(1, Math.ceil(size / UP_PART));
+  const md5s = [];
+  for (let i = 0; i < parts; i++) {
+    const chunk = file.slice(i * UP_PART, Math.min(size, (i + 1) * UP_PART));
+    const q = enc(Object.assign({}, sig, {
+      method: 'upload', path: path, uploadid: String(uploadid), uploadsign: String(upSign), partseq: i
+    }));
+    const form = new FormData();
+    form.append('file', chunk, name);
+    let part = null;
+    try {
+      const res = await fetch('/rest/2.0/pcs/superfile2?' + q, { method: 'POST', credentials: 'same-origin', body: form });
+      part = JSON.parse(await res.text());
+    } catch (e) { part = null; }
+    if (!part) throw new Error('Часть файла не дошла — попробуйте ещё раз');
+    if (part.error_code || (part.errno && part.errno !== 0)) throw upFail(part);
+    md5s.push(part.md5 || '');
+    if (onProgress) onProgress(Math.round(((i + 1) / parts) * 90));
+  }
+
+  const done = await postApi('/api/create?' + enc(sig), {
+    path: path, size: size, isdir: 0, uploadid: uploadid, target_path: dir,
+    block_list: JSON.stringify(md5s)
+  });
+  if (done && done.errno) throw upFail(done);
+  if (onProgress) onProgress(100);
+  return {
+    fs_id: String((done && (done.fs_id || done.file_id)) || ''),
+    server_filename: name, size: size, md5: (done && done.md5) || ''
+  };
+}
+
+/* ---------- ИИ-агент ---------- */
+
+/* Общие параметры списка бесед — те же, что использует сам сайт. */
+const REC_Q = {
+  app_id: 250528, web: 1, channel: 'dubox', clienttype: 0, lang: 'ru',
+  client: 'web', pass_version: '2.8', clientfrom: 'h5', page_size: 20, cursor: ''
+};
+
+/* Прошлые беседы из аккаунта. */
+export async function recordList() {
+  if (demoToggle) return [];
+  const data = await call('/ai/proxy/record/list', REC_Q);
+  if (data && data.errno && data.errno !== 0) { const e = new Error(aiFriendly(data)); e.errno = data.errno; throw e; }
+  const arr = (data && data.data && data.data.record_list) || [];
+  return arr
+    .map((x) => x.record || x)
+    .filter((r) => r && (r.feature_type === undefined || r.feature_type === 15))
+    .map((r) => ({
+      chatId: String(r.record_id || ''),
+      title: String(r.title || 'Беседа'),
+      at: (r.time || 0) * 1000
+    }))
+    .filter((r) => r.chatId);
+}
+
+/* Переписка одной беседы. Сайт отдаёт её страницами по 20 сообщений,
+   старые подгружаются при прокрутке вверх — повторяем это один в один. */
+export const MSG_PAGE = 20;
+
+export async function messageList(chatId, pageNo, createTime, pageSize) {
+  if (demoToggle) return { name: '', list: [], hasMore: false };
+  const size = pageSize || MSG_PAGE;
+  const data = await call('/ai/proxy/agent/messagelist', {
+    app_id: 250528, web: 1, channel: 'dubox', clienttype: 0, lang: 'ru',
+    client: 'web', pass_version: '2.8', clientfrom: 'h5',
+    client_source: 1, language: 'ru',
+    chat_id: chatId,
+    page_no: pageNo || 1,
+    page_size: size,
+    create_time: createTime || Date.now()
+  });
+  if (data && data.errno && data.errno !== 0) { const e = new Error(aiFriendly(data)); e.errno = data.errno; throw e; }
+  const box = (data && data.data) || {};
+  const raw = box.message_list || [];
+  return {
+    name: (box.chat && box.chat.name) || '',
+    list: raw.map(toHistoryMsg),
+    /* Служба сама говорит, есть ли дальше страницы: по этому признаку
+       видно и конец беседы, когда страница пришла неполной. */
+    hasMore: (box.has_more === undefined || box.has_more === null) ? raw.length >= size : !!box.has_more
+  };
+}
+
+function toHistoryMsg(m) {
+  let extra = {};
+  try { extra = JSON.parse(m.data || '{}'); } catch (e) { extra = {}; }
+  return {
+    role: m.role === 'user' ? 'user' : 'ai',
+    text: String(m.content || ''),
+    kind: m.type,
+    messageId: m.message_id || '',
+    queryId: m.query_id || '',
+    /* Сайт по этим отметкам понимает, что ответ содержит готовый файл. */
+    docModify: !!(m.is_doc_modify || extra.is_doc_modify),
+    meituModify: !!(m.is_meitu_modify || extra.is_meitu_modify),
+    /* Отметка службы «ответ закончен»: есть время — ответ готов, нет — над
+       ним ещё работают (или он так и не начался). */
+    answerTime: Number(m.answer_time || 0),
+    /* Служба помечает отменённый ответ числом 2 (у обычного обмена там 1,
+       и это ровно то же значение у вопроса, который никто не отменял).
+       Остановленную со стороны генерацию (в том числе чужим клиентом)
+       видно по этой отметке: над ответом никто не работает, ждать
+       и оживлять нечего. */
+    canceled: Number(m.is_canceled) === 2,
+    scene: m.message_scene !== undefined ? m.message_scene : extra.message_scene,
+    asset: answerAsset(extra),
+    /* Ответ ещё не выложен: ни текста, ни файла ответа. Показываем это как
+       «готовится» и заглядываем за ним ещё раз — иначе на месте ответа
+       остаётся пустой пузырь. Но только если ответ не отменён: отменённый
+       так и останется пустым, и ждать его бессмысленно. */
+    wait: m.role !== 'user'
+      && Number(m.is_canceled) !== 2
+      && !String(m.content || '').trim()
+      && !String((m.data === undefined || m.data === null) ? '' : m.data).trim(),
+    attachments: attachmentList(extra, m)
+  };
+}
+
+/* Сведения об одном файле: часть полей лежит прямо в сообщении, часть — внутри «file». */
+function oneAttachment(a) {
+  if (!a || typeof a !== 'object') return null;
+  if (a.is_ai_prompt_file) return null;
+  const file = (a.file && typeof a.file === 'object') ? a.file : {};
+  const docId = String(a.doc_id || a.raw_docid || file.doc_id || '');
+  const url = String(a.url || a.pic_urls || file.url || '');
+  if (!docId && !url) return null;
+  return {
+    doc_id: docId,
+    raw_id: String(a.raw_docid || ''),
+    title: String(a.title || a.doc_name || file.title || 'Файл'),
+    content_type: String(a.content_type || a.doc_type || file.content_type || ''),
+    ext: String(a.ext || a.file_type_ext || file.ext || ''),
+    size: a.size || a.doc_size || file.size || 0,
+    duration: a.duration || 0,
+    source: a.source || file.source || 0,
+    mine: !!(a.is_me || a.is_mine || a.is_user || false),
+    url: url
+  };
+}
+
+/* Ваши файлы и файлы ответа — в одном списке, без повторов.
+   Ваши файлы приходят прямо в сообщении, файлы ответа — рядом с текстом; берём оба места. */
+function attachmentList(extra, m) {
+  const box = [];
+  const add = (arr) => {
+    if (!Array.isArray(arr)) return;
+    arr.forEach((a) => { const o = oneAttachment(a); if (o) box.push(o); });
+  };
+  add(m && m.attachments);
+  add(extra && extra.attachments);
+  const seen = {};
+  return box.filter((a) => {
+    const key = a.doc_id || a.raw_id || a.url || a.title;
+    if (!key || seen[key]) return false;
+    seen[key] = true;
+    return true;
+  });
+}
+
+/* Сохранённый ответ лежит отдельным файлом на их хранилище — забираем его тем же адресом, что и страница. */
+function answerAsset(extra) {
+  const raw = (extra && (extra.allURL || extra.all_url)) || '';
+  if (!raw) return '';
+  return String(raw).replace(/^https?:\/\/[^/]+\//, '/tbfiles/');
+}
+
+/* Сохранённый ответ. Он лежит файлом, где каждая строка — кусочек ответа;
+   из строк собираем и текст, и вложения (картинки и файлы). */
+export async function answerParts(asset, fresh) {
+  if (!asset) return { text: '', groups: [], payloads: [] };
+  let url = asset;
+  if (fresh) {
+    /* Просим именно свежую версию файла, а не ту, что уже осела в копии
+       службы или в браузере: ответ дописывается на глазах. */
+    const sep = url.indexOf('?') >= 0 ? '&' : '?';
+    url = url + sep + '__f=' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+  const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+  if (!res.ok) throw new Error('Ответ не открылся');
+  const raw = await res.text();
+  const parsed = parseAnswer(raw);
+  return {
+    text: String(parsed.text || '').replace(/\n{3,}/g, '\n\n').trim(),
+    groups: parsed.groups || [],
+    /* События ответа нужны, чтобы восстановить ленту шагов в переписке. */
+    payloads: parsed.payloads || [],
+    /* Служба отметила конец ответа — файл дописан целиком. */
+    done: !!parsed.done
+  };
+}
+
+/* Сведения о файлах (размер, дата, картинка-превью) — одним запросом на пачку.
+   Один и тот же файл не спрашиваем дважды: держим недолгую память в браузере,
+   чтобы предпросмотр открывался сразу. */
+const detailMemory = new Map();
+const DETAIL_TTL = 10 * 60 * 1000;
+
+export async function fileDetails(docIds, fresh) {
+  const ids = Array.from(new Set((docIds || []).filter(Boolean)));
+  if (!ids.length) return {};
+  const now = Date.now();
+  const known = {};
+  const need = [];
+  ids.forEach((id) => {
+    const hit = detailMemory.get(id);
+    if (!fresh && hit && now - hit.at < DETAIL_TTL) known[id] = hit.info;
+    else need.push(id);
+  });
+  if (!need.length) return known;
+  const map = Object.assign({}, known);
+  /* Спрашиваем пачками — если файлов много, один запрос их не вмещает. */
+  const CHUNK = 20;
+  for (let i = 0; i < need.length; i += CHUNK) {
+    const part = need.slice(i, i + CHUNK);
+    let data = null;
+    /* Одного сбоя достаточно, чтобы часть файлов осталась без сведений,
+       поэтому повторяем запрос пачки один раз. */
+    for (let attempt = 0; attempt < 2 && !data; attempt++) {
+      try {
+        data = await call('/ai/proxy/file/detaillist', { client_source: 1, need_detail: 'true', doc_ids: part.join(',') });
+      } catch (e) { data = null; }
+      if (!data) await new Promise((r) => setTimeout(r, 300));
+    }
+    const items = (data && data.items) || (data && data.data && data.data.items) || [];
+    items.forEach((it) => {
+      if (!it || !it.show_doc_id) return;
+      const first = it.detail && it.detail.page_detail && it.detail.page_detail[0];
+      const info = {
+        size: it.size,
+        ctime: it.ctime,
+        preview: (first && (first.data || first.url)) || '',
+        raw: (first && (first.data || first.url)) || '',
+        detail: it.detail
+      };
+      map[it.show_doc_id] = info;
+      detailMemory.set(it.show_doc_id, { info: info, at: now });
+    });
+  }
+  return map;
+}
+
+/* Дополняем вложения ссылками и размерами — как это делает сам клиент. */
+export async function enrichFiles(groups) {
+  const out = mergeFiles(groups).map((g) => ({
+    media: g.media,
+    files: (g.files || []).map((f) => Object.assign({}, f))
+  }));
+  const missing = await fillDetails(out.map((g) => g.files));
+  /* Ничего не выбрасываем: у чего не нашлось картинки для показа, остаётся
+     в ответе отдельной строкой — с видом файла и кнопкой скачивания. */
+  const res = [];
+  out.forEach((g) => {
+    if (g.media === 'image' || g.media === 'video' || g.media === 'audio') {
+      const shown = g.files.filter((f) => !!(f.url || f.preview));
+      const rest = g.files.filter((f) => !(f.url || f.preview));
+      if (shown.length) res.push({ media: g.media, files: shown });
+      if (rest.length) res.push({ media: 'file', files: rest });
+    } else res.push(g);
+  });
+  const blocks = dedupeGroups(res.filter((g) => g.files.length));
+  /* Если сведения о части файлов не пришли, помечаем сборку неполной:
+     такую не запоминаем и при следующем открытии собираем заново. */
+  blocks.incomplete = missing > 0;
+  return blocks;
+}
+
+/* Дополняем файлы ссылкой на превью и размером — одним запросом на все doc_id. */
+/* Сведения о файлах ответа: спрашиваем только то, чего ещё нет. */
+async function fillDetails(lists, force) {
+  const need = [];
+  lists.forEach((fs) => (fs || []).forEach((f) => { if (f.doc_id && (force || !f.preview || f.size == null)) need.push(f.doc_id); }));
+  if (!need.length) return 0;
+  let map = {};
+  try { map = await fileDetails(need, force); } catch (e) { map = {}; }
+  lists.forEach((fs) => (fs || []).forEach((f) => {
+    const info = f.doc_id ? map[f.doc_id] : null;
+    if (!info) return;
+    if (info.size != null) f.size = info.size;
+    if (info.ctime != null) f.ctime = info.ctime;
+    if (!f.preview && info.preview) f.preview = info.preview;
+    if (info.raw) f.raw = info.raw;
+    if (!f.url) f.url = f.preview || '';
+    f.url = toLocal(f.url);
+    f.preview = toLocal(f.preview);
+  }));
+  return need.filter((id) => !map[id]).length;
+}
+
+/* Вложения, которые вы прикладывали сами: размер и превью тоже подтягиваем. */
+/* Вложения: размер, вид и адрес каждый раз берём у службы заново.
+   Так адрес всегда от того файла, который открываем, даже если в браузере
+   остались старые записи. */
+export async function enrichAttachments(items) {
+  const list = (items || []).map((a) => Object.assign({}, a));
+  await fillDetails([list], true);
+  return list;
+}
+
+/* Все номера одного и того же файла: у файлов из беседы служба знает их
+   несколько, и на один из них может отвечать «file not support», а на
+   другой — отдавать адрес. Поэтому спрашиваем по очереди. */
+export function altIdsOf(f) {
+  const x = f || {};
+  const out = [];
+  [x.doc_id, x.raw_docid, x.raw_id, x.db_doc_id, x.db_docid].forEach((v) => {
+    const s = String(v || '');
+    if (s && out.indexOf(s) < 0) out.push(s);
+  });
+  return out;
+}
+
+/* Ссылка на скачивание одного файла. Номера беседы передаём, когда они есть:
+   по ним служба отдаёт адрес и для тех вложений, что пришли из переписки. */
+export async function fileDownload(o) {
+  const ids = ((o.ids && o.ids.length) ? o.ids : [o.docId]).map((v) => String(v || '')).filter(Boolean);
+  const uniq = [];
+  ids.forEach((v) => { if (uniq.indexOf(v) < 0) uniq.push(v); });
+  let last = null;
+  for (let k = 0; k < uniq.length; k++) {
+    const q = { client_source: 1, doc_id: uniq[k], to_type: o.toType, transfer_path: '/', filename: o.filename || '' };
+    if (o.chatId) q.chat_id = o.chatId;
+    if (o.queryId) q.query_id = o.queryId;
+    let data = null;
+    try { data = await call('/ai/proxy/agent/filedownload', q); } catch (e) { data = null; }
+    if (data && data.dlink) return data.dlink;
+    if (data) last = data;
+  }
+  /* Одному файлу из беседы служба иногда адреса не даёт, а пачкой по той же
+     беседе — даёт. Тогда берём адрес оттуда: файл тот же самый. */
+  if (o.chatId || o.queryId) {
+    try {
+      const links = await filesDownload({ chatId: o.chatId, queryId: o.queryId, docIds: uniq.join(',') });
+      if (links && links[0]) return links[0];
+    } catch (e) { /* ниже объясним ответ службы */ }
+  }
+  throw new Error(downloadError(last));
+}
+
+/* Служба отвечает коротким кодом — переводим его на понятный язык.
+   Так же ведёт себя и сам клиент: при нехватке прав он предлагает подписку. */
+function downloadError(data) {
+  const code = Number((data && (data.errno || data.code || data.error_code)) || 0);
+  if (code === 410001) return 'Служба отдаёт такие файлы только по подписке. Нажмите «Поделиться» — по ссылке файл открывается и часто скачивается без подписки';
+  if (code === 410044) return 'Этот тип файла служба не отдаёт на скачивание';
+  return aiFriendly(data) || 'Скачать не получилось';
+}
+
+/* Открыть доступ к файлу по ссылке и получить эту ссылку.
+   Так делает и сам клиент: сперва включает доступ, потом собирает адрес. */
+export async function fileShare(docId, on) {
+  if (!docId) return false;
+  const res = await fetch('/ai/proxy/agent/share?' + enc({
+    client_source: 1, doc_id: docId, enable_share: on === false ? 'false' : 'true'
+  }), { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  let data = {};
+  try { data = await res.json(); } catch (e) { data = {}; }
+  if (data && data.errno && data.errno !== 0) throw new Error(aiFriendly(data));
+  return true;
+}
+
+/* Номер владельца нужен для адреса ссылки. Берём его со страницы сайта. */
+let ukCache = null;
+export async function userKey() {
+  if (ukCache !== null) return ukCache;
+  ukCache = '';
+  try {
+    for (const page of ['/main', '/']) {
+      const res = await fetch(page, { credentials: 'same-origin' });
+      if (!res.ok) continue;
+      const html = await res.text();
+      const m = html.match(/"uk"\s*:\s*"?(\d+)/);
+      if (m && m[1]) { ukCache = m[1]; break; }
+    }
+  } catch (e) { /* без номера соберём ссылку без него */ }
+  return ukCache;
+}
+
+/* Адрес файла на самом сервисе.
+   Вид вложения задаёт имя параметра — те же правила, что у самого клиента. */
+export async function serviceShareUrl(f) {
+  const src = (f && typeof f === 'object') ? f : { doc_id: f };
+  const docId = String(src.doc_id || '');
+  if (!docId) return '';
+  const uk = await userKey();
+  const q = new URLSearchParams({ pshare: '1' });
+  if (uk) q.set('share_id', uk);
+  const kind = src.shareKind || '';
+  if (kind === 'document') q.set('word_doc_id', docId);
+  else if (kind === 'webpage') q.set('doc_id', docId);
+  else if (kind === 'office') q.set('office_doc_id', docId);
+  else q.set('file_doc_id', docId);
+  q.set('is_intermediate', '1');
+  return location.origin + '/ai/share/agent?' + q.toString();
+}
+
+/* Адрес, по которому файл открывается у нас: своя страница с предпросмотром
+   и скачиванием. Она надёжнее страницы сервиса: та часто отвечает
+   «Сервер перегружен, попробуйте позже». */
+export function shareLink(f) {
+  const src = (f && typeof f === 'object') ? f : { doc_id: f };
+  const docId = String(src.doc_id || '');
+  if (!docId) return '';
+  const q = new URLSearchParams({ doc_id: docId });
+  const name = (src.filename || src.title || src.name || '');
+  if (name) q.set('name', String(name));
+  if (src.size) q.set('size', String(src.size));
+  return location.origin + '/cloud/#/share?' + q.toString();
+}
+
+/* ---------- просмотр содержимого через местного помощника ---------- */
+
+/* Адрес файла на их хранилище (с подписью) — его знает только помощник, наружу не отдаём. */
+function code(u) {
+  return btoa(unescape(encodeURIComponent(u))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+const viewBase = '/tbview';
+
+/* Наш служебный путь — обратно в настоящий внешний адрес. Нужен потому,
+   что для показа и скачивания служба должна получить исходную ссылку,
+   а не её местную замену. */
+export function realUrl(u) {
+  const s = String(u || '');
+  if (s.indexOf('/tbfiles/') === 0) return 'https://storage.googleapis.com/' + s.slice(9);
+  if (s.indexOf('/tbfiles') === 0) return 'https://storage.googleapis.com' + s.slice(8);
+  return s;
+}
+
+/* Посмотреть, что внутри: архив, текст или документ. */
+export function inspectUrl(raw, name) {
+  return viewBase + '/inspect?u=' + code(realUrl(raw)) + '&name=' + encodeURIComponent(name || '');
+}
+
+/* Содержимое одной записи архива или самого файла. */
+export function pieceUrl(raw, name, entry) {
+  return viewBase + '/piece?u=' + code(realUrl(raw)) + '&name=' + encodeURIComponent(name || '') + '&entry=' + encodeURIComponent(entry || '');
+}
+
+/* Байты файла или записи архива — для показа и для скачивания. */
+/* Продолжение текстового файла: следующая порция, начиная с указанного места. */
+export function moreUrl(raw, name, from) {
+  return viewBase + '/more?u=' + code(realUrl(raw)) + '&name=' + encodeURIComponent(name || '') + '&from=' + encodeURIComponent(String(from || 0));
+}
+export function blobUrl(raw, name, entry, dl) {
+  return viewBase + '/file?u=' + code(realUrl(raw)) + '&name=' + encodeURIComponent(name || '') + '&entry=' + encodeURIComponent(entry || '') + (dl ? '&dl=1' : '');
+}
+
+/* Опознавательный номер файла: служба называет его по-разному — у файлов
+   из беседы он может лежать и в raw_docid. Без него не спросить ни адрес,
+   ни ссылку на скачивание, поэтому смотрим все места сразу. */
+export function docIdOf(f) {
+  return String((f && (f.doc_id || f.raw_docid || f.raw_id || f.db_doc_id)) || '');
+}
+
+/* Прямой адрес файла (с подписью службы) — берём из сведений о файле. */
+export async function rawUrlOf(f, ctx) {
+  if (!f) return '';
+  /* У файлов из беседы ссылка часто лежит под другим именем — смотрим все. */
+  if (!f.raw) {
+    const alt = f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src || '';
+    if (alt) f.raw = alt;
+  }
+  if (f.raw) return f.raw;
+  const id = docIdOf(f);
+  if (!id) return '';
+  const c = ctx || {};
+  try {
+    const map = await fileDetails([id]);
+    const info = map[id] || {};
+    f.raw = info.raw || '';
+  } catch (e) { /* оставим пусто */ }
+  /* Сведений о файле не хватило — спрашиваем ссылку на скачивание: по ней
+     файл тоже открывается. Для вложений из беседы передаём её номера и
+     перебираем все номера самого файла. */
+  if (!f.raw) {
+    try {
+      f.raw = await fileDownload({
+        docId: id, ids: altIdsOf(f), toType: (c.toType || ''), filename: (c.filename || ''),
+        chatId: c.chatId || '', queryId: c.queryId || ''
+      });
+    } catch (e) { f.raw = ''; }
+  }
+  /* Вложение из беседы служба беседы часто не отдаёт вовсе («файл не
+     поддерживается»). А сам файл лежит в хранилище, и там на него есть
+     обычная ссылка: спрашиваем её по его хранилищному номеру. */
+  if (!f.raw) {
+    const nums = [f.doc_id, f.raw_docid, f.raw_id, f.db_doc_id, f.db_docid]
+      .map((v) => String(v || '')).filter((v) => /^[0-9a-fA-F]{8,}$/.test(v));
+    for (let k = 0; k < nums.length && !f.raw; k++) {
+      try { f.raw = await downloadLink(nums[k]); } catch (e) { f.raw = ''; }
+    }
+  }
+  return f.raw || '';
+}
+/* Скачать сразу несколько файлов беседы. Общий запрос служба почти всегда
+   отклоняет, поэтому каждый файл спрашиваем по одному — тем же путём, каким
+   скачивается одиночный файл. */
+export async function filesDownload(ids) {
+  const one = String((ids && ids.docIds) || '').split(',').map((v) => v.trim()).filter(Boolean);
+  const links = [];
+  for (let k = 0; k < one.length; k++) {
+    const q = { client_source: 1, doc_id: one[k], transfer_path: '/', filename: '' };
+    if (ids.chatId) q.chat_id = ids.chatId;
+    if (ids.queryId) q.query_id = ids.queryId;
+    try {
+      const got = await call('/ai/proxy/agent/filedownload', q);
+      if (got && got.dlink) links.push(got.dlink);
+    } catch (e) {
+      tlog('адрес файла по одному не вышел:', String(one[k]).slice(0, 12), String((e && e.message) || e));
+    }
+  }
+  if (links.length) return links;
+  /* Общий запрос — запасной путь: вдруг служба его всё-таки примет. */
+  const body = { client_source: '1', chat_id: ids.chatId, query_id: ids.queryId, doc_ids: ids.docIds, transfer_path: '/' };
+  let res;
+  try {
+    res = await fetch('/ai/proxy/agent/filedownloadbatch', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  } catch (e) {
+    tlog('пакетное скачивание недоступно:', String((e && e.message) || e));
+    return [];
+  }
+  if (!res.ok) {
+    tlog('пакетное скачивание служба отклонила:', res.status, '— файлы беру по одному');
+    return [];
+  }
+  const data = await res.json();
+  const files = (data && data.files) || [];
+  return files.filter((f) => f && f.dlink).map((f) => f.dlink);
+}
+
+/* Вопрос агенту. Ответ приходит потоком: служба шлёт события, и в каждом
+   лежит либо кусочек текста, либо готовые файлы. Имя события и сами
+   данные приходят вместе, поэтому кадр разбираем целиком. */
+export function agentStream(opts) {
+  const h = opts || {};
+  if (demoToggle) return { cancel() {} };
+  const ctrl = new AbortController();
+  /* Приложенные к вопросу файлы уходят тем же путём, что и в самом клиенте:
+     массив ссылок на файлы с их номерами. */
+  const atts = (h.attachments || []).map((a) => ({
+    doc_id: String((a && (a.doc_id || a.raw_docid)) || ''),
+    source: (a && a.source !== undefined && a.source !== null) ? a.source : ''
+  })).filter((a) => a.doc_id);
+  const body = {
+    messages: [{ role: 'user', content: h.text, attachments: atts }],
+    is_first: !!h.isFirst,
+    is_rechat: false,
+    chat_id: h.chatId || null,
+    chat_scene: (h.chatScene === undefined || h.chatScene === null) ? 0 : h.chatScene
+  };
+  /* Возвращаемся к уже идущему ответу: служба заново отдаёт накопленный
+     текст и продолжает с того же места. Привязываемся к тому же ответу по
+     его номерам — новое сообщение при этом не заводится. */
+  if (h.resume) {
+    body.is_first = false;
+    if (h.queryId) body.query_id = h.queryId;
+    if (h.messageId) body.id = h.messageId;
+  }
+  let ended = false;
+  let shown = '';                       /* текст, который уже на экране */
+  const takeText = (t, isDelta) => {
+    const s = String(t === null || t === undefined ? '' : t);
+    if (!s) return;
+    if (isDelta !== false) { shown += s; if (h.onText) h.onText(s); return; }
+    /* Целый текст: продолжение показанного дописываем, тот же самый —
+       пропускаем, другой — им и заменяем показанное. */
+    if (s === shown || shown.indexOf(s) === 0) return;
+    if (s.indexOf(shown) === 0) {
+      const add = s.slice(shown.length);
+      shown = s;
+      if (h.onText) h.onText(add);
+      return;
+    }
+    /* Отдельный кусок текста — например, подпись между блоками размышления:
+       дописываем его рядом и ничего уже показанного не затираем. */
+    const piece = (shown ? '\n\n' : '') + s;
+    shown += piece;
+    if (h.onText) h.onText(piece);
+  };
+  const take = (ev) => {
+    if (!ev) return;
+    if (ev.kind === 'meta') { if (h.onMeta) h.onMeta(ev.ids); return; }
+    if (ev.kind === 'step') { if (h.onStep) h.onStep(ev.payload); return; }
+    if (ev.kind === 'text') { takeText(ev.text, ev.delta); return; }
+    if (ev.kind === 'files') { if (ev.groups && ev.groups.length && h.onFiles) h.onFiles(ev.groups); return; }
+    if (ev.kind === 'fail') { ended = true; throw new Error(ev.text || 'Связь с агентом прервалась'); }
+    if (ev.kind === 'end') ended = true;
+  };
+  fetch('/ai/proxy/agent/stream?' + enc({ language: 'ru', client_source: 1, clienttype: 0 }), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: ctrl.signal
+  }).then(async (res) => {
+    if (!res.ok || !res.body) {
+      let msg = '';
+      try { const t = await res.text(); const j = JSON.parse(t); msg = aiFriendly(j); } catch (e) { msg = ''; }
+      throw new Error(msg || ('Сервис ответил кодом ' + res.status));
+    }
+    const rd = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let evName = '';
+    let dataLines = [];
+    const flush = () => {
+      if (!dataLines.length && !evName) return;
+      const frame = parseFrame(dataLines.join('\n'), evName);
+      evName = '';
+      dataLines = [];
+      if (frame) frameEvents(frame).forEach(take);
+    };
+    while (!ended) {
+      const step = await rd.read();
+      if (step.done) break;
+      buf += dec.decode(step.value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      lines.forEach((line0) => {
+        const line = line0.charAt(line0.length - 1) === '\r' ? line0.slice(0, -1) : line0;
+        if (line === '') { flush(); return; }
+        if (line.charAt(0) === ':') return;                 /* пульс связи */
+        const m = /^([a-zA-Z_]+):[ \t]?(.*)$/.exec(line);
+        if (!m) { take({ kind: 'text', text: line, delta: true }); return; }
+        if (m[1] === 'event') evName = m[2].trim();
+        else if (m[1] === 'data') dataLines.push(m[2]);
+      });
+    }
+    flush();
+    if (h.onDone) h.onDone();
+  }).catch((e) => {
+    if (e && e.name === 'AbortError') return;
+    if (h.onFail) h.onFail(e);
+  });
+  return { cancel() { try { ctrl.abort(); } catch (e) {} } };
+}
+
+/* Кадр бывает либо готовым набором, либо просто строкой текста. */
+function parseFrame(raw, evName) {
+  const s = String(raw === null || raw === undefined ? '' : raw).trim();
+  const name = String(evName || '').trim();
+  if (s && (s.charAt(0) === '{' || s.charAt(0) === '[')) {
+    let frame = null;
+    try { frame = JSON.parse(s); } catch (e) { frame = null; }
+    if (frame && typeof frame === 'object') {
+      if (!frame.event && !frame.type && name) frame.event = name;
+      return frame;
+    }
+  }
+  if (s) return { event: name || 'answer_delta', data: s };
+  return name ? { event: name, data: '' } : null;
+}
+
+/* Достаём из кадра кусочки текста и готовые файлы. */
+function frameEvents(frame) {
+  const out = [];
+  if (!frame || typeof frame !== 'object') return out;
+  const name = String(frame.event || frame.type || '').trim() || 'answer_delta';
+  if (name === 'ping') return out;
+  /* Номера беседы и ответа лежат внутри кадра: запоминаем их на каждом
+     событии — по ним можно вернуться к тому же ответу после перезагрузки. */
+  const ids = idsFromFrame(frame);
+  if (ids) out.push({ kind: 'meta', ids: ids });
+  /* Внутри кадра лежит само событие ответа: из него собирается лента шагов. */
+  const step = stepPayload(frame);
+  if (step) out.push({ kind: 'step', payload: step });
+  if (name === 'error') {
+    out.push({ kind: 'fail', text: serviceErrorText(frame) });
+    return out;
+  }
+  if (name === 'answer_delta') {
+    const t = textPiece(frame.data) || textPiece(frame);
+    if (t) out.push({ kind: 'text', text: t, delta: true });
+    return out;
+  }
+  if (name === 'text') {
+    const t = textPiece(frame.data) || textPiece(frame);
+    if (t) out.push({ kind: 'text', text: t, delta: frame.delta === true });
+    return out;
+  }
+  /* Всё прочее: карточки, готовые файлы, служебные пометки. Идём по
+     вложенным наборам и берём оттуда то, что можно показать. */
+  const known = [];
+  const queue = [frame, frame.data];
+  while (queue.length) {
+    const box = queue.shift();
+    if (!box || typeof box !== 'object' || known.indexOf(box) >= 0) continue;
+    known.push(box);
+    ['result', 'data', 'output', 'metadata', 'message'].forEach((k) => {
+      let inner = box[k];
+      if (inner === undefined || inner === null) return;
+      if (typeof inner === 'string') {
+        const s = inner.trim();
+        if (!s || (s.charAt(0) !== '{' && s.charAt(0) !== '[')) return;
+        try { inner = JSON.parse(s); } catch (e) { return; }
+      }
+      if (inner && typeof inner === 'object') queue.push(inner);
+    });
+    if (String(box.type || '') === 'text') {
+      const t = textPiece(box);
+      if (t) out.push({ kind: 'text', text: t, delta: box.delta === true });
+    }
+    fileGroupsFromEvent(box).forEach((g) => out.push({ kind: 'files', groups: [g] }));
+  }
+  if (name === 'done' || name === 'end') out.push({ kind: 'end' });
+  return out;
+}
+
+/* Человеческий текст ошибки из кадра. Служба прячет его в разных обёртках:
+   то строкой, то внутри «result» отдельным набором — достаём фразу, где бы
+   она ни лежала, чтобы показать ровно то, что сказала служба. */
+function serviceErrorText(frame) {
+  const boxes = [];
+  const words = [];
+  const queue = [frame, frame && frame.data];
+  const put = (v) => {
+    const s = String(v === null || v === undefined ? '' : v).trim();
+    if (s && s.length <= 200) words.push(s);
+  };
+  while (queue.length) {
+    const box = queue.shift();
+    if (!box || typeof box !== 'object' || boxes.indexOf(box) >= 0) continue;
+    boxes.push(box);
+    ['show_msg', 'showMsg', 'desc', 'description', 'reason'].forEach((k) => put(box[k]));
+    ['result', 'data', 'error', 'errors', 'message', 'msg', 'detail'].forEach((k) => {
+      let v = box[k];
+      if (v === undefined || v === null) return;
+      if (typeof v === 'number') { put('код ' + v); return; }
+      if (typeof v === 'string') {
+        const s = v.trim();
+        if (!s) return;
+        if (s.charAt(0) === '{' || s.charAt(0) === '[') {
+          try { v = JSON.parse(s); } catch (e) { put(s); return; }
+        } else { put(s); return; }
+      }
+      if (v && typeof v === 'object') queue.push(v);
+    });
+    /* Внутри «error» фраза может лежать под своим именем. */
+    if (box.error && typeof box.error === 'object') {
+      ['message', 'msg', 'text'].forEach((k) => put(box.error[k]));
+    }
+  }
+  const uniq = words.filter((w, i) => words.indexOf(w) === i);
+  return uniq.slice(0, 3).join(' · ').slice(0, 220);
+}
+
+/* Правда о состоянии ответа — по данным самой службы, а не по догадкам.
+   Строка ответа появляется сразу после вопроса: нет отметки «ответ готов» —
+   служба ещё работает; отметка есть — ответ закончен; строки вовсе нет —
+   вопрос не принят. Тот же приём используют и сторонние наблюдатели. */
+export async function agentAnswerState(chatId) {
+  if (demoToggle || !chatId) return { ok: false };
+  try {
+    const page = await messageList(chatId, 1, Date.now(), 6);
+    const list = page.list || [];
+    const last = list[list.length - 1] || null;
+    let lastAi = null;
+    let lastUser = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (!lastAi && m.role === 'ai') lastAi = m;
+      if (!lastUser && m.role === 'user') lastUser = m;
+      if (lastAi && lastUser) break;
+    }
+    const created = !!(last && last.role === 'ai');
+    /* Ответ могли остановить — тогда над ним никто не работает. */
+    const canceled = !!(lastAi && lastAi.canceled);
+    return {
+      ok: true,
+      name: page.name || '',
+      created: created,
+      canceled: canceled,
+      running: !!(created && lastAi && !lastAi.answerTime && !canceled),
+      done: !!(lastAi && lastAi.answerTime > 0 && !canceled),
+      question: (lastUser && String(lastUser.text || '').trim()) || '',
+      asset: (lastAi && lastAi.asset) || null,
+      queryId: (lastAi && lastAi.queryId) || '',
+      messageId: (lastAi && lastAi.messageId) || ''
+    };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'сбой связи' };
+  }
+}
+
+/* Беседа, в которой лежит наш вопрос. Нужна, когда поток оборвался раньше,
+   чем служба успела назвать номер беседы: ищем её по списку бесед аккаунта. */
+export async function findChatByQuestion(question, tries) {
+  if (demoToggle) return null;
+  const clean = (t) => String(t === null || t === undefined ? '' : t).replace(/\s+/g, ' ').trim().slice(0, 120);
+  const want = clean(question);
+  if (!want) return null;
+  let list = [];
+  try { list = await recordList(); } catch (e) { return null; }
+  const picks = list.slice(0, Math.max(1, tries || 4));
+  for (const c of picks) {
+    try {
+      const st = await agentAnswerState(c.chatId);
+      if (st && st.ok && clean(st.question) === want) return { chatId: c.chatId, state: st };
+    } catch (e) { /* смотрим следующую беседу */ }
+  }
+  return null;
+}
+
+/* Внутреннее событие ответа (что именно прислала служба в этом кадре). */
+function stepPayload(frame) {
+  if (!frame || typeof frame !== 'object') return null;
+  const d = frame.data;
+  if (!d || typeof d !== 'object') return null;
+  let r = d.result;
+  if (typeof r === 'string') {
+    const s = r.trim();
+    if (!s || s.charAt(0) !== '{') return null;
+    try { r = JSON.parse(s); } catch (e) { return null; }
+  }
+  if (!r || typeof r !== 'object' || typeof r.type !== 'string') return null;
+  return r;
+}
+
+/* Номера беседы, вопроса и сообщения. В кадре они спрятаны внутри
+   вложенных наборов, поэтому обходим их и достаём то, что нужно. */
+function idsFromFrame(frame) {
+  if (!frame || typeof frame !== 'object') return null;
+  const got = {};
+  const seen = [];
+  const queue = [frame];
+  while (queue.length) {
+    const box = queue.shift();
+    if (!box || typeof box !== 'object' || seen.indexOf(box) >= 0) continue;
+    seen.push(box);
+    ['echat_id', 'chat_id', 'equery_id', 'query_id', 'message_id'].forEach((k) => {
+      const v = box[k];
+      if (v !== undefined && v !== null && v !== '' && got[k] === undefined) got[k] = v;
+    });
+    ['result', 'data', 'output', 'metadata', 'message'].forEach((k) => {
+      let inner = box[k];
+      if (inner === undefined || inner === null) return;
+      if (typeof inner === 'string') {
+        const s = inner.trim();
+        if (!s || (s.charAt(0) !== '{' && s.charAt(0) !== '[')) return;
+        try { inner = JSON.parse(s); } catch (e) { return; }
+      }
+      if (inner && typeof inner === 'object') queue.push(inner);
+    });
+  }
+  const ids = {
+    chatId: got.echat_id || got.chat_id || '',
+    queryId: got.equery_id || got.query_id || '',
+    messageId: got.message_id || ''
+  };
+  if (!ids.chatId && !ids.queryId && !ids.messageId) return null;
+  return ids;
+}
+
+/* Текст из набора: у разных событий он лежит под разными именами. */
+function textPiece(x) {
+  if (x === null || x === undefined) return '';
+  if (typeof x === 'string') return x;
+  if (typeof x !== 'object') return '';
+  const keys = ['text', 'delta', 'content', 'answer', 'message'];
+  for (let i = 0; i < keys.length; i++) {
+    const v = x[keys[i]];
+    if (typeof v === 'string' && v) return v;
+  }
+  return '';
+}
+
+/* Остановить ответ. */
+export async function aiStop(o) {
+  if (demoToggle) return true;
+  const ids = o || {};
+  try {
+    await fetch('/ai/proxy/agent/querycancel?' + enc({ client_source: 1 }), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_source: 1, chat_id: ids.chatId, query_id: ids.queryId, message_id: ids.messageId })
+    });
+  } catch (e) { /* не критично: ответ всё равно останавливаем у себя */ }
+  return true;
+}
+
+/* Удалить беседу. */
+export async function aiDelete(chatId) {
+  if (demoToggle || !chatId) return true;
+  try {
+    await fetch('/ai/proxy/agent/chatdel?' + enc({ client_source: 1 }), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_source: 1, chat_id: chatId })
+    });
+  } catch (e) { /* оставим как есть */ }
+  return true;
+}
+
+function aiFriendly(e) {
+  if (e && e.errno === 2) return 'Для диалога с ИИ-агентом нужен вход в аккаунт. Войдите и вернитесь на эту страницу.';
+  if (e && e.message) return e.message;
+  return 'Чат сейчас недоступен';
+}
+
+function errText(data) {
+  if (!data) return 'Пустой ответ сервера';
+  if (data.errno === -6 || data.errcode === -6) return 'Чтобы увидеть свои файлы, войдите в аккаунт — кнопка «Войти» справа сверху.';
+  if (typeof data.errno === 'number' && data.errno !== 0) {
+    return 'Сервер вернул ошибку ' + data.errno + (data.errmsg ? ' (' + data.errmsg + ')' : '');
+  }
+  return 'Неожиданный ответ сервера';
+}
+
+async function demoList(dir, opt) {
+  await new Promise((r) => setTimeout(r, 180));   // лёгкая задержка, как у настоящего запроса
+  const key = dir || '/';
+  const items = DEMO_FILES[key];
+  if (!items) return [];
+  const list = items.slice();
+  const order = (opt && opt.order) || 'time';
+  const desc = (opt && opt.desc) === 0 ? 1 : -1;   // 1 = по убыванию у сайта, значит -1 у нас
+  if (order === 'name') list.sort((a, b) => a.server_filename.localeCompare(b.server_filename) * desc);
+  else if (order === 'size') list.sort((a, b) => (a.size - b.size) * -desc);
+  else list.sort((a, b) => (a.server_ctime - b.server_ctime) * -desc);
+  return list;
+}
