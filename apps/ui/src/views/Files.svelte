@@ -66,7 +66,9 @@
     if (demo) { notice = 'В предпросмотре скачивание отключено — здесь только вид интерфейса.'; return; }
     try {
       const link = await api.downloadLink(item.fs_id);
-      if (link && link !== '#') window.location.href = link;
+      /* Скачивание ведём своей стороной: адрес службы наружу не отдаём. */
+      const via = link && link !== '#' ? api.blobUrl(link, item.server_filename || '', '', true) : '';
+      if (via) window.location.href = via;
       else notice = 'Ссылку на файл получить не удалось.';
     } catch (e) {
       notice = e && e.message ? e.message : 'Не удалось начать скачивание.';
@@ -135,7 +137,7 @@
       <div class="tile" class:on={isPicked(item)}>
         <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
           {#if item.thumbs && item.thumbs.url1 && !item.isdir}
-            <img src={item.thumbs.url1} alt={item.server_filename} loading="lazy" />
+            <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy" />
           {:else}
             <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
               {item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 4).toUpperCase() : 'ФАЙЛ')}

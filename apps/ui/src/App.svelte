@@ -75,7 +75,8 @@
 
   function openLogin() {
     acctOpen = false;
-    window.open('https://www.terabox.best/main', '_blank', 'noopener');
+    /* Вход открываем своей страницей: наружу браузер не уводим. */
+    window.open('/main', '_blank', 'noopener');
   }
 
   const demoFolders = ['Видео', 'Фото', 'Документы', 'Музыка', 'Архивы'];
@@ -292,9 +293,9 @@
       {/if}
 
       {#if route.name === 'files'}
-        <Files {demo} dir={route.arg} on:navigate={openDir} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
+        <Files {demo} dir={route.arg} on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {:else if route.name === 'favorites'}
-        <Files {demo} favorites dir="/избранное" on:navigate={openDir} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
+        <Files {demo} favorites dir="/избранное" on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {:else if route.name === 'search'}
         <Search key={route.arg} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {:else if route.name === 'ai'}
@@ -302,7 +303,7 @@
       {:else if route.name === 'share'}
         <Share arg={route.arg} />
       {:else}
-        <Files {demo} dir="/" on:navigate={openDir} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
+        <Files {demo} dir="/" on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {/if}
     </div>
   </div>

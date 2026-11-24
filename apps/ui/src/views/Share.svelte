@@ -43,7 +43,7 @@
   let entries = [];
   let tab = '';
   let tabText = '';
-  let direct = false;   // помощник не отдал файл — берём адрес службы
+  let direct = false;   // (не используется: к службе напрямую не обращаемся)
   let next = null;      // с какого места продолжать большой текст
   let total = 0;        // сколько всего в файле
   let moreBusy = false;
@@ -51,7 +51,7 @@
   $: kind = kindOf(name);
   $: ext = extName(name);
   $: helper = raw ? api.blobUrl(raw, name, '', false) : '';
-  $: src = raw ? (direct ? raw : helper) : '';
+  $: src = raw ? helper : '';   // всегда через нашу сторону, без адресов службы
   $: dl = raw ? api.blobUrl(raw, name, '', true) : '';
   $: kindLabel = ({ image: 'изображение', video: 'видео', audio: 'звук', pdf: 'документ PDF',
                     text: 'текстовый файл', archive: 'архив', other: 'файл' })[kind];
@@ -151,10 +151,9 @@
     window.open(api.blobUrl(raw, name, nm, true), '_blank', 'noopener');
   }
 
-  /* Если файл не открылся с нашей стороны — пробуем адрес службы,
-     а если и он не подошёл, просто предлагаем скачать. */
+  /* Если файл не открылся с нашей стороны — адреса службы не берём
+     (они не работают и тянут браузер в сторону), просто предлагаем скачать. */
   function mediaErr() {
-    if (raw && !direct && kind === 'image') { direct = true; return; }
     note = 'Этот файл не открывается в браузере — скачайте его кнопкой «Скачать».';
   }
 </script>
@@ -169,7 +168,7 @@
       </div>
       <div class="share-actions">
         {#if dl}<a class="btn primary" href={dl} download={name || true}>Скачать</a>{/if}
-        {#if site}<a class="btn" href={site} target="_blank" rel="noreferrer">Открыть на сайте сервиса</a>{/if}
+        {#if site}<a class="btn" href={site} target="_blank" rel="noreferrer">Открыть отдельной страницей</a>{/if}
         <a class="btn" href="/cloud/#/files/">Мои файлы</a>
       </div>
     </div>

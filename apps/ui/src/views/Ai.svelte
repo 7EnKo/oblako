@@ -3014,6 +3014,7 @@
 
   /* ---------- просмотр вложений: панель справа ---------- */
   let pv = null;        // { kind: 'image'|'video'|'audio'|'file', items: [], index: 0 }
+  let badImg = {};      // снимки, которые наша сторона не смогла отдать, — показываем значок
   let pvOpen = false;   // панель показана
   let pvText = '';      // текст файла или выбранной записи архива
   let pvNote = '';      // пояснение, если посмотреть нельзя
@@ -3130,7 +3131,7 @@
      которые помощник разобрать не смог, а служба адрес всё-таки дала. */
   async function localText(raw, name) {
     if (!raw) return null;
-    const tries = [api.toLocal(raw), raw];
+    const tries = [api.toLocal(raw)];
     for (let i = 0; i < tries.length; i++) {
       const u = tries[i];
       if (!u || (i > 0 && u === tries[0])) continue;
@@ -3152,7 +3153,7 @@
     const cur = pv.cur || pv.items[pv.index];
     if (!cur) return;
     const token = pv;
-    const direct = cur.preview || cur.url || '';
+    const direct = api.toLocal(cur.preview || cur.url || '');
     const name = nameOfFile(cur);
     /* Картинку показываем сразу тем небольшим снимком, который отдаёт служба, —
        так же, как это делает сам клиент. Полный файл тянем только если снимка нет. */
@@ -3173,7 +3174,7 @@
     const stage = pv.stage || 0;
     if (stage >= 3) return;                      /* дальше пробовать нечего */
     const cur = pv.cur || pv.items[pv.index] || {};
-    const direct = cur.preview || cur.url || '';
+    const direct = api.toLocal(cur.preview || cur.url || '');
     const name = nameOfFile(cur);
     const token = pv;
     if (stage === 0) {
@@ -4351,7 +4352,7 @@
                         <div class="video-list">
                           {#each b.files as f, vi}
                             <div class="video-item">
-                              <video class="chat-video" src={f.raw || f.url || ''} poster={f.preview || f.url || ''} controls preload="metadata" playsinline></video>
+                              <video class="chat-video" src={api.toLocal(f.raw || f.url || '')} poster={api.toLocal(f.preview || f.url || '')} controls preload="metadata" playsinline></video>
                               <div class="video-foot">
                                 <div class="file-info">
                                   <div class="file-main">
@@ -4378,7 +4379,11 @@
                         <div class="image-grid {(b.files.length >= 1 && b.files.length <= 3) ? 'grid-col-3' : 'grid-col-4'}">
                           {#each b.files as f, fi}
                             <div class="image-thumbnail" role="button" tabindex="0" title={f.filename || 'Открыть'} on:click={() => openPreview(b.media, b.files, fi, { queryId: m.queryId })} on:keydown={(e) => e.key === 'Enter' && openPreview(b.media, b.files, fi, { queryId: m.queryId })}>
-                              <img class="image-thumbnail__img" src={f.url || f.preview} alt={f.filename || 'Вложение'} loading="lazy" />
+                              {#if badImg[f.doc_id || f.filename || fi]}
+                                <div class="image-thumbnail__img img-fallback">{(extOf(f) || 'файл').toUpperCase().slice(0, 4)}</div>
+                              {:else}
+                                <img class="image-thumbnail__img" src={api.toLocal(f.url || f.preview || '')} alt={f.filename || 'Вложение'} loading="lazy" on:error={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
+                              {/if}
                               <div class="tool-bar">
                               <span class="tool-bar-btn" role="button" tabindex="0" title="Поделиться" on:click|stopPropagation={() => share(f)} on:keydown|stopPropagation={(e) => e.key === 'Enter' && share(f)}>
                                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
@@ -4415,7 +4420,7 @@
                                 </button>
                                 </div>
                               </div>
-                              <audio class="chat-audio" src={f.raw || f.url || ''} controls preload="metadata"></audio>
+                              <audio class="chat-audio" src={api.toLocal(f.raw || f.url || '')} controls preload="metadata"></audio>
                             </div>
                           {/each}
                         </div>
