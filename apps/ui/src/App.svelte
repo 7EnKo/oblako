@@ -133,7 +133,7 @@
 </script>
 
 <svelte:head>
-  <title>Моё облако</title>
+  <title>Моё облако · сборка 95</title>
   <meta name="color-scheme" content="dark" />
 </svelte:head>
 
