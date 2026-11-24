@@ -465,13 +465,18 @@
     /* Каждое показанное сообщение достаётся только одному новому: иначе два
        пузыря получали один и тот же ключ, и один из них пропадал с экрана. */
     const used = new Set();
+    /* Номер последнего ответа в списке. Всё, что раньше него, уже не «в пути»:
+       служба успела ответить на следующее сообщение, а пустое место так и
+       осталось пустым. Такие показываем спокойно, без бесконечных точек. */
+    let lastAiIdx = -1;
+    (list || []).forEach((raw, i) => { if (raw && raw.role !== 'user') lastAiIdx = i; });
     src.forEach((m) => {
       if (m.messageId && !byNum[m.messageId]) byNum[m.messageId] = m;
       const k = sameKey(m);
       if (!byText[k]) byText[k] = [];
       byText[k].push(m);
     });
-    const out = (list || []).map((raw) => {
+    const out = (list || []).map((raw, idx) => {
       const m = raw || {};
       /* Это уже готовое сообщение с экрана — показываем как есть. */
       if (typeof m.id === 'string' && m.id && typeof m.status === 'string') { used.add(m); return m; }
@@ -498,7 +503,7 @@
          после перезагрузки. */
       const isCanceled = !!m.canceled;
       const over = isCanceled || !!m.over || Number(m.answerTime || 0) > 0;
-      const gone = isGone(m);
+      const gone = isGone(m) || (idx < lastAiIdx && !hasAny);
       if (isCanceled && !hasAny) status = 'stopped';
       else if (hasAny) status = 'done';
       else if (gone) status = 'gone';
