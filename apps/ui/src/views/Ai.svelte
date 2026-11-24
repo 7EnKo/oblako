@@ -690,7 +690,7 @@
       const m = messages[i];
       if (!m || m.role !== 'ai') continue;
       if (String(m.text || '').trim() || (m.blocks && m.blocks.length)) return null;
-      return (m.canceled || isGone(m)) ? null : m;
+      return m.canceled ? null : m;
     }
     return null;
   }
@@ -1053,6 +1053,10 @@
      его ещё раз и продолжает с того же места. */
   function liveTakeOver(d) {
     if (demo || !d || !d.chatId) return false;
+    /* После перезагрузки живой вид не надеваем: он включал кнопку «Остановить»,
+       писал «Ошибка генерации» и красную отметку там, где ответ уже закончен.
+       Живой вид — только для ответа, который мы начали на этой же странице. */
+    if (!autoOk) { dbg('живой вид:после перезагрузки не беру'); return false; }
     if (busy || stream) return false;        /* ответ уже ведётся живьём */
     if (watchNow.on || finishTimer) return false;   /* присмотр уже идёт */
     const m = pendingTail();
@@ -1078,6 +1082,8 @@
 
   function watchTail(d, force) {
     if (!d || !d.chatId || busy) return;
+    /* Присмотр с живым видом — только для ответа этой же страницы. */
+    if (!autoOk) { dbg('присмотр:после перезагрузки не поднимаю'); return; }
     if (!waitingTail()) return;
     if (force) { clearTimeout(recheckTimer); recheckTimer = 0; recheckId = ''; }
     /* Ответ ещё пишется, а у нас только надпись «готовится»? Показываем
@@ -1117,6 +1123,9 @@
      он появится сам, без перезагрузки страницы. */
   function recheck(d) {
     if (!d || !d.chatId || recheckTimer) return;
+    /* После перезагрузки ничего не досматриваем и не помечаем сбоем:
+       ответ доберётся сам, когда служба его выложит. */
+    if (!autoOk) { dbg('присмотр:после перезагрузки не поднимаю'); return; }
     const token = d.id;
     if (recheckId !== token) { recheckId = token; recheckTries = 0; }
     const step = () => {
