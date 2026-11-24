@@ -1,0 +1,13 @@
+# секреты и рабочие данные — только на сервере, в репозиторий не попадают
+tb-accounts.json
+*.htpasswd*
+*.cookies
+cookies*.txt
+*.key
+*.pem
+*.env
+# резервные копии скриптов и конфигов
+*.prev-*
+*.bak*
+__pycache__/
+*.pyc

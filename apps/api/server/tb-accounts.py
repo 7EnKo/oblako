@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Учёт нескольких аккаунтов для зеркала.
+
+Держит наборы печенек в одном файле, собирает из них карту для nginx и
+показывает список странице. nginx по выбранному номеру подставляет нужный
+набор печенек в запросы к хранилищу, поэтому переключение аккаунта не
+требует входа заново.
+
+Запуск: tb-accounts.py serve | list | add | remove | rename | active | sync
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
+
+STORE = '/etc/nginx/tb-accounts.json'
+MAP = '/etc/nginx/conf.d/tb-accounts.conf'
+LOCKDIR = '/etc/nginx/tb-accounts.lock'
+PORT = 8792
+NAME_RE = re.compile(r'^[A-Za-z0-9_.\-]+$')
+BAD = set('"\\$;\n\r\x00')
+LOCK = threading.Lock()
+
+
+# ---------- хранилище ----------
+
+def load():
+    try:
+        with open(STORE, encoding='utf-8') as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    accs = d.get('accounts')
+    if not isinstance(accs, list):
+        accs = []
+    d = {'accounts': accs, 'active': str(d.get('active') or '')}
+    return d
+
+
+def save(d):
+    tmp = STORE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STORE)
+
+
+# ---------- разбор печенек ----------
+
+def clean_cookie(raw):
+    """Из присланной строки оставляем только безопасные пары.
+
+    Значения со знаками, которые ломают настройку nginx (кавычки, доллар,
+    точка с запятой), отбрасываем — это служебные счётчики, для доступа к
+    хранилищу они не нужны.
+    """
+    out = []
+    seen = set()
+    for chunk in str(raw or '').split(';'):
+        chunk = chunk.strip()
+        if not chunk or '=' not in chunk:
+            continue
+        name, val = chunk.split('=', 1)
+        name = name.strip()
+        val = val.strip()
+        if not name or not NAME_RE.match(name) or name in seen:
+            continue
+        if any(c in BAD for c in val):
+            continue
+        seen.add(name)
+        out.append(name + '=' + val)
+    return '; '.join(out)
+
+
+def cookie_names(raw):
+    names = []
+    for chunk in str(raw or '').split(';'):
+        if '=' in chunk:
+            names.append(chunk.split('=', 1)[0].strip())
+    return [n for n in names if n]
+
+
+# ---------- имя аккаунта ----------
+
+def fetch_name(cookies):
+    """Спрашиваем у хранилища, как называется аккаунт. Необязательно:
+    если не получилось — останется подпись, заданная вручную."""
+    if not cookies:
+        return ''
+    q = ('https://www.terabox.best/api/home/info?app_id=250528&web=1&channel=dubox'
+         '&clienttype=0&client=web&lang=ru&clientfrom=h5&client_source=1&need_quota=1')
+    try:
+        req = Request(q, headers={
+            'Cookie': cookies,
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Accept': 'application/json, text/plain, */*',
+            'Referer': 'https://www.terabox.best/main',
+            'Origin': 'https://www.terabox.best',
+        })
+        with urlopen(req, timeout=12) as r:
+            data = json.loads(r.read().decode('utf-8', 'ignore'))
+    except Exception:
+        return ''
+
+    def walk(o):
+        if isinstance(o, dict):
+            for key in ('name', 'username', 'netdisk_name', 'baidu_name'):
+                v = o.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            for v in o.values():
+                got = walk(v)
+                if got:
+                    return got
+        elif isinstance(o, list):
+            for v in o:
+                got = walk(v)
+                if got:
+                    return got
+        return ''
+
+    name = walk(data)
+    return name[:60]
+
+
+def set_cookie(acc_id, cookie):
+    """Обновляем набор печенек у уже заведённого аккаунта."""
+    cookies = clean_cookie(cookie)
+    if not cookies:
+        return False, 'не нашлось ни одной подходящей печеньки'
+    d = load()
+    accs = d.get('accounts') or []
+    if not accs:
+        return add('Основной', cookie, make_active=True)
+    want = str(acc_id or '').strip()
+    if want in ('', 'active'):
+        want = str(d.get('active') or '')
+    for a in accs:
+        if str(a.get('id')) == want:
+            a['cookies'] = cookies
+            a['name'] = fetch_name(cookies) or a.get('name') or ''
+            save(d)
+            return True, ''
+    a = accs[0]
+    a['cookies'] = cookies
+    a['name'] = fetch_name(cookies) or a.get('name') or ''
+    save(d)
+    return True, ''
+
+
+# ---------- карта для nginx ----------
+
+def build_map(d):
+    accs = [a for a in d.get('accounts') or [] if a]
+    if not accs:
+        return '# аккаунтов пока нет\n'
+    active = str(d.get('active') or '')
+    first = None
+    for a in accs:
+        if str(a.get('id')) == active:
+            first = a
+            break
+    if first is None:
+        first = accs[0]
+    lines = [
+        '# Список аккаунтов для nginx. Файл собирает служба учёта — правки затрутся.',
+        'map $cookie_tb_acc $tb_account_cookie {',
+        '    default "%s";' % str(first.get('cookies') or ''),
+    ]
+    for a in accs:
+        if a is first:
+            continue
+        lines.append('    "%s" "%s";' % (str(a.get('id')), str(a.get('cookies') or '')))
+    lines.append('}')
+    return '\n'.join(lines) + '\n'
+
+
+def sync(d=None):
+    """Пересобираем карту и, если она изменилась, проверяем и перечитываем nginx."""
+    d = d if d is not None else load()
+    text = build_map(d)
+    old = ''
+    try:
+        with open(MAP, encoding='utf-8') as f:
+            old = f.read()
+    except Exception:
+        old = ''
+    if text == old:
+        return True, ''
+    tmp = MAP + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.replace(tmp, MAP)
+    check = subprocess.run(['nginx', '-t'], capture_output=True, text=True)
+    if check.returncode != 0:
+        with open(MAP, 'w', encoding='utf-8') as f:
+            f.write(old)
+        return False, (check.stderr or '').strip()[-400:]
+    subprocess.run(['systemctl', 'reload', 'nginx'], capture_output=True)
+    return True, ''
+
+
+# ---------- действия ----------
+
+def public_list(d=None):
+    d = d if d is not None else load()
+    items = []
+    for a in d.get('accounts') or []:
+        items.append({
+            'id': str(a.get('id')),
+            'label': str(a.get('label') or ''),
+            'name': str(a.get('name') or ''),
+            'cookies': len(cookie_names(a.get('cookies'))),
+        })
+    return {'ok': True, 'accounts': items, 'active': str(d.get('active') or '')}
+
+
+def new_id(d):
+    used = set()
+    for a in d.get('accounts') or []:
+        used.add(str(a.get('id')))
+    n = 1
+    while str(n) in used:
+        n += 1
+    return str(n)
+
+
+def add(label, cookie, make_active=False, name=None):
+    cookies = clean_cookie(cookie)
+    if not cookies:
+        return False, 'не нашлось ни одной подходящей печеньки'
+    d = load()
+    d['accounts'].append({
+        'id': new_id(d),
+        'label': (str(label or '').strip() or 'Аккаунт')[:40],
+        'name': str(name or '')[:60],
+        'cookies': cookies,
+        'at': int(__import__('time').time()),
+    })
+    if make_active or not d.get('active'):
+        d['active'] = d['accounts'][-1]['id']
+    save(d)
+    return True, ''
+
+
+def remove(acc_id):
+    d = load()
+    accs = [a for a in d.get('accounts') or [] if str(a.get('id')) != str(acc_id)]
+    if len(accs) == len(d.get('accounts') or []):
+        return False, 'такого аккаунта нет'
+    d['accounts'] = accs
+    if str(d.get('active')) == str(acc_id):
+        d['active'] = str(accs[0]['id']) if accs else ''
+    save(d)
+    return True, ''
+
+
+def set_active(acc_id):
+    d = load()
+    for a in d.get('accounts') or []:
+        if str(a.get('id')) == str(acc_id):
+            d['active'] = str(acc_id)
+            save(d)
+            return True, ''
+    return False, 'такого аккаунта нет'
+
+
+def rename(acc_id, label):
+    d = load()
+    for a in d.get('accounts') or []:
+        if str(a.get('id')) == str(acc_id):
+            a['label'] = (str(label or '').strip() or a.get('label') or 'Аккаунт')[:40]
+            save(d)
+            return True, ''
+    return False, 'такого аккаунта нет'
+
+
+def find_cookie(acc_id):
+    d = load()
+    for a in d.get('accounts') or []:
+        if str(a.get('id')) == str(acc_id):
+            return str(a.get('cookies') or '')
+    return ''
+
+
+def refresh_names():
+    d = load()
+    changed = False
+    for a in d.get('accounts') or []:
+        name = fetch_name(a.get('cookies'))
+        if name and name != a.get('name'):
+            a['name'] = name
+            changed = True
+    if changed:
+        save(d)
+    return changed
+
+
+# ---------- служба ----------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'tb-accounts/1'
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _body(self):
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+        except Exception:
+            n = 0
+        raw = self.rfile.read(n) if n > 0 else b''
+        try:
+            return json.loads(raw.decode('utf-8', 'ignore') or '{}')
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        path = self.path.split('?')[0].rstrip('/')
+        if path in ('', '/list'):
+            with LOCK:
+                threading.Thread(target=refresh_names, daemon=True).start()
+                self._send(200, public_list())
+        elif path == '/health':
+            self._send(200, {'ok': True})
+        else:
+            self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
+
+    def do_POST(self):
+        path = self.path.split('?')[0].rstrip('/')
+        data = self._body()
+        with LOCK:
+            if path == '/add':
+                ok, err = add(data.get('label'), data.get('cookie'))
+                if not ok:
+                    self._send(400, {'ok': False, 'error': err})
+                    return
+                d = load()
+                a = d['accounts'][-1]
+                name = fetch_name(a.get('cookies'))
+                if name:
+                    a['name'] = name
+                    save(d)
+                ok, err = sync(d)
+                if not ok:
+                    remove(a['id'])
+                    sync()
+                    self._send(500, {'ok': False, 'error': 'настройка не принята: ' + err})
+                    return
+                self._send(200, public_list())
+            elif path == '/active':
+                ok, err = set_active(data.get('id'))
+                if ok:
+                    ok2, err2 = sync()
+                    if not ok2:
+                        self._send(500, {'ok': False, 'error': err2})
+                        return
+                self._send(200 if ok else 400, public_list() if ok else {'ok': False, 'error': err})
+            elif path == '/rename':
+                ok, err = rename(data.get('id'), data.get('label'))
+                self._send(200 if ok else 400, public_list() if ok else {'ok': False, 'error': err})
+            elif path == '/remove':
+                ok, err = remove(data.get('id'))
+                if ok:
+                    sync()
+                self._send(200 if ok else 400, public_list() if ok else {'ok': False, 'error': err})
+            else:
+                self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
+
+
+def serve():
+    os.umask(0o022)
+    httpd = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+    threading.Thread(target=refresh_names, daemon=True).start()
+    httpd.serve_forever()
+
+
+# ---------- запуск из консоли ----------
+
+def seed_from_nginx(path, label, make_active=True):
+    """Заводим аккаунт из уже прописанного набора печенек в настройке."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+    except Exception as e:
+        return False, 'не прочитать настройку: %s' % e
+    m = re.search(r'proxy_set_header\s+Cookie\s+"([^"]*)"', text)
+    if not m:
+        return False, 'набор печенек не найден'
+    return add(label, m.group(1), make_active=make_active)
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else 'list'
+    if cmd == 'serve':
+        serve()
+        return 0
+    if cmd == 'list':
+        print(json.dumps(public_list(), ensure_ascii=False, indent=2))
+        return 0
+    if cmd == 'sync':
+        ok, err = sync()
+        print('ок' if ok else err)
+        return 0 if ok else 1
+    if cmd == 'add':
+        label = argv[2] if len(argv) > 2 else 'Аккаунт'
+        cookie = argv[3] if len(argv) > 3 else sys.stdin.read()
+        ok, err = add(label, cookie, make_active='--active' in argv)
+        if ok:
+            d = load()
+            name = fetch_name(d['accounts'][-1].get('cookies'))
+            if name:
+                d['accounts'][-1]['name'] = name
+                save(d)
+            ok, err = sync()
+        print('ок' if ok else err)
+        return 0 if ok else 1
+    if cmd == 'seed-from-nginx':
+        path = argv[2] if len(argv) > 2 else '/etc/nginx/tb-cookie.conf'
+        label = argv[3] if len(argv) > 3 else 'Основной'
+        ok, err = seed_from_nginx(path, label, make_active='--active' in argv)
+        if ok:
+            d = load()
+            name = fetch_name(d['accounts'][-1].get('cookies'))
+            if name:
+                d['accounts'][-1]['name'] = name
+                save(d)
+            ok, err = sync()
+        print('ок' if ok else err)
+        return 0 if ok else 1
+    if cmd == 'active':
+        ok, err = set_active(argv[2]); sync() if ok else None
+        print('ок' if ok else err)
+        return 0 if ok else 1
+    if cmd == 'remove':
+        ok, err = remove(argv[2]); sync() if ok else None
+        print('ок' if ok else err)
+        return 0 if ok else 1
+    if cmd == 'rename':
+        ok, err = rename(argv[2], argv[3] if len(argv) > 3 else '')
+        print('ок' if ok else err)
+        return 0 if ok else 1
+    if cmd == 'set-cookie':
+        ok, err = set_cookie(argv[2] if len(argv) > 2 else 'active',
+                             argv[3] if len(argv) > 3 else sys.stdin.read())
+        if ok:
+            ok, err = sync()
+        print('ок' if ok else err)
+        return 0 if ok else 1
+    if cmd == 'names':
+        refresh_names()
+        print('ок')
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
