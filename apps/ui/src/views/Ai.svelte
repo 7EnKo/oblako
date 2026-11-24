@@ -498,8 +498,10 @@
          после перезагрузки. */
       const isCanceled = !!m.canceled;
       const over = isCanceled || !!m.over || Number(m.answerTime || 0) > 0;
+      const gone = isGone(m);
       if (isCanceled && !hasAny) status = 'stopped';
       else if (hasAny) status = 'done';
+      else if (gone) status = 'gone';
       else if (m.asset) status = 'loading';
       else status = 'waiting';
       return {
@@ -508,7 +510,7 @@
         text: text,
         status: status,
         asset: m.asset || (old && old.asset) || '',
-        note: status === 'waiting' ? 'Ответ ещё готовится…' : (status === 'stopped' ? 'Ответ отменён' : ((old && old.note) || '')),
+        note: status === 'waiting' ? 'Ответ ещё готовится…' : (status === 'stopped' ? 'Ответ отменён' : (status === 'gone' ? 'Ответ не сохранился в беседе' : ((old && old.note) || ''))),
         messageId: m.messageId || (old && old.messageId) || '',
         queryId: m.queryId || (old && old.queryId) || '',
         docModify: !!(m.docModify || (old && old.docModify)),
@@ -653,13 +655,25 @@
     retryAnswer(mid, asset, left - 1);
   }
 
+  /* Сколько ждём ответ, который служба ещё не выложила. Всё, что старше,
+     считаем не «в пути», а пустым местом — иначе старые сообщения после
+     перезагрузки снова выглядят как идущая генерация. */
+  const FRESH_MS = 20 * 60 * 1000;
+  function isGone(m) {
+    if (!m || m.role !== 'ai') return false;
+    if (m.canceled || Number(m.answerTime || 0) > 0) return false;
+    if (String(m.text || '').trim() || (m.blocks && m.blocks.length) || (m.attachments && m.attachments.length)) return false;
+    if (!m.created) return false;
+    return (Date.now() - m.created) > FRESH_MS;
+  }
+
   /* Ответы, которые служба ещё не выложила: сам текст лежит отдельным
      файлом и появляется не сразу — иногда заметно позже, чем показывает
      сам сайт. За такими сообщениями присматриваем, пока текст не придёт. */
   function pendingAnswers() {
     return messages.filter((m) => m.role === 'ai' && m.asset
       /* Отменённый ответ так и останется пустым: за ним не присматриваем. */
-      && !m.canceled
+      && !m.canceled && !isGone(m)
       && !String(m.text || '').trim() && !(m.blocks && m.blocks.length));
   }
 
@@ -1067,6 +1081,13 @@
     if (!m) return;
     patch(m.id, (x) => {
       if (String(x.text || '').trim() || (x.blocks && x.blocks.length)) { x.status = 'done'; x.note = ''; return; }
+      if (!isGone(m)) {
+        /* Совсем недавно начат — значит, служба просто долго пишет.
+           Пугающую ошибку не показываем, беседу не помечаем сбоем. */
+        x.status = 'waiting';
+        x.note = 'Ответ всё ещё готовится — служба пишет его прямо сейчас';
+        return;
+      }
       x.status = 'failed';
       x.note = (lastFailText ? 'Служба сообщила: «' + lastFailText + '». ' : '') + 'Ответ не пришёл — нажмите «Повторить отправку» под ответом';
       x.steps = closeSteps(x.steps);
@@ -2173,6 +2194,14 @@
         patch(mid, (x) => {
           x.status = 'waiting';
           x.note = 'Служба всё ещё готовит ответ — ждём её' + (lastFailText ? '. Служба сообщила: «' + lastFailText + '»' : '');
+          x.steps = closeSteps(x.steps);
+        }, false);
+      } else if (!isGone(m)) {
+        /* Ответа пока нет, но он и не потерялся: служба долго пишет.
+           Держим спокойное ожидание вместо красной отметки сбоя. */
+        patch(mid, (x) => {
+          x.status = 'waiting';
+          x.note = 'Ответ всё ещё готовится — служба пишет его прямо сейчас';
           x.steps = closeSteps(x.steps);
         }, false);
       } else {
@@ -3908,6 +3937,8 @@
      а про беседы, которые сейчас закрыты, тихо спрашиваем саму службу. */
   function stateOf(d) {
     const last = lastAiOf(d.msgs);
+    /* Пустое место, которое служба так и не заполнила, беседу не «зажигает». */
+    if (last && isGone(last)) return '';
     if (last && last.status === 'failed') return 'err';
     if (last && (last.status === 'loading' || last.status === 'waiting')) return 'gen';
     const isCur = d.id === currentId;
@@ -3945,7 +3976,7 @@
           const last = lastAiOf(d.msgs);
           const shown = !!(last && (String(last.text || '').trim() || (last.blocks || []).length));
           let st = '';
-          if (s.created && !s.done) st = 'gen';
+          if (s.created && !s.done) st = (last && isGone(last)) ? '' : 'gen';
           else if (s.created && s.done) {
             /* Служба ответ закончила. Если у нас он ещё не показан или только
                что был в работе — так и пишем: «Ответ готов». */
@@ -4344,6 +4375,7 @@
                 {#if m.status === 'waiting' && m.note && !String(m.text || '').trim()}<div class="mini">{m.note}</div>{/if}
                 {#if m.status === 'failed' && !String(m.text || '').trim()}<div class="mini bad">{m.note || 'Ответ не получился'}</div>{/if}
                 {#if m.status === 'done' && m.note}<div class="mini">{m.note}</div>{/if}
+                {#if m.status === 'gone' && !String(m.text || '').trim()}<div class="mini">{m.note || 'Ответ не сохранился в беседе'}</div>{/if}
                 {#if m.status === 'stopped'}<div class="mini">Остановлено вами</div>{/if}
                 {#if m.role === 'ai' && m.blocks && m.blocks.length}
                   <div class="block-file">
@@ -4461,7 +4493,7 @@
                 {#if m.role === 'user' && !busy && m.text === lastUserText}
                   <button class="link-btn" on:click={() => send(m.text)}>Спросить снова</button>
                 {/if}
-                {#if m.role === 'ai' && !busy && (m.status === 'failed' || m.status === 'waiting') && isLastAi(m)}
+                {#if m.role === 'ai' && !busy && m.status === 'failed' && isLastAi(m)}
                   <button class="link-btn" on:click={retryFailed}>Повторить отправку</button>
                 {/if}
               </div>

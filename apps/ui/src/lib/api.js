@@ -378,9 +378,13 @@ export async function messageList(chatId, pageNo, createTime, pageSize) {
 function toHistoryMsg(m) {
   let extra = {};
   try { extra = JSON.parse(m.data || '{}'); } catch (e) { extra = {}; }
+  /* Когда сообщение появилось. Нужно, чтобы отличить ответ, который правда
+     ещё пишется, от пустого места, которое служба так и не заполнила. */
+  const ct = Number(m.ctime || m.create_time || m.createTime || 0);
   return {
     role: m.role === 'user' ? 'user' : 'ai',
     text: String(m.content || ''),
+    created: ct > 1e12 ? ct : ct * 1000,
     kind: m.type,
     messageId: m.message_id || '',
     queryId: m.query_id || '',
