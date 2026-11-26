@@ -116,15 +116,158 @@
     if (q) go('#/search/' + encodeURIComponent(q));
   }
 
+  /* Страховка от замирания окна. Если во время перерисовки что-то сломалось,
+     показ перестаёт обновляться: нажатия срабатывают, а на экране ничего не
+     меняется — после перезагрузки их «догоняет». Сбой записываем для разбора,
+     отправляем в журнал сайта и показываем простую полоску с кнопкой
+     «Обновить», нарисованную мимо общего показа (он в этот момент мёртв). */
+  function crashStore(rec) {
+    try {
+      const rec2 = JSON.parse(localStorage.getItem('tb.crash') || '[]');
+      rec2.push(rec);
+      localStorage.setItem('tb.crash', JSON.stringify(rec2.slice(-20)));
+    } catch (e) { /* необязательно */ }
+  }
+
+  function lastCrash() {
+    try {
+      const rec = JSON.parse(localStorage.getItem('tb.crash') || '[]');
+      return rec.length ? rec[rec.length - 1] : null;
+    } catch (e) { return null; }
+  }
+
+  /* Запись уходит в журнал сайта: по ней видно причину без захода в консоль.
+     Отправляем каждую ровно один раз. */
+  function crashSend(rec) {
+    if (!rec || !rec.at) return;
+    try {
+      if (Number(localStorage.getItem('tb.crash.sent') || 0) >= rec.at) return;
+      localStorage.setItem('tb.crash.sent', String(rec.at));
+    } catch (e) { /* необязательно */ }
+    try {
+      const q = '/cloud/__crash?v=' + encodeURIComponent(rec.ver || '') +
+        '&text=' + encodeURIComponent(String(rec.text || '').slice(0, 1600)) +
+        '&ctx=' + encodeURIComponent(String(rec.ctx || '').slice(0, 400));
+      fetch(q, { method: 'GET', credentials: 'same-origin' }).catch(() => {});
+    } catch (e) { /* необязательно */ }
+  }
+
+  /* Показывали ли уже эту запись: одну и ту же беду не выводим при каждом
+     обновлении страницы. */
+  function crashShown(at) {
+    try {
+      const rec2 = JSON.parse(localStorage.getItem('tb.crash') || '[]');
+      let hit = false;
+      rec2.forEach((r) => { if (r && Number(r.at) === Number(at) && !r.shown) { r.shown = true; hit = true; } });
+      if (hit) localStorage.setItem('tb.crash', JSON.stringify(rec2));
+    } catch (e) { /* необязательно */ }
+  }
+
+  /* Чужая беда, а не сбой окна: прерванный запрос (перезагрузка, уход со
+     страницы, смена беседы) или обрыв сети. Такое бывает при обычной работе —
+     если считать это сбоем, памятка висела бы при каждом обновлении. */
+  function softCrash(text, name) {
+    const t = String(text || '');
+    const n = String(name || '');
+    if (n === 'AbortError' || n === 'NetworkError') return true;
+    return /aborted|abort|Failed to fetch|Load failed|NetworkError|ERR_NETWORK|ERR_ABORTED/i.test(t);
+  }
+
+  /* Короткая строка о сбое — её же показываем на полоске. */
+  function crashLine(rec) {
+    const t = String((rec && rec.text) || 'сбой').split('\n')[0];
+    return t.length > 200 ? t.slice(0, 200) + '…' : t;
+  }
+
+  function crashStrip(rec) {
+    if (document.getElementById('tb-crash')) return;
+    try {
+      const box = document.createElement('div');
+      box.id = 'tb-crash';
+      box.setAttribute('style', 'position:fixed;left:12px;bottom:12px;z-index:9999;background:#1b2030;color:#dfe6f2;border:1px solid #3a445c;border-radius:10px;padding:10px 12px;font:13px/1.4 system-ui,sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.45);max-width:420px');
+      const t = document.createElement('div');
+      t.textContent = 'Кажется, окно перестало обновляться. Обновите страницу — беседа не потеряется.';
+      const why = document.createElement('div');
+      why.setAttribute('style', 'margin-top:6px;color:#9aa7bd;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;word-break:break-word');
+      why.textContent = (rec && rec.at ? 'Прошлый сбой: ' : 'Сбой: ') + crashLine(rec) + (rec && rec.ctx ? '  [' + rec.ctx + ']' : '');
+      const row = document.createElement('div');
+      row.setAttribute('style', 'display:flex;gap:8px;align-items:center;margin-top:8px');
+      const btn = document.createElement('button');
+      btn.textContent = 'Обновить';
+      btn.setAttribute('style', 'background:#2b6cff;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit;cursor:pointer');
+      btn.addEventListener('click', () => location.reload());
+      const x = document.createElement('button');
+      x.textContent = 'Скрыть';
+      x.setAttribute('style', 'background:none;color:#9aa7bd;border:0;font:inherit;cursor:pointer;padding:6px 4px');
+      x.addEventListener('click', () => { try { box.remove(); } catch (e) { /* уже убрана */ } });
+      row.appendChild(btn);
+      row.appendChild(x);
+      box.appendChild(t);
+      box.appendChild(why);
+      box.appendChild(row);
+      document.body.appendChild(box);
+    } catch (e) { /* необязательно */ }
+  }
+
+  /* Коротко: где мы были и что делали в момент сбоя. */
+  function crashCtx() {
+    try {
+      const n = $msgNav || {};
+      const d = n.diag || {};
+      return 'беседа=' + String(d.chat || '') + ' окно=' + document.title.replace(/[^0-9]/g, '') +
+        ' ответ=' + (d.busy ? 'пишется' : 'нет') +
+        (d.stream ? ' поток' : '') + (d.finish ? ' доделка' : '') +
+        ' сообщений=' + String(d.msgs === undefined ? '?' : d.msgs) + ' путь=' + String(location.hash || '').slice(0, 60);
+    } catch (e) { return ''; }
+  }
+
+  function onCrash(ev) {
+    const err = ev && (ev.error || ev.reason);
+    /* Чужие беды (картинка не загрузилась, сеть отвалилась) не считаем. */
+    if (!err || !(err instanceof Error)) return;
+    const text = String(err.stack || err.message || 'сбой');
+    /* Прерванный запрос и обрыв сети сбоем окна не считаем. */
+    if (softCrash(text, err.name)) return;
+    const rec = { at: Date.now(), ver: document.title.replace(/[^0-9]/g, ''), text: text.slice(0, 1600), ctx: crashCtx() };
+    crashStore(rec);
+    crashSend(rec);
+    crashStrip(rec);
+  }
+
   onMount(() => {
     readHash();
     window.addEventListener('hashchange', readHash);
+    window.addEventListener('error', onCrash);
+    window.addEventListener('unhandledrejection', onCrash);
     api.user().then((u) => (me = u)).catch(() => (me = null));
     api.quota().then((q) => (quo = q)).catch(() => (quo = null));
     loadAccts();
+    /* Если в прошлый раз окно уже сбоило — показываем, что именно, и отправляем
+       запись в журнал сайта: тогда причину видно и без захода в консоль. */
+    /* Записи о сбоях прошлых сборок больше не показываем: после новой сборки
+       они к делу не относятся (в журнал сайта они уже ушли). */
+    const ver0 = document.title.replace(/[^0-9]/g, '');
+    try {
+      const all = JSON.parse(localStorage.getItem('tb.crash') || '[]');
+      const keep = all.filter((r) => r && String(r.ver || '') === ver0);
+      if (keep.length !== all.length) localStorage.setItem('tb.crash', JSON.stringify(keep));
+    } catch (e) { /* необязательно */ }
+    /* Сбой этой сборки показываем один раз: одну и ту же памятку при каждом
+       обновлении страницы не выводим. */
+    const prev = lastCrash();
+    if (prev && !prev.shown && String(prev.ver || '') === ver0 && !softCrash(prev.text, '') && (Date.now() - Number(prev.at || 0)) < 60 * 60 * 1000) {
+      crashSend(prev);
+      crashShown(prev.at);
+      crashStrip(prev);
+    }
     const onDoc = () => { acctOpen = false; };
     window.addEventListener('click', onDoc);
-    return () => { window.removeEventListener('hashchange', readHash); window.removeEventListener('click', onDoc); };
+    return () => {
+      window.removeEventListener('hashchange', readHash);
+      window.removeEventListener('error', onCrash);
+      window.removeEventListener('unhandledrejection', onCrash);
+      window.removeEventListener('click', onDoc);
+    };
   });
 
   $: usedPct = quo && quo.total ? Math.min(100, Math.round((quo.used / quo.total) * 100)) : 0;
@@ -133,7 +276,7 @@
 </script>
 
 <svelte:head>
-  <title>Моё облако · сборка 95</title>
+  <title>Моё облако · сборка 176</title>
   <meta name="color-scheme" content="dark" />
 </svelte:head>
 
@@ -178,9 +321,6 @@
               <span class="sc-title">{d.title}</span>
               <span class="mini">{d.line}</span>
             </span>
-            {#if d.st}
-              <span class="sc-dot {d.st}" title={d.stTitle} aria-label={d.stTitle}></span>
-            {/if}
             <button class="x" title="Удалить диалог" on:click={(e) => $chatNav.remove(d.id, e)}>✕</button>
           </div>
         {/each}

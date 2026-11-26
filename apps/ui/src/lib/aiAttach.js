@@ -187,6 +187,11 @@ export function kindOf(f) {
   if (/image|png|jpe?g|gif|svg|webp|bmp/.test(s)) return 'image';
   if (/video|mp4|mov|webm|mkv|avi/.test(s)) return 'video';
   if (/audio|mp3|wav|m4a|ogg|flac/.test(s)) return 'audio';
+  const all = [f && f.file_type_ext, f && f.file_type, f && f.ext, f && f.content_type]
+    .filter(Boolean).join(' ').toLowerCase();
+  if (/image|png|jpe?g|gif|svg|webp|bmp/.test(all)) return 'image';
+  if (/video|mp4|mov|webm|mkv|avi/.test(all)) return 'video';
+  if (/audio|mp3|wav|m4a|ogg|flac/.test(all)) return 'audio';
   const ext = extOf(f);
   if (/^(png|jpe?g|jpg|gif|svg|webp|bmp|ico|heic|heif)$/.test(ext)) return 'image';
   if (/^(mp4|mov|webm|mkv|avi|m4v)$/.test(ext)) return 'video';
@@ -202,8 +207,16 @@ function fileKeys(f) {
   push(f.doc_id); push(f.raw_docid); push(f.db_doc_id);
   const u = String(f.url || f.preview || '').split('?')[0].toLowerCase();
   if (u) { keys.push(u); const base = u.split('/').filter(Boolean).pop(); if (base) push('n:' + base); }
-  const name = String(f.filename || f.title || f.doc_name || f.name || '').trim().toLowerCase();
-  if (name) { push('n:' + name); const dot = name.lastIndexOf('.'); push('nb:' + (dot > 0 ? name.slice(0, dot) : name)); }
+  /* Имя берём ЦЕЛИКОМ, вместе с расширением. Раньше в опознавательные
+     признаки попадало ещё и «имя без расширения» — и два разных файла с общей
+     основой («Отчёт.docx» и «Отчёт.xlsx») считались одним и тем же: второй
+     молча пропадал из выдачи, хотя в официальном клиенте виден. Из-за этого,
+     в частности, не показывались документы .docx с той же основой названия,
+     что и другой присланный файл. */
+  if (!String(f.doc_id || f.raw_docid || f.db_doc_id || '').trim() && !u) {
+    const name = String(f.filename || f.title || f.doc_name || f.name || '').trim().toLowerCase();
+    if (name) push('n:' + name);
+  }
   return keys;
 }
 
@@ -284,4 +297,83 @@ export function sizeText(v) {
   let i = 0; let x = n;
   while (x >= 1024 && i < units.length - 1) { x = x / 1024; i++; }
   return (x >= 10 || i === 0 ? Math.round(x) : x.toFixed(1)) + ' ' + units[i];
+}
+
+/* Признак служебного повтора у службы: имя без расширения и само расширение.
+   По нему узнаём, что перед нами та же самая выгрузка, названная по-другому. */
+export function nameKeyOf(f) {
+  const all = String((f && (f.filename || f.title || f.doc_name || f.name)) || '').trim().toLowerCase();
+  const dot = all.lastIndexOf('.');
+  const base = dot > 0 ? all.slice(0, dot) : all;
+  let ext = dot > 0 ? all.slice(dot + 1) : '';
+  if (!ext) {
+    const m = String((f && (f.url || f.preview)) || '').split('?')[0].toLowerCase().match(/\.([a-z0-9]{1,6})$/);
+    if (m) ext = m[1];
+  }
+  return base ? base + ':' + ext : '';
+}
+
+/* «Без повторов»: служебную строку показываем только тогда, когда обычной
+   записи того же файла в выдаче нет. Так один и тот же файл не задваивается. */
+export function withoutCopies(blocks) {
+  const seen = Object.create(null);
+  (blocks || []).forEach((b) => {
+    (b && b.files || []).forEach((f) => {
+      if (isIntermediate(f)) return;
+      const k = nameKeyOf(f);
+      if (k) seen[k] = 1;
+    });
+  });
+  const out = [];
+  (blocks || []).forEach((b) => {
+    const files = (b && b.files || []).filter((f) => {
+      if (!isIntermediate(f)) return true;
+      const k = nameKeyOf(f);
+      return !(k && seen[k]);
+    });
+    if (files.length) out.push(Object.assign({}, b, { files: files }));
+  });
+  return out;
+}
+
+/* «Как в оригинале»: показываем строки так, как их перечислила служба —
+   вид файла берём из её собственного описания, служебные строки оставляем. */
+export function originalsOf(blocks, attachments) {
+  const own = (attachments || []).filter((a) => a && String(a.content_type || '').trim());
+  if (!own.length) return blocks;
+  const baseOf = (f) => String((f && (f.filename || f.title || f.doc_name || f.name)) || '')
+    .trim().toLowerCase().replace(/\.[a-z0-9]{1,6}$/, '');
+  const pick = (f) => {
+    const id = String((f && f.doc_id) || '').trim();
+    if (id) {
+      const hit = own.filter((a) => String(a.doc_id || '').trim() === id)[0];
+      if (hit) return hit;
+    }
+    const b = baseOf(f);
+    return (b && own.filter((a) => baseOf(a) === b)[0]) || null;
+  };
+  return (blocks || []).map((g) => {
+    const files = (g && g.files || []).map((f) => {
+      const hit = pick(f);
+      if (!hit) return f;
+      const ct = String(hit.content_type || '').toLowerCase();
+      if (!ct) return f;
+      const out = Object.assign({}, f);
+      out.content_type = ct;
+      out.ext = '';
+      out.file_type = '';
+      out.file_type_ext = '';
+      if (hit.title) out.title = hit.title;
+      if (!out.ctime && hit.ctime) out.ctime = hit.ctime;
+      return out;
+    });
+    return Object.assign({}, g, { files: files });
+  }).filter((g) => (g && g.files || []).length);
+}
+
+/* Служебная выгрузка агента: служба помечает её словом «intermediate». */
+export function isIntermediate(f) {
+  const a = String((f && f.file_type_ext) || '').toLowerCase();
+  const b = String((f && f.stage) || '').toLowerCase();
+  return a === 'intermediate' || b === 'intermediate';
 }

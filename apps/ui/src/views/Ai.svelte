@@ -2,10 +2,9 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import * as api from '../lib/api.js';
   import { niceText, plainText, niceUserText } from '../lib/aiText.js';
-  import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups } from '../lib/aiAttach.js';
-  import { chatNav, msgNav, loadDialogs, saveDialogs, titleFrom, when, loadHist, saveHist, loadAnswer, saveAnswer, loadLast, saveLast, migrateOld, clearHist, loadPending, savePending, clearPending } from '../lib/store.js';
-  import { armSound, playDing } from '../lib/ding.js';
-  import { stepsEmpty, ingestSteps, ingestStepsPayloads, stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, noteChunk, ensureItemD } from '../lib/aiSteps.js';
+  import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups, mergeFiles, withoutCopies, originalsOf } from '../lib/aiAttach.js';
+  import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
+  import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
 
   export let demo = false;
   /* Номер открытой беседы в адресе страницы: по нему после перезагрузки
@@ -14,9 +13,13 @@
 
   /* Сколько сообщений показываем сразу при входе в беседу. Старые
      подгружаются порциями при прокрутке вверх. */
+  /* Порция переписки — как в официальном клиенте: он берёт по 20 сообщений
+     за один запрос, поэтому старые сообщения подходят вдвое быстрее. */
+  /* Порция истории — 10 сообщений (примерно пять ваших реплик с ответами),
+     как в официальной ленте: короткие порции приезжают и читаются плавно. */
   const HIST_SIZE = 10;
   /* Сколько всего сообщений держим в слепке беседы на своём устройстве. */
-  const MAX_SNAP = 60;
+  const MAX_SNAP = 20;
 
   const GREET = 'Здравствуйте! Я ваш помощник. Напишите вопрос или задачу — отвечу по делу.\n\nЕсли нужен план, список идей или разбор текста, просто скажите, что нужно.';
   const SUGGEST = [
@@ -30,7 +33,21 @@
   let dialogs = [];
   let currentId = '';
   let messages = [];
+  /* Сверились ли мы со службой по последним сообщениям этой беседы именно
+     сейчас. Пока показан только наш слепок из памяти — слово о конце ответа
+     ещё не спрошено, и живой вид показывать нельзя. */
+  let tailFresh = false;
+  /* Держим вид у низа, пока беседа догружается после перезагрузки. */
+  let stickyBottom = false;
+  let bottomPin = 0;
+  let bottomPinAt = 0;
   let input = '';
+  /* Единственный признак «получаем события этого ответа»: горит, пока мы
+     принимаем ответ — своим потоком, привязкой после перезагрузки или
+     присмотром за беседой. По нему же горит кнопка «Остановить». Закрывает
+     его только слово службы: она одна знает, дописан ответ или нет. Отдельные
+     отметки (поток, присмотр, догон, таймер доделки) убраны — по ним и
+     расходилось поведение то кнопок, то сторожей. */
   let busy = false;
   let gate = '';
   let loadingHistory = false;
@@ -41,6 +58,61 @@
   let histPrefetch = null;
   let histFill = Promise.resolve();
   let answersLeft = 0;   // сколько ответов сейчас читаем — остальное подождёт
+  /* Ответы, которые читаются прямо сейчас. Один и тот же файл ответа
+     запрашиваем один раз: порция бывает прочитана за время, пока её строки
+     встают на экран, и второй заход качал бы те же мегабайты заново. */
+  const reads = new Set();
+  /* Файлы ответов, которые уже разобраны в этой сессии. У старого ответа файл
+     весит мегабайты, и повторный разбор на каждом круге присмотра зря съедал
+     и память, и главный поток. Копию ответа мы не держим: просто больше не
+     перечитываем файл, а показываем то, что уже разобрали. */
+  const readDone = new Set();
+  function markRead(asset) {
+    if (!asset) return;
+    readDone.add(asset);
+    if (readDone.size > 300) readDone.delete(readDone.values().next().value);
+  }
+
+  /* Замер памяти — пишется только когда в хранилище страницы стоит отметка
+     dbg.on. Нужен, чтобы видеть, что именно растёт: число сообщений на экране,
+     бесед, собранных копий и разобранных файлов ответов. */
+  function memNote(what) {
+    try {
+      const m = typeof performance !== 'undefined' ? performance.memory : null;
+      if (!m) return;
+      dbg('память:' + what, {
+        мбайт: Math.round(m.usedJSHeapSize / 1048576),
+        сообщений: messages.length,
+        бесед: dialogs.length,
+        копий: dialogs.filter((d) => d.msgs && d.msgs.length).length,
+        разборов: readDone.size
+      });
+    } catch (e) { /* необязательно */ }
+  }
+  /* Отложенный разбор старых ответов: пока идёт ответ, они не читаются. */
+  let laterFill = false;
+  let laterTimer = null;
+  function laterRelease() {
+    if (laterTimer) return;
+    laterTimer = setTimeout(() => { laterTimer = null; fillMissing(); }, 5000);
+  }
+  /* Добираем ответы, которые не стали читать, пока шёл текущий ответ. */
+  function fillMissing() {
+    const need = messages.filter((m) => m.role === 'ai' && m.asset && !m.enriched && !reads.has(m.id));
+    laterFill = false;
+    if (need.length) prefill(need).catch(() => {});
+  }
+
+  /* Читаем ответы небольшими порциями. У каждого ответа файл весит больше
+     мегабайта, и если запустить их все разом, разбор забьёт главный поток:
+     окно подвисало, а браузер писал «страница не отвечает». По два за раз
+     уже прочитанные появляются на экране, остальные идут следом. */
+  async function inBatches(items, size, fn) {
+    const arr = items || [];
+    for (let i = 0; i < arr.length; i += size) {
+      await Promise.all(arr.slice(i, i + size).map((x) => Promise.resolve(x).then(fn).catch(() => {})));
+    }
+  }
   let logEl;
   /* Файлы, приложенные к следующему вопросу (выбираются из вашего облака), и
      окно выбора с содержимым ваших папок. */
@@ -83,9 +155,16 @@
     lastChat = chat;
     const want = String(chat || '');
     if (want && want !== chatId) {
-      const d = byChat(want);
-      if (d) openDialog(d.id);
-      else { pendingChat = want; tryOpenPending(); }
+      /* Эта беседа уже открыта: адрес сменился лишь потому, что служба
+         назвала её номер прямо во время ответа. Заново её не открываем —
+         иначе вопрос и идущий ответ пропали бы с экрана. */
+      const cur = dialogs.filter((x) => x.id === currentId)[0];
+      const same = !!(cur && String(cur.chatId || '') === want);
+      if (!same) {
+        const d = byChat(want);
+        if (d) openDialog(d.id);
+        else { pendingChat = want; tryOpenPending(); }
+      }
     }
   }
 
@@ -107,17 +186,9 @@
   /* Номера ответа, по которым привязка к потоку уже не удалась: второй раз
      к тому же ответу не ломимся — доводим присмотром за беседой. */
   let failedResume = '';
-  /* Сколько раз к одному и тому же ответу мы уже привязывались заново, когда
-     текст перестал расти: служба может откликнуться не с первого раза. */
-  let reattach = { key: '', n: 0 };
-  /* Сколько раз мы сами отправляли один и тот же вопрос заново, когда служба
-     его не приняла: отправляем, но не бесконечно. */
-  let autoSend = { key: '', n: 0 };
-  /* Можно ли сейчас переотправлять вопрос при молчании службы. Показываем
-     правду только для того вопроса, который мы сами только что отправили в
-     этой самой сессии: после перезагрузки страницы вопрос заново не шлём,
-     иначе в беседе появляется дубликат вопроса и второй ответ. */
-  let autoOk = false;
+  /* Вопрос заново не отправляем и к тому же ответу второй раз не привязываемся:
+     это и давало дубликат вопроса и второй ответ. Догон идёт одним путём —
+     поток, а когда он отвалился, чтение файла ответа. */
   /* Что именно сказала служба при сбое: показываем её же слова. */
   let lastFailText = '';
   let restoreDone = '';
@@ -130,16 +201,17 @@
      беседы, а не ждём вечно. */
   let lastChunkAt = 0;
   let resumeQuiet = 0;
-  /* Присмотр за ответом, который остался недописанным после перезагрузки. */
+  /* Присмотр за ответом, который остался недописанным после перезагрузки:
+     один путь догона — пока живой поток ведёт ответ, слушаем поток; поток
+     отвалился — читаем файл ответа до слова службы «ответ закончен». */
   let finishTimer = 0;
   /* Пока оборванный перезагрузкой ответ не выложен, показываем его как живой:
-     «печатает ответ…», «Обдумываю…» с идущими секундами и «Остановить». */
-  let recovering = false;
+     «печатает ответ…», «Обдумываю…» с идущими секундами и «Остановить».
+     Отдельной отметки «догоняю» больше нет — этим ответом занят общий признак
+     «получаем события»; здесь остаётся только номер такой реплики. */
   let recoverMid = '';
   let recoverAt = 0;
   let recoverTick = 0;
-  /* Ответ ведёт живой поток: его конец и есть признак готовности. */
-  let resumeDrove = false;
   /* Ответ остаётся на месте при росте текста, только пока читатель внизу.
      Стоит отмотать вверх — и лента больше не дёргается к низу. */
   let stickBottom = true;
@@ -157,23 +229,19 @@
   const aiMsg = (text, status) => ({ id: uid(), role: 'ai', text: text || '', status: status || 'done' });
   const userMsg = (text, atts) => ({ id: uid(), role: 'user', text: text, status: 'done', attachments: (atts && atts.length) ? atts : [] });
 
+  let openAt = 0;
+
   onMount(() => {
-    /* Раз в четверть минуты тихо уточняем у службы, что с беседами из
-       списка: где ответ идёт, где он готов, где вопроса служба не приняла. */
-    liveTimer = setInterval(pollLive, 15000);
-    /* Звук включается первым же вашим действием на странице — так требуют
-       браузеры, — а звучит потом всегда и сам не замолкает. */
-    window.addEventListener('pointerdown', armSound, true);
-    window.addEventListener('keydown', armSound, true);
+    api.mark('вход на страницу', performance.now());
     if (demo) {
       dialogs = [{ id: 'demo', chatId: 'demo-chat', title: 'Пример беседы', at: Date.now(), msgs: [{ role: 'ai', text: GREET, status: 'done' }] }];
       openDialog('demo');
       return;
     }
-    /* Записи прежних сборок приводим к нынешнему виду — один раз при входе. */
-    migrateOld();
-    const saved = loadDialogs();
-    dialogs = saved.map((d) => Object.assign({}, d, { remote: !!d.remote }));
+    /* Убираем всё, что копили прежние сборки у вас на устройстве: переписку
+       браузер больше не держит — список бесед и ответы берём у службы. */
+    wipeSnapshots();
+    dialogs = [];
     /* Если в адресе есть беседа — откроем именно её, когда список
        подгрузится. Иначе — ту, в которой были в прошлый раз. */
     if (chat) pendingChat = String(chat);
@@ -211,39 +279,26 @@
   }
 
   function pickStart() {
-    const last = loadLast();
-    if (last && last.id) {
-      const d = dialogs.filter((x) => x.id === last.id)[0];
-      if (d) return d;
-    }
-    const used = dialogs.filter((d) => d.msgs && d.msgs.length).sort((a, b) => (b.at || 0) - (a.at || 0));
-    return used.length ? used[0] : null;
+    /* Своего списка бесед браузер не помнит: при входе открываем беседу из
+       адреса, а иначе — новую; прошлые подтянутся списком от службы. */
+    return null;
   }
 
   onDestroy(() => {
     closeStream();
-    window.removeEventListener('pointerdown', armSound, true);
-    window.removeEventListener('keydown', armSound, true);
-    if (liveTimer) { clearInterval(liveTimer); liveTimer = 0; }
     clearTimeout(recheckTimer);
-    clearTimeout(ansTimer);
     if (finishTimer) { clearTimeout(finishTimer); finishTimer = 0; }
     endRecover();
     disarmRestoreGuard();
-    ansTimer = 0;
     recheckTimer = 0;
+    if (bottomPin) { clearInterval(bottomPin); bottomPin = 0; }
     if (demoTimer) clearInterval(demoTimer);
   });
 
   /* ---------- список бесед ---------- */
-  function persist() {
-    if (demo) return;
-    saveDialogs(dialogs.filter((d) => !d.remote).map((d) => Object.assign({}, d, { remote: false })));
-  }
 
-  /* Полный слепок сообщения: текст, вложения, готовые файлы ответа и
-     ссылка на сохранённый ответ. Только из такого слепка собирается
-     весь набор файлов при возврате в беседу. */
+  /* Сообщение целиком — текст, вложения и готовые файлы ответа: из такой
+     записи беседа, начатая здесь, показывается сразу при возврате к ней. */
   function copyMsg(m) {
     return {
       role: m.role,
@@ -252,6 +307,8 @@
       asset: m.asset || '',
       messageId: m.messageId || '',
       queryId: m.queryId || '',
+      created: Number(m.created || 0),
+      answerTime: Number(m.answerTime || 0),
       docModify: !!m.docModify,
       meituModify: !!m.meituModify,
       attachments: m.attachments || [],
@@ -266,40 +323,20 @@
   }
   function storeMsgs(d, list) {
     if (!d) return;
-    const shown = (list || []).map(copyMsg);
-    const old = d.msgs || [];
-    /* Слепок не должен терять прежде полученное: даже когда на экране
-       только свежие сообщения, старое остаётся в нём под ними. */
-    if (old.length && shown.length < old.length) {
-      const ids = {};
-      shown.forEach((m) => { if (m.messageId) ids[m.messageId] = 1; });
-      const seen = {};
-      shown.forEach((m) => { seen[(m.messageId || '') + '|' + m.role + '|' + String(m.text || '').slice(0, 60)] = 1; });
-      /* Прежние записи о том же сообщении не держим: иначе рядом с готовым
-         ответом в памяти оставалась его устаревшая пустая версия. */
-      const extra = old.filter((m) => !seen[(m.messageId || '') + '|' + m.role + '|' + String(m.text || '').slice(0, 60)]
-        && !(m.messageId && ids[m.messageId]));
-      d.msgs = extra.concat(shown).slice(-MAX_SNAP);
-    } else {
-      d.msgs = shown.slice(-MAX_SNAP);
-    }
-    /* Слепок этой сессии показываем сразу, без похода в сеть. */
-    d.dirty = true;
-    d.msgsSrc = d.msgs.some((m) => m.messageId) ? 'server' : 'local';
+    d.msgs = (list || []).map(copyMsg).slice(-MAX_SNAP);
   }
 
   function syncCurrent() {
     const d = dialogs.filter((x) => x.id === currentId)[0];
     if (!d) return;
-    /* Храним полный слепок для любой беседы: тогда при возврате в неё
-       показывается всё, что было, вместе с файлами. */
+    /* Держим только то, что открыто в этой сессии: возврат к беседе, начатой
+       здесь, покажет её сразу. Браузер ничего не хранит. */
     storeMsgs(d, messages);
     if (d.title === 'Новый диалог') {
       const u = messages.filter((m) => m.role === 'user')[0];
       if (u) d.title = titleFrom(u.text);
     }
     dialogs = dialogs.slice();
-    persist();
   }
 
   /* прошлые беседы из аккаунта подмешиваем к списку */
@@ -314,6 +351,10 @@
         if (same) {
           if (!same.msgs || !same.msgs.length) same.title = r.title || same.title;
           same.at = same.at || r.at;
+          /* Беседа есть в аккаунте — значит она «из аккаунта», даже если эта
+             пометка не дожила до нас от прошлого раза. От неё зависит, откуда
+             берутся старые сообщения, поэтому восстанавливаем её здесь. */
+          same.remote = true;
           return;
         }
         dialogs = dialogs.concat([{
@@ -363,7 +404,15 @@
   }
 
   function openDialog(id) {
+    /* Та же беседа, в которой ответ уже пишется на этой странице: заново её
+       не открываем. Идущий ответ видно по одному признаку — «получаем
+       события»; по нему же горит кнопка «Остановить». */
+    if (id === currentId && busy && messages.length) return;
+    openAt = performance.now();
     closeStream();
+    /* Беседу открываем заново (в том числе после перезагрузки страницы):
+       вопрос из неё сами не переотправляем — именно из-за этого в беседе
+       появлялся второй такой же вопрос и второй ответ. */
     busy = false;
     if (finishTimer) { clearTimeout(finishTimer); finishTimer = 0; }
     endRecover();
@@ -377,56 +426,96 @@
     histBusy = false;
     const d = dialogs.filter((x) => x.id === id)[0];
     if (!d) return;
-    /* Незаконченный ответ из отдельной памяти: у бесед из списка аккаунта
-       своего слепка нет, поэтому без этой подстановки на первом обновлении
-       страницы показывалось бы прежнее содержимое вместо начатого ответа. */
-    const pend = d.chatId ? loadPending(d.chatId) : null;
-    if (pend && (!d.inflight || (pend.at || 0) > (d.inflight.at || 0))) d.inflight = pend;
-    myTotal = d.myTotal || 0;
-    if (d.myTotal) countDone = true;
+    /* Копии, собранные для других бесед, отпускаем: возврат в беседу всё равно
+       идёт свежим чтением, а память так не растёт с каждой посещённой беседой. */
+    dialogs.forEach((x) => { if (x !== d && x.msgs && x.msgs.length) x.msgs = []; });
+    /* Число своих сообщений не переносим из прошлого раза и ничего не
+       запоминаем: каждое открытие беседы считает заново. Так номера не могут
+       оказаться устаревшими, а лишней памяти о числах не остаётся. */
+    myTotal = 0;
+    countDone = false;
+    d.countTries = 0;
     currentId = id;
     curDlg = d;
     counting = false;
     chatId = d.chatId || '';
-    saveLast(id);
     setHash(chatId);
+    memNote('открытие');
 
-    /* Что уже знаем об этой беседе: свой слепок этой сессии или память
-       браузера. Показываем сразу только самые свежие сообщения — старые
-       подтянутся при прокрутке вверх. Ничего не стираем и не читаем
-       заново: иначе весь чат перезагружается на глазах. */
-    const known = (!(d.msgs && d.msgs.length) && d.remote && d.chatId) ? loadHist(d.chatId) : null;
-    const snap = (d.msgs && d.msgs.length) ? d.msgs : ((known && known.list) || null);
+    /* Как родной клиент: беседу показываем по правде службы — свежей порцией
+       последних сообщений, целиком и одной отрисовкой. Ничего из памяти
+       браузера на экран не берём, поэтому «сначала файлы, потом текст» и
+       дёрганье при открытии отсюда исчезают. */
+    if (d.chatId) { messages = []; dialogs = dialogs.slice(); loadTailFresh(d); return; }
+
+    /* Что открыто в этой сессии — то и показываем сразу: беседа начата здесь,
+       номера у неё ещё нет, спрашивать у службы пока нечего. Всё, что было
+       раньше, живёт у службы, а не в браузере. */
+    const snap = (d.msgs && d.msgs.length) ? d.msgs : null;
 
     if (snap && snap.length) {
-      histCreate = (known && known.createTime) || d.histCreate || Date.now();
-      histPage = d.histPage || 1;
-      histHasMore = (typeof d.histHasMore === 'boolean') ? d.histHasMore : snap.length >= HIST_SIZE;
+      /* Отсчёт для старых порций — от текущего времени, а не из прошлого
+         раза: прежняя отметка оставалась с того момента, когда беседу открыли
+         в прошлый раз, и листание к началу ленты шло мимо новых сообщений. */
+      histCreate = Date.now();
+      histPage = 1;
+      /* Показана целая страница — старшие записи почти наверняка есть:
+         тогда кнопку показываем. */
+      histHasMore = snap.length >= HIST_SIZE;
       d.loaded = true;
       messages = toUi(snap.length > HIST_SIZE ? snap.slice(-HIST_SIZE) : snap);
+      /* Начатый ответ поднимаем из своей памяти сразу — так же, как когда о
+         беседе ничего не известно. Иначе после обновления страницы под
+         вопросом оставалось пустое место, а кнопка остановки превращалась
+         в отправку. */
+      showPendingNow(d);
       dialogs = dialogs.slice();
       scrollDown();
-      /* Оборванный перезагрузкой ответ показываем живым сразу — иначе на его
-         месте на пару секунд мелькали бы точки и кнопка отправки. */
-      maybeRestore(d);
-      liveTakeOver(d);
-      /* Ответы добираем из памяти браузера — без похода в сеть. */
+      /* Пока показан только наш слепок из памяти, живым ничего не объявляем:
+         службу ещё не спрашивали. Иначе «идёт» вставало над старым
+         сообщением — и читатель оказывался на нём, а потом приезжали
+         остальные последние сообщения беседы. */
+      tailFresh = false;
+      /* После перезагрузки ведём читателя к самым последним сообщениям и
+         держим его там, пока свежая часть беседы не дойдёт: без этого вид
+         застревал на старом сообщении, а новые появлялись ниже, и до низа
+         приходилось домётывать руками. */
+      stickBottom = true;
+      /* Держим вид у последних сообщений, пока свежая часть беседы догружается:
+         иначе позицию перебивало сохранённое место чтения, и читателя бросало
+         к старому сообщению. */
+      startBottomPin();
+      /* Ответы этой беседы уже прочитаны — показываем сразу, без похода
+         в сеть; файлы подтягиваются по мере надобности. */
       histFill = fillAnswers(messages).then(() => {
         if (currentId !== d.id) return;
         storeMsgs(d, messages);
-        rememberHist(d);
         /* Место чтения не трогаем: к низу тянемся только если читатель и так внизу. */
         if (nearBottom()) scrollDown();
+        /* Заодно тихо готовим следующую порцию старых сообщений, как при
+           открытии беседы с нуля: тогда кнопка «Загрузить ещё» отвечает сразу,
+           а если старше ничего нет — она сама уходит с глаз. */
+        if (histHasMore) scheduleOlder(d);
         /* Ответ мог остаться недописанным: возвращаемся к нему и
-           продолжаем показывать с того же места. */
-        maybeRestore(d);
-        liveTakeOver(d);
+           продолжаем показывать с того же места. Спрашивать про это службу
+           будем только после свежей сверки — см. ниже. */
       }).catch(() => {});
       /* И только потом тихо сверяемся с беседой в аккаунте: если там
          появилось новое, оно допишется к уже показанному. */
       if (d.chatId) histFill.then(() => {
         if (currentId !== d.id || busy) return;
-        refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
+        refreshNewest(d).then(() => {
+          if (currentId !== d.id) return;
+          tailFresh = true;      /* службу спросили — теперь её слово решает */
+          /* К низу тянемся только если читатель и так внизу: иначе тихая
+             сверка выдёргивала вид вниз прямо во время чтения истории. */
+          if (nearLogBottom()) { stickBottom = true; scrollDown(); }
+          /* Ленту НЕ стираем: продолжение ответа соберёт её заново само,
+             а если служба промолчит — останется прежний показ. */
+          maybeRestore(d);
+          liveTakeOver(d);
+          if (!busy) watchTail(d, true);
+        });
       });
       return;
     }
@@ -501,29 +590,48 @@
          отметкой — не «ответ в пути», а остановленный ответ. Ждать и
          оживлять его нельзя — иначе страница крутит «Обдумываю…» без конца
          после перезагрузки. */
+      /* Отменён ли обмен — решает только сама служба (её отметка в беседе),
+         как в официальном клиенте. Наша своя памятка об остановке сюда не
+         вмешивается: служба нередко дописывает ответ после нашей остановки,
+         и тогда по её слову ответ готов — а по нашей памятке он навсегда
+         оставался «остановленным», да ещё и с живым видом над ним. */
       const isCanceled = !!m.canceled;
       const over = isCanceled || !!m.over || Number(m.answerTime || 0) > 0;
       const gone = isGone(m) || (idx < lastAiIdx && !hasAny);
       if (isCanceled && !hasAny) status = 'stopped';
       else if (hasAny) status = 'done';
       else if (gone) status = 'gone';
-      else if (m.asset) status = 'loading';
-      else status = 'waiting';
+      /* Нет слова службы о конце и нет текста — это ровно то, что официальный
+         клиент зовёт «ответ ещё пишется»: он показывает живой ход размышления.
+         Своих надписей «готовится/ідёт» не выдумываем. */
+      else status = 'loading';
       return {
         id: (old && old.id) || uid(),
         role: m.role || (old && old.role) || 'ai',
         text: text,
         status: status,
         asset: m.asset || (old && old.asset) || '',
-        note: status === 'waiting' ? 'Ответ ещё готовится…' : (status === 'stopped' ? 'Ответ отменён' : (status === 'gone' ? 'Ответ не сохранился в беседе' : ((old && old.note) || ''))),
+        note: status === 'stopped' ? 'Ответ отменён' : (status === 'gone' ? 'Ответ не сохранился в беседе' : ((old && old.note) || '')),
         messageId: m.messageId || (old && old.messageId) || '',
         queryId: m.queryId || (old && old.queryId) || '',
+        /* Когда ответ появился и когда служба закрыла обмен. Без этих
+           отметок закрытый ответ снова считался бы идущим после
+           перезагрузки — именно так и появлялось вечное «Обдумываю…» */
+        created: Number(m.created || (old && old.created) || 0),
+        answerTime: Number(m.answerTime || (old && old.answerTime) || 0),
         docModify: !!(m.docModify || (old && old.docModify)),
         meituModify: !!(m.meituModify || (old && old.meituModify)),
         blocks: blocks,
         attachments: attachments,
         steps: m.steps || (old && old.steps) || null,
+        /* События ответа: из них выводится лента шагов. Держим их только у
+           того ответа, который ещё может дописываться, — у закрытого лента
+           уже собрана, а сами события хранить незачем. */
+        events: over ? [] : (m.events || (old && old.events) || []),
         thinkOpen: (old && typeof old.thinkOpen === 'boolean') ? old.thinkOpen : undefined,
+        /* Секунды, что мы считаем сами, пока ответ дописывается после
+           перезагрузки: настоящего хода рассуждений ещё нет. */
+        thinkSecs: Number((old && old.thinkSecs) || 0),
         enriched: !!(old && old.enriched) || blocks.length > 0,
         /* Служба закрыла обмен (отмена или время окончания) — за таким
            ответом больше не присматриваем и живой вид не включаем. */
@@ -542,32 +650,23 @@
   }
 
   /* Готовим ответ: текст и вложения в том виде, в каком их показывает сам клиент.
-     Если файл служба отдаёт из своей копии (а там ещё старая пустота),
-     читаем его ещё раз с меткой свежести — иначе так и будет казаться,
-     что ответа нет, хотя он уже есть. */
+     Копий браузер не держит — всегда читаем сам файл ответа. */
   async function readAnswer(asset, fresh) {
-    const kept = fresh ? null : loadAnswer(asset);
-    if (kept) return { text: kept.text || '', blocks: kept.blocks || [], steps: kept.steps || null, done: !!kept.done, empty: false };
-    /* Файл ответа читаем двумя способами: как есть и с меткой свежести.
-       Если служба отдаёт старую пустую версию из своей копии — второй способ
-       её обходит; если адрес со меткой не принимается — выручает первый. */
-    let out = { text: '', blocks: [], steps: null, done: false, empty: true };
-    const ways = fresh ? [true, false] : [false, true];
-    for (let i = 0; i < ways.length; i++) {
-      try {
-        const r = await api.answerParts(asset, ways[i]);
-        const blocks = await api.enrichFiles(r.groups);
-        const text = r.text || '';
-        /* Из событий ответа собираем ленту шагов — она нужна и в переписке. */
-        const steps = ingestStepsPayloads(null, r.payloads);
-        const good = !!String(text).trim() || !!(blocks && blocks.length);
-        out = { text: text, blocks: blocks, steps: stepsEmpty(steps) ? null : steps, done: !!r.done, empty: !good };
-        if (good) break;
-      } catch (e) { /* другим способом */ }
-    }
-    /* Если сведения о части файлов не пришли или ответ вышел пустым, сборку
-       не запоминаем: иначе она останется насовсем и файлы будут пропадать. */
-    if (out.blocks && !out.blocks.incomplete && !out.empty) saveAnswer(asset, { text: out.text, blocks: out.blocks, steps: out.steps, done: out.done });
+    /* Файл ответа читаем один раз — как сам клиент. Второй заход «по адресу
+       со меткой свежести» ответа не давал (служба на такую метку отвечает
+       пустой страницей), но занимал те же секунды: из-за него порция старых
+       сообщений стояла на месте вдвое дольше. */
+    let out = { text: '', blocks: [], payloads: [], done: false, empty: true };
+    try {
+      const r = await api.answerParts(asset, !!fresh);
+      const blocks = await api.enrichFiles(r.groups);
+      /* События ответа отдаём как есть: лента шагов выводится из них одним
+         и тем же правилом — что в живом ответе, что в переписке. */
+      out = { text: r.text || '', blocks: blocks, payloads: r.payloads || [], done: !!r.done, empty: !(String(r.text || '').trim() || (blocks && blocks.length)) };
+    } catch (e) { /* не открылось — попробуем позже */ }
+    /* Ответ закрыт — файл больше не перечитываем: разбор старых ответов
+       весит мегабайты, а копию мы не держим. */
+    if (out.done && (String(out.text || '').trim() || (out.blocks && out.blocks.length))) markRead(asset);
     return out;
   }
 
@@ -577,28 +676,74 @@
      своя ниточка, ждать друг друга им не нужно. */
   /* Вложения, которые вы прикладывали сами: подтягиваем размер и превью. */
   async function fillAttachments(list) {
-    /* Ваши файлы и готовые файлы ответа — в одном месте, для всех сообщений. */
-    const withFiles = list.filter((m) => m.attachments && m.attachments.length);
-    await Promise.all(withFiles.map(async (m) => {
-      try { m.attachments = await api.enrichAttachments(m.attachments); } catch (e) { /* оставляем как есть */ }
+    const tAtt = performance.now();
+    /* Ваши файлы и готовые файлы ответа — в одном месте, для всех сообщений.
+       Как в официальном клиенте: сведения обо всех файлах порции спрашиваем
+       одним запросом, а не по запросу на сообщение — так порция собирается
+       заметно быстрее. */
+    const withFiles = list.filter((m) => m.attachments && m.attachments.length && m.attachments.some((a) => a && !a.preview));
+    if (!withFiles.length) return;
+    const flat = [];
+    const marks = withFiles.map((m) => {
+      const from = flat.length;
+      flat.push.apply(flat, m.attachments);
+      return { m: m, from: from, n: m.attachments.length };
+    });
+    let done = null;
+    try { done = await api.enrichAttachments(flat); } catch (e) { return; }
+    if (!done || done.length !== flat.length) return;
+    marks.forEach((k) => {
+      const got = done.slice(k.from, k.from + k.n);
+      upd(k.m, (x) => { x.attachments = got; });
+    });
+    api.mark('порция:вложения', performance.now() - tAtt, { файлов: flat.length });
+  }
+
+  /* Порция целиком: читаем ответы ВСЕЙ порции сразу (как родной клиент) и
+     раскладываем их по сообщениям напрямую — до того, как порция попадёт на
+     экран. Поэтому сообщение появляется сразу целым — текст и файлы вместе,
+     без промежуточного «сначала файлы, потом текст». */
+  async function fillListWhole(list) {
+    const tWhole = performance.now();
+    await fillAttachments(list);
+    const need = (list || []).filter((m) => m && m.role === 'ai' && m.asset && !m.enriched && !readDone.has(m.asset));
+    if (!need.length) return;
+    await Promise.all(need.map(async (m) => {
+      /* У дописывающегося ответа — свежая версия файла, у готового — обычная. */
+      const r = await readAnswer(m.asset, !m.over).catch(() => null);
+      if (!r) return;
+      upd(m, (x) => {
+        if (String(r.text || '').trim()) x.text = r.text;
+        if (r.blocks && r.blocks.length) x.blocks = r.blocks;
+        /* Лента шагов — из событий ответа: тем же правилом, что в живом ответе. */
+        applyEvents(x, r.payloads, false, true);
+        x.enriched = !r.empty;
+        if (r.done) x.done = true;
+      });
     }));
+    api.mark('порция:ответы прочитаны', performance.now() - tWhole, { ответов: need.length });
   }
 
   async function fillAnswers(list) {
     answersLeft++;
-    const order = list.filter((m) => m.role === 'ai' && m.asset);
+    /* Как и в prefill: во время ответа старые файлы не разбираем — иначе
+       страница не отвечает, пока набираешь текст. */
+    if (busy) { laterFill = true; laterRelease(); answersLeft--; return; }
+    const order = list.filter((m) => m.role === 'ai' && m.asset && !reads.has(m.id) && !readDone.has(m.asset));
     await Promise.all([
       fillAttachments(list),
-      Promise.all(order.map(async (m) => {
+      inBatches(order, 2, async (m) => {
+      reads.add(m.id);
       try {
-        const r = await readAnswer(m.asset);
+        /* У дописывающегося ответа — свежая версия файла, у готового — обычная. */
+        const r = await readAnswer(m.asset, !m.over);
         /* Ответ отменён службой (в том числе со стороны другого клиента):
            показываем то, что успело прийти, но дальше его не ждём —
            ни повторов, ни «Обдумываю…» над пустым местом. */
         if (m.canceled) {
           patch(m.id, (x) => {
-            if (!r.empty) { x.text = r.text; x.blocks = r.blocks; }
-            x.steps = adoptSteps(x.steps, r.steps);
+            if (!r.empty) { if (String(r.text || '').trim()) x.text = r.text; if (r.blocks && r.blocks.length) x.blocks = r.blocks; }
+            applyEvents(x, r.payloads, false, true);
             const any = !!String(x.text || '').trim() || !!(x.blocks && x.blocks.length);
             x.status = any ? 'done' : 'stopped';
             x.note = any ? '' : 'Ответ отменён';
@@ -609,10 +754,13 @@
         if (r.empty) {
           /* Ответ уже есть, но пока пуст: служба может дописывать его.
              Показываем «готовится» и заглядываем в него ещё раз. */
+          const liveNow = (m.id === newestAiId());
           patch(m.id, (x) => {
             if (!String(x.text || '').trim() && !(x.blocks && x.blocks.length)) {
-              x.status = 'waiting';
-              x.note = 'Ответ ещё готовится…';
+              /* «Готовится» показываем только у самого свежего ответа: у более
+                 старых обмен уже закрыт, и ждать под ними нечего. */
+              x.status = liveNow ? 'waiting' : 'gone';
+              x.note = liveNow ? 'Ответ ещё готовится…' : 'Ответ не сохранился в беседе';
             }
             x.enriched = true;
           }, false);
@@ -620,9 +768,12 @@
           return;
         }
         patch(m.id, (x) => {
-          x.text = r.text;
-          x.blocks = r.blocks;
-          x.steps = adoptSteps(x.steps, r.steps);
+          /* Как в официальном клиенте: текст самого сообщения остаётся на
+             месте, даже если в файле ответа текста нет. Иначе в беседе
+             оставались одни только файлы. */
+          if (String(r.text || '').trim()) x.text = r.text;
+          if (r.blocks && r.blocks.length) x.blocks = r.blocks;
+          applyEvents(x, r.payloads, false, true);
           x.status = 'done';
           x.note = '';
           x.enriched = true;
@@ -632,14 +783,16 @@
           /* Файл ответа мог ещё не открыться — это не повод показывать
              ошибку: продолжаем за ним присматривать. */
           if (!String(x.text || '').trim() && !(x.blocks && x.blocks.length)) {
-            x.status = 'waiting';
-            x.note = 'Ответ ещё готовится…';
+            /* Ждём только самый свежий ответ: у старых обмен уже закрыт. */
+            const liveNow = (m.id === newestAiId());
+            x.status = liveNow ? 'waiting' : 'gone';
+            x.note = liveNow ? 'Ответ ещё готовится…' : 'Ответ не сохранился в беседе';
             return;
           }
           x.status = 'done'; x.note = 'Сохранённый ответ не открылся'; x.enriched = true;
         }, false);
-      }
-    }))]);
+      } finally { reads.delete(m.id); }
+    }) ]);
     answersLeft--;
   }
 
@@ -652,7 +805,7 @@
     try {
       const r = await readAnswer(asset, true);
       if (!r.empty) {
-        patch(mid, (x) => { x.text = r.text; x.blocks = r.blocks; x.steps = adoptSteps(x.steps, r.steps); x.status = 'done'; x.note = ''; x.enriched = true; });
+        patch(mid, (x) => { x.text = r.text; x.blocks = r.blocks; applyEvents(x, r.payloads, false, true); x.status = 'done'; x.note = ''; x.enriched = true; });
         return;
       }
     } catch (e) { /* попробуем ещё раз */ }
@@ -663,7 +816,7 @@
   /* Сколько ждём ответ, который служба ещё не выложила. Всё, что старше,
      считаем не «в пути», а пустым местом — иначе старые сообщения после
      перезагрузки снова выглядят как идущая генерация. */
-  const FRESH_MS = 20 * 60 * 1000;
+  const FRESH_MS = 5 * 60 * 1000;
   function isGone(m) {
     if (!m || m.role !== 'ai') return false;
     if (m.canceled || Number(m.answerTime || 0) > 0) return false;
@@ -672,119 +825,157 @@
     return (Date.now() - m.created) > FRESH_MS;
   }
 
+  /* Ждать «текст вот-вот выложат» имеет смысл только у самого свежего ответа.
+     У более старых пустых ответов обмен давно закрыт: надпись «Ответ ещё
+     готовится…» под ними ложная — именно из-за неё после перезагрузки
+     казалось, что старый ответ всё ещё грузится. */
+  function newestAiId() {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m && m.role === 'ai') return m.id;
+    }
+    return '';
+  }
+
+  /* Последняя реплика беседы, если это ответ службы. Так же, как в официальном
+     клиенте: недописанным бывает только самый последний ответ. */
+  function tailAi() {
+    const last = messages.length ? messages[messages.length - 1] : null;
+    return (last && last.role === 'ai') ? last : null;
+  }
+
+  /* Ответы, которые остановили мы сами в этой сессии: их больше не ждём.
+     Про всё остальное спрашиваем службу — она одна знает, закрыт ли обмен. */
+  let stopCache = { chat: '', at: 0, ids: new Set() };
+  function stoppedLocally(mid) {
+    if (!mid || !chatId) return false;
+    if (stopCache.chat !== chatId) stopCache = { chat: chatId, at: Date.now(), ids: new Set() };
+    return stopCache.ids.has(String(mid));
+  }
+
   /* Ответы, которые служба ещё не выложила: сам текст лежит отдельным
      файлом и появляется не сразу — иногда заметно позже, чем показывает
      сам сайт. За такими сообщениями присматриваем, пока текст не придёт. */
   function pendingAnswers() {
-    return messages.filter((m) => m.role === 'ai' && m.asset
-      /* Отменённый ответ так и останется пустым: за ним не присматриваем. */
-      && !m.canceled && !isGone(m)
-      && !String(m.text || '').trim() && !(m.blocks && m.blocks.length));
+    /* За недописанным текстом присматриваем только у самого последнего ответа —
+       как это делает официальный клиент: старые обмены служба уже закрыла.
+       Небольшая отсрочка после закрытия обмена — на случай, когда текст
+       выкладывают на несколько секунд позже; затем присмотр прекращается. */
+    const t = tailAi();
+    if (!t || !t.asset) return [];
+    if (t.canceled || stoppedLocally(t.messageId)) return [];
+    if (svcSaysClosed() && t.created && (Date.now() - t.created) > 3 * 60 * 1000) return [];
+    if (String(t.text || '').trim() || (t.blocks && t.blocks.length)) return [];
+    const closed = Number(t.answerTime || 0) * 1000;
+    if (closed) return (Date.now() - closed) > 90 * 1000 ? [] : [t];
+    return isGone(t) ? [] : [t];
   }
-
-  let ansTimer = 0;
-  let ansId = '';
-  let ansTries = 0;
-  let ansBusy = false;
 
   /* Свежий ответ, который служба ещё не выложила: ни текста, ни файла. За ним
      тоже присматриваем — иначе после перезагрузки он остался бы навсегда
      «Ответ ещё готовится…». Вопрос при этом никуда не отправляем. */
   function freshEmptyTail() {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      if (!m || m.role !== 'ai') continue;
-      if (String(m.text || '').trim() || (m.blocks && m.blocks.length)) return null;
-      return m.canceled ? null : m;
-    }
-    return null;
+    /* Служба ещё не завела ответ: последняя реплика в беседе — мой вопрос. */
+    const last = messages.length ? messages[messages.length - 1] : null;
+    if (!last || last.role !== 'user') return null;
+    return last;
   }
 
-  /* Возвращаемся к недополученному ответу снова и снова — пока он не
-     появится. Никаких «пары попыток»: ответ может выкладываться и через
-     минуту, и через пять, поэтому ждём столько, сколько нужно. */
-  function watchAnswers(d, force) {
-    if (!d || !d.chatId || demo) return;
-    if (force) { clearTimeout(ansTimer); ansTimer = 0; ansId = ''; ansTries = 0; }
-    if (ansTimer || ansBusy) return;
-    const token = d.id;
-    if (ansId !== token) { ansId = token; ansTries = 0; }
-    const step = () => {
-      ansTimer = 0;
-      if (currentId !== token) return;
-      if (!pendingAnswers().length && !freshEmptyTail()) { ansTries = 0; return; }
-      /* Ответ ещё не выложен — показываем живой вид и держим «Остановить». */
-      if (liveTakeOver(d)) return;
-      ansTries++;
-      if (ansTries > 150) {
-        pendingAnswers().forEach((m) => patch(m.id, (x) => {
-          x.note = 'Ответ всё ещё готовится — загляните чуть позже';
-        }, false));
-        return;
-      }
-      ansBusy = true;
-      /* Заглядываем прямо в файл ответа — свежим чтением, без копии службы, —
-         и параллельно сверяемся с беседой: текст может появиться и там. */
-      Promise.all(pendingAnswers().map(async (m) => {
-        try {
-          const r = await readAnswer(m.asset, true);
-          if (r.empty) return;
-          patch(m.id, (x) => { x.text = r.text; x.blocks = r.blocks; x.steps = adoptSteps(x.steps, r.steps); x.status = 'done'; x.note = ''; x.enriched = true; });
-        } catch (e) { /* файл ещё не открывается — ждём дальше */ }
-      })).then(() => refreshNewest(d)).catch(() => {}).then(() => {
-        ansBusy = false;
-        if (currentId !== token) return;
-        if (!pendingAnswers().length && !freshEmptyTail()) { ansTries = 0; return; }
-        ansTimer = setTimeout(step, ansTries < 20 ? 2000 : (ansTries < 60 ? 5000 : 10000));
-      });
-    };
-    ansTimer = setTimeout(step, 1500);
+  /* Ответ порции приходит позже строки: обновляем сообщение и, если оно уже
+     стоит на экране, обновляем и саму строку. Если строка ещё в запасе (её
+     порцию только готовят), хватает самого сообщения — на экран оно попадёт
+     уже наполненным. */
+  function upd(m, fn) {
+    if (!m) return;
+    fn(m);
+    if (messages.some((x) => x.id === m.id)) patch(m.id, (x) => fn(x), false);
   }
 
   /* То же самое, но для порции, которая пока лежит «в запасе» и ещё не на экране. */
   async function prefill(list) {
     answersLeft++;
-    const order = list.filter((m) => m.role === 'ai' && m.asset && m.status === 'loading');
+    /* Пока за текущим ответом работает поток, тяжёлые файлы старых ответов не
+       читаем: у старого ответа файл весит больше мегабайта, а его разбор
+       занимает главный поток — из-за этого окно подвисало, а набранный текст
+       отставал. Как только ответ закончится, добёрем (см. fillMissing). */
+    if (busy) { laterFill = true; laterRelease(); answersLeft--; return; }
+    /* Готовый ответ открываем у каждого сообщения, у которого он есть, — так
+       же, как это делает сам клиент при разборе старой беседы: он смотрит не
+       на то, как строка выглядит на экране, а на то, что у сообщения есть
+       файл ответа. Раньше здесь стояла оговорка «только у ответов, которые
+       выглядят пишущимися», и у ответа с вложениями текст не открывался
+       вовсе: на экране оставались одни файлы. */
+    const order = list.filter((m) => m.role === 'ai' && m.asset && !m.enriched && !reads.has(m.id) && !readDone.has(m.asset));
     await Promise.all([
       fillAttachments(list),
-      Promise.all(order.map(async (m) => {
+      inBatches(order, 2, async (m) => {
+      reads.add(m.id);
       try {
-        const r = await readAnswer(m.asset);
-        m.text = r.text;
-        m.blocks = r.blocks;
-        m.steps = adoptSteps(m.steps, r.steps);
-        m.enriched = true;
-        if (r.empty) { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; return; }
+        /* У дописывающегося ответа просим свежую версию файла, у готового —
+           обычную (её держит копия браузера). */
+        const r = await readAnswer(m.asset, !m.over);
+        upd(m, (x) => {
+          /* Текст, пришедший в самом сообщении, пустым ответом не затираем. */
+          if (String(r.text || '').trim()) x.text = r.text;
+          if (r.blocks && r.blocks.length) x.blocks = r.blocks;
+          applyEvents(x, r.payloads, false, true);
+          x.enriched = true;
+          const got = !!String(x.text || '').trim() || !!(x.blocks && x.blocks.length);
+          if (got) { x.status = 'done'; x.note = ''; return; }
+          /* Файл ответа пуст. Обмен закрыт — ждать нечего; обмен открыт —
+             ответ ещё пишется, за ним присматривает сторож. */
+          if (m.over) { x.status = 'gone'; x.note = 'Ответ не сохранился в беседе'; }
+          else { x.status = 'loading'; x.note = ''; }
+        });
       } catch (e) {
-        m.note = 'Сохранённый ответ не открылся';
-        m.enriched = true;
-      }
-      m.status = 'done';
-    }))]);
+        upd(m, (x) => {
+          x.enriched = true;
+          if (!String(x.text || '').trim() && m.over) x.note = 'Сохранённый ответ не открылся';
+        });
+      } finally { reads.delete(m.id); }
+    }) ]);
+    api.mark('добор старых ответов', performance.now() - openAt, { ответов: order.length });
     answersLeft--;
   }
 
   /* Заранее забираем следующую, более старую порцию — чтобы прокрутка вверх
-     была мгновенной. Тексты её ответов догружаем уже после первой порции,
-     чтобы не мешать первой отрисовке. */
+     была мгновенной. Строки её встают сразу, а ответы читаются после того,
+     как порция уже на экране — как в самом клиенте. */
+  /* Старые сообщения подаём только по просьбе читателя: у начала ленты стоит
+     кнопка, и порцию заказывает она одна. Ни прокрутка, ни таймер их больше не
+     подтягивают — а всё остальное как было: порция встаёт на место сразу,
+     ответы дочитываются в её строках, место чтения держится. */
+  function loadOlderMore() {
+    if (demo || histBusy || !histHasMore) return;
+    loadOlder();
+  }
+
   /* Следующую (более старую) порцию просим только когда ответы уже на экране
      и браузер свободен: иначе она отбирает время у того, что человек читает. */
   function scheduleOlder(d) {
     if (!d || !histHasMore) return;
     setTimeout(() => {
       if (currentId !== d.id || histBusy || histPrefetch) return;
-      if (answersLeft) { scheduleOlder(d); return; }
+      /* Раньше порция ждала, пока «успокоятся» ответы. У беседы с незакрытым
+         ответом это не наступает никогда — и порция не заказывалась вовсе.
+         Теперь следующую порцию просим сразу: пока человек листает к началу
+         ленты, она уже лежит готовой. */
       prefetchOlder(d);
-    }, 1200);
+    }, 400);
   }
 
   async function prefetchOlder(d, gate) {
-    if (demo || !d || !d.remote || !d.chatId || !histHasMore) return;
+    if (demo || !d || !d.chatId || !histHasMore) return;
     const page = histPage + 1;
     if (histPrefetch && histPrefetch.chatId === d.chatId && histPrefetch.page === page) return;
-    histPrefetch = { chatId: d.chatId, dialogId: d.id, page: page, createTime: histCreate, list: null, hasMore: false, busy: true };
+    histPrefetch = { chatId: d.chatId, dialogId: d.id, page: page, createTime: histCreate, list: null, hasMore: false, busy: true, promise: null };
     try {
-      const r = await api.messageList(d.chatId, page, histCreate, HIST_SIZE);
+      /* Обещание порции кладём рядом с ней самой: если читатель дойдёт до
+         начала ленты, пока запрос ещё в пути, он дождётся этой же порции,
+         а не станет просить её заново. */
+      const task = readPage(d.chatId, page, HIST_SIZE, histCreate);
+      histPrefetch.promise = task.catch(() => null);
+      const r = await task;
       if (currentId !== d.id || !histPrefetch || histPrefetch.page !== page) return;
       const list = toUi(r.list);
       histPrefetch.list = list;
@@ -793,13 +984,98 @@
       if (!list.length) { histHasMore = false; return; }
       if (gate) { try { await gate; } catch (e) { /* не мешаем */ } }
       if (currentId !== d.id) return;
-      await prefill(list);
+      /* Порция лежит готовой, но на экран её подаёт только кнопка: сама она
+         не подставляется. */
     } catch (e) {
       if (histPrefetch && histPrefetch.page === page) histPrefetch = null;
     }
   }
 
+  /* Что сейчас на экране и чего служба пока не выложила: только что заданный
+     вопрос и идущий ответ. Нужно, чтобы свежая порция беседы с задержкой
+     не унесла их с экрана. */
+  function pendingPair() {
+    const u = messages.filter((m) => m.role === 'user' && String(m.text || '').trim());
+    if (!u.length) return null;
+    const q = u[u.length - 1];
+    const ai = messages.filter((m) => m.role === 'ai' && (String(m.text || '').trim() || (m.steps && m.steps.parts && m.steps.parts.length)));
+    return { q: q, a: ai.length ? ai[ai.length - 1] : null };
+  }
+
+  /* Дописываем к свежей порции беседы то, чего в ней ещё нет. Без этого
+     вопрос и идущий ответ исчезали бы с экрана на время, пока служба их
+     не выложит (а после перезагрузки вновь появлялись бы). */
+  function keepLocalTail(list) {
+    const p = pendingPair();
+    if (!p) return;
+    const t = String(p.q.text || '').trim();
+    if (list.some((m) => m.role === 'user' && String(m.text || '').trim() === t)) return;
+    list.push(p.q);
+    if (p.a) list.push(p.a);
+  }
+
+  /* Одно правило чтения страниц беседы: порция читается ОТ ТЕКУЩЕГО ВРЕМЕНИ
+     назад. «Сейчас» — это отсчёт на момент чтения, а не время открытия беседы:
+     с прежней отметкой страница не содержала только что показанного обмена, и
+     показ пересобирался без своего вопроса с идущим ответом. Старые порции
+     идут от того же отсчёта, что и свежая, — тогда листание к началу ленты
+     ничего не пропускает и не повторяет. */
+  function readPage(chatId, page, size, from) {
+    return api.messageList(chatId, page, from || Date.now(), size);
+  }
+
   /* открываем беседу, которую начали не здесь: берём переписку из аккаунта */
+  /* Свежая порция последних сообщений: спросили службу → дочитали ответы всей
+     порции сразу → и только потом показали одной отрисовкой. Так открывается
+     беседа и так же работает «Загрузить ещё»: ничего не выходит на экран
+     частями, поэтому лента не дёргается. */
+  async function loadTailFresh(d) {
+    /* Пока на этой странице пишется ответ (в том числе когда мы догоняем
+       оборванный), показанное не подменяем: свежая порция беседы может ещё
+       не содержать наш вопрос — и тогда вопрос вместе с идущим ответом
+       исчезли бы с экрана. */
+    if (busy) return;
+    const token = d.id;
+    const tList = performance.now();
+    let r = null;
+    try { r = await readPage(d.chatId, 1, HIST_SIZE); } catch (e) { r = null; }
+    api.mark('служба: список беседы', performance.now() - tList, { строк: (r && r.list) ? r.list.length : 0, от_открытия: Math.round(performance.now() - openAt) });
+    if (currentId !== token) return;
+    if (!r || !r.list || !r.list.length) {
+      /* Беседа, которую ведут прямо сейчас: вопрос и идущий ответ оставляем
+         на экране — в порции службы их ещё нет. */
+      const keep = [];
+      keepLocalTail(keep);
+      messages = keep.length ? keep : [aiMsg(GREET)];
+      dialogs = dialogs.slice();
+      scrollDown();
+      return;
+    }
+    if (r.name) d.title = r.name;
+    const list = toUi(r.list);
+    /* Ответы порции — все сразу и параллельно. */
+    await fillListWhole(list);
+    if (currentId !== token) return;
+    histCreate = Date.now();
+    histPage = 1;
+    histHasMore = !!r.hasMore;
+    d.loaded = true;
+    keepLocalTail(list);
+    messages = list.length > HIST_SIZE ? list.slice(-HIST_SIZE) : list;
+    dialogs = dialogs.slice();
+    api.mark('беседа:порция на экране', performance.now() - openAt, { реплик: messages.length, всего_в_порции: list.length });
+    tailFresh = true;
+    stickBottom = true;
+    scrollDown();
+    /* Следующую порцию тихо готовим заранее — кнопка тогда отвечает сразу. */
+    if (histHasMore) scheduleOlder(d);
+    /* Ответ мог остаться недописанным: подхватываем его и продолжаем. */
+    showPendingNow(d);
+    maybeRestore(d);
+    liveTakeOver(d);
+    if (!busy) watchTail(d, true);
+  }
+
   async function loadRemote(d, keep) {
     /* keep — оставить на экране то, что уже показано, и заменить его
        только когда придёт полная переписка из аккаунта. */
@@ -810,38 +1086,15 @@
     histBusy = false;
     histCreate = Date.now();
     histPrefetch = null;
-    const cached = d && d.chatId ? loadHist(d.chatId) : null;
-    if (cached && cached.list && cached.list.length) {
-      histCreate = cached.createTime || Date.now();
-      const full = cached.list || [];
-      histPage = 1;
-      histHasMore = full.length > HIST_SIZE ? true : !!cached.hasMore;
-      d.loaded = true;
-      messages = toUi(full.length > HIST_SIZE ? full.slice(-HIST_SIZE) : full);
-      dialogs = dialogs.slice();
-      scrollDown();
-      /* Живой вид оборванного ответа — сразу, до подтягивания файлов. */
-      maybeRestore(d);
-      histFill = fillAnswers(messages);
-      await histFill;
-      if (currentId !== d.id) return;
-      storeMsgs(d, messages);
-      rememberHist(d);
-      scrollDown();
-      refreshNewest(d);
-      lookForAnswer(d, 6);
-      maybeRestore(d);
-      liveTakeOver(d);
-      return;
-    }
     try {
-      const r = await api.messageList(d.chatId, 1, histCreate, HIST_SIZE);
+      const r = await readPage(d.chatId, 1, HIST_SIZE, histCreate);
       if (currentId !== d.id) return;
       const list = toUi(r.list, keep ? messages : []);
       if (r.name) d.title = r.name;
       d.loaded = true;
       histHasMore = !!r.hasMore;
       messages = list.length ? list : (keep && messages.length ? messages : [aiMsg('В этой беседе пока нет сообщений.')]);
+      tailFresh = true;
       dialogs = dialogs.slice();
       scrollDown();
       if (histHasMore) scheduleOlder(d);
@@ -851,9 +1104,8 @@
       if (histHasMore && !histPrefetch) scheduleOlder(d);
       /* Полный слепок беседы: текст, вложения и готовые файлы ответов. */
       storeMsgs(d, messages);
-      rememberHist(d);
       scrollDown();
-      lookForAnswer(d, 6);
+      watchTail(d, true);
       maybeRestore(d);
       liveTakeOver(d);
     } catch (e) {
@@ -864,39 +1116,17 @@
     }
   }
 
-  /* Складываем переписку в память браузера, чтобы в следующий раз
-     показать её сразу, не дожидаясь ответа службы. */
-  function rememberHist(d) {
-    if (!d || !d.chatId || demo) return;
-    /* Заодно держим место листания прямо в беседе: так оно не теряется,
-       даже когда запись в памяти браузера уже вытеснена другими. */
-    d.histPage = histPage;
-    d.histHasMore = histHasMore;
-    d.histCreate = histCreate;
-    /* В память браузера пишем только переписку из аккаунта: у бесед,
-       начатых здесь, она и так целиком лежит в слепке. */
-    if (!d.remote) return;
-    saveHist(d.chatId, {
-      /* Вместе с текстом кладём и слепок файлов ответа: тогда при возврате
-         картинки и проигрыватели появляются сразу, без второго прохода. */
-      list: messages.map((m) => ({ role: m.role, text: m.text, kind: m.kind, messageId: m.messageId, queryId: m.queryId, docModify: m.docModify, meituModify: m.meituModify, asset: m.asset, attachments: m.attachments, blocks: m.blocks, steps: m.steps || null, canceled: !!m.canceled, over: !!m.over })),
-      page: histPage, hasMore: histHasMore, createTime: histCreate
-    });
-  }
-
-  /* Ответ служба выкладывает отдельным файлом не сразу. Пока текста нет,
-     заглядываем за ним несколько раз — иначе на месте ответа осталось бы
-     пустое сообщение. */
-  function lookForAnswer(d) {
-    watchAnswers(d, true);
-  }
-
+  /* Место листания держим только в памяти этой сессии: браузер переписку не
+     хранит, старшие сообщения всегда читаются у службы. */
   /* Тихо сверяем самую свежую часть беседы: если появилось новое —
      дописываем только его. Уже показанное не перерисовываем: так не
      перезагружаются проигрыватели и не сбивается место чтения. */
   async function refreshNewest(d) {
     try {
-      const r = await api.messageList(d.chatId, 1, histCreate, HIST_SIZE);
+      /* Сверяем от текущего времени: страница с прежней отметкой (из момента
+         открытия) заканчивалась на ней и не содержала только что показанного
+         обмена — и показ пересобирался без своего сообщения с идущим ответом. */
+      const r = await readPage(d.chatId, 1, HIST_SIZE);
       if (currentId !== d.id) return;
       const fresh = r.list || [];
       if (!fresh.length) return;
@@ -915,10 +1145,16 @@
             || (fm.text && (!String(cur.text || '').trim() || cur.draft))
             || (fm.attachments && fm.attachments.length && !(cur.attachments && cur.attachments.length))
             || (fm.blocks && fm.blocks.length && !(cur.blocks && cur.blocks.length));
-          if (!got) return;
+          /* Отметку «служба закрыла обмен» переносим всегда — даже когда
+             нового текста нет. Иначе закрытый ответ после перезагрузки
+             оставался бы идущим, и страница следила бы за ним без конца. */
+          const closed = (fm.over && !cur.over) || (fm.canceled && !cur.canceled)
+            || (Number(fm.answerTime || 0) > 0 && !Number(cur.answerTime || 0));
+          if (!got && !closed) return;
           patch(cur.id, (x) => {
             if (fm.over && !x.over) x.over = true;
             if (fm.canceled && !x.canceled) x.canceled = true;
+            if (Number(fm.answerTime || 0) && !Number(x.answerTime || 0)) x.answerTime = Number(fm.answerTime);
             if (fm.asset && fm.asset !== x.asset) x.asset = fm.asset;
             if (fm.text && (x.draft || !String(x.text || '').trim())) { x.text = fm.text; x.draft = false; }
             if (fm.attachments && fm.attachments.length && !(x.attachments && x.attachments.length)) x.attachments = fm.attachments;
@@ -933,28 +1169,57 @@
             /* Текст уже показан, а ждать больше нечего — убираем надпись
                «готовится»: иначе она оставалась под готовым ответом. */
             if (String(x.text || '').trim() && (x.enriched || !x.asset)) { x.status = 'done'; x.note = ''; }
+            /* Обмен закрыт, а текста нет: над ответом больше не работают.
+               Файл ответа обещан — забираем текст; файла нет — показываем
+               пустое место честно, без бесконечного «Обдумываю…». */
+            if (x.over && !String(x.text || '').trim() && !(x.blocks && x.blocks.length)) {
+              if (x.asset && !x.enriched) { x.status = 'loading'; x.note = ''; }
+              else { x.status = x.canceled ? 'stopped' : 'gone'; x.note = x.canceled ? 'Ответ отменён' : 'Ответ не сохранился в беседе'; }
+            }
           }, false);
         });
+        /* Страховка на случай, когда сверить по номерам не удалось: служба
+           уже закрыла последний ответ — закрываем и у себя. */
+        const ft = fresh[fresh.length - 1];
+        const mt = messages[messages.length - 1];
+        if (ft && mt && mt.role !== 'user' && ft.role !== 'user' && !mt.over
+            && (Number(ft.answerTime || 0) > 0 || ft.canceled)) {
+          patch(mt.id, (x) => {
+            x.over = true;
+            if (Number(ft.answerTime || 0) && !Number(x.answerTime || 0)) x.answerTime = Number(ft.answerTime);
+            if (ft.canceled) x.canceled = true;
+            if (!String(x.text || '').trim() && !(x.blocks && x.blocks.length)) {
+              if (x.asset && !x.enriched) { x.status = 'loading'; x.note = ''; }
+              else { x.status = x.canceled ? 'stopped' : 'gone'; x.note = x.canceled ? 'Ответ отменён' : 'Ответ не сохранился в беседе'; }
+            }
+          }, false);
+        }
         const tail = messages.filter((m) => m.role === 'ai' && m.asset
           && (!String(m.text || '').trim() || !m.enriched));
         if (tail.length) await fillAnswers(tail);
         if (currentId !== d.id) return;
         storeMsgs(d, messages);
-        rememberHist(d);
         /* Ответ ещё не пришёл — значит служба выложит его позже.
            Продолжаем за ним присматривать, сколько бы это ни заняло. */
-        if (pendingAnswers().length || freshEmptyTail()) watchAnswers(d);
+        if (pendingAnswers().length || freshEmptyTail()) watchTail(d);
         return;
       }
       const atBottom = stickBottom;
       const next = toUi(merged, messages);
+      /* Пока свой вопрос с ответом ещё в работе, показ только дополняем:
+         свежая порция беседы может ещё не содержать их — и тогда они
+         исчезли бы с экрана сами, без всякой перезагрузки. */
+      /* Наш вопрос с идущим ответом держим на экране всегда: свежая порция
+         беседы может ещё их не содержать. Если они в ней уже есть, ничего не
+         добавляется — прежнее условие «только пока пишется» здесь было лишним. */
+      keepLocalTail(next);
       /* Ответы читаем только у новых сообщений: у показанных всё уже есть. */
       const missing = next.filter((m) => m.role === 'ai' && m.asset && !m.enriched);
       messages = next;
+    tailFresh = true;
       if (missing.length) await fillAnswers(missing);
       await tick();
       storeMsgs(d, messages);
-      rememberHist(d);
       if (atBottom) scrollDown();
     } catch (e) { /* не вышло — остаётся то, что показано */ }
   }
@@ -997,6 +1262,9 @@
         if (m.blocks && m.blocks.length && !(next.blocks && next.blocks.length)) next.blocks = m.blocks;
         if (m.attachments && m.attachments.length && !(next.attachments && next.attachments.length)) next.attachments = m.attachments;
         if (m.steps && !next.steps) next.steps = m.steps;
+        /* События ответа переносим вместе с лентой: из них она собирается,
+           когда сообщение перестраивается (например, после сверки с беседой). */
+        if (m.events && m.events.length && !(next.events && next.events.length)) next.events = m.events;
         if (m.docModify) next.docModify = true;
         if (m.meituModify) next.meituModify = true;
         /* Считаем реплику найденной всегда: иначе она попадёт в список
@@ -1031,24 +1299,37 @@
   /* Ответ, который ещё не показан целиком: у него либо нет текста, либо не
      подтянулись его файлы. Именно за ним и следим. */
   function pendingTail() {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      if (!m || m.role !== 'ai') continue;
-      if (m.blocks && m.blocks.length) return null;
-      if (String(m.text || '').trim()) return (m.asset && !m.enriched) ? m : null;
-      /* Отменённый обмен закрыт службой: ждать под ним нечего и оживлять
-         нечего — иначе пустой пузырь так и простоял бы с «Обдумываю…». */
-      if (m.canceled) return null;
-      return (m.status === 'waiting' || m.status === 'loading') ? m : null;
-    }
-    return null;
+    /* Как в официальном клиенте: недописанным считаем только САМЫЙ последний
+       ответ беседы и только пока у него нет времени окончания. Остановленный
+       ответ служба закрывает — время окончания появляется, — и после
+       перезагрузки он уже не выглядит как идущий. */
+    const m = tailAi();
+    if (!m) return null;
+    if (m.canceled || m.over) return null;
+    if (stoppedLocally(m.messageId)) return null;
+    if (Number(m.answerTime || 0) > 0) return null;
+    /* Ответ, остановленный где-то ещё, служба больше не пишет: признак «идёт»
+       держим только у совсем свежей реплики либо когда служба прямо сказала,
+       что работа продолжается. Иначе после перезагрузки читателя тянуло
+       к давно остановленному сообщению. */
+    if (svcSaysClosed() && m.created && (Date.now() - m.created) > 3 * 60 * 1000) return null;
+    if (String(m.text || '').trim() || (m.blocks && m.blocks.length)) return (m.asset && !m.enriched) ? m : null;
+    return m;
   }
 
-  /* Самый свежий ответ может быть ещё не выложен службой. Смотрим именно на
-     него, а не на последнюю реплику списка: после сверки с беседой снизу
-     может оказаться приветствие, и тогда ожидание обрывалось. */
-  function waitingTail() {
-    return !!pendingTail();
+  /* Последний ответ ещё НЕ закрыт службой: у него нет времени окончания и он
+     не помечен отменённым. Это и есть правило официального клиента для
+     «обмен ещё идёт» — по нему видно, нужно ли продолжать присмотр.
+     Отличается от pendingTail() тем, что не зависит от того, показан ли уже
+     текст или файлы ответа. */
+  function tailOpen() {
+    const m = tailAi();
+    if (!m) return null;
+    if (m.canceled || m.over) return null;
+    if (stoppedLocally(m.messageId)) return null;
+    if (Number(m.answerTime || 0) > 0) return null;
+    if (svcSaysClosed() && m.created && (Date.now() - m.created) > 3 * 60 * 1000) return null;
+    return m;
   }
 
   /* Оборванный ответ снова показываем ЖИВЫМ — как это делает сам клиент,
@@ -1061,9 +1342,10 @@
     /* После перезагрузки живой вид не надеваем: он включал кнопку «Остановить»,
        писал «Ошибка генерации» и красную отметку там, где ответ уже закончен.
        Живой вид — только для ответа, который мы начали на этой же странице. */
-    if (!autoOk) { dbg('живой вид:после перезагрузки не беру'); return false; }
+    /* Оборванный ответ — это ответ, который служба ещё пишет: показываем его
+       живым и так же, и после обновления страницы. Нового вопроса при этом
+       не появляется: привязка идёт по номерам самого ответа. */
     if (busy || stream) return false;        /* ответ уже ведётся живьём */
-    if (watchNow.on || finishTimer) return false;   /* присмотр уже идёт */
     const m = pendingTail();
     if (!m) return false;
     /* Ответ служба уже закрыла (время окончания или отмена) — живой вид
@@ -1082,19 +1364,76 @@
     syncCurrent();
     dbg('живой вид:беру оборванный ответ', m.id);
     finishAfterReload(d, m.id);
+    /* Живой вид сам ничего не выясняет: без присмотра страница замирала бы
+       на «Обдумываю…» даже когда служба уже закрыла обмен. Присмотр доводит
+       ответ до конца и тихо снимает живой вид. */
+    watchTail(d, true);
     return true;
   }
 
+  /* Присмотр за хвостом беседы. Правило одно: ответ жив, пока служба не
+     закрыла обмен. Пока обмена не закрыто, время от времени заглядываем в
+     беседу и прямо спрашиваем службу; как только она закрыла — присмотр
+     заканчивается сам. Ни числа попыток, ни брошенных кругов здесь нет. */
   function watchTail(d, force) {
-    if (!d || !d.chatId || busy) return;
-    /* Присмотр с живым видом — только для ответа этой же страницы. */
-    if (!autoOk) { dbg('присмотр:после перезагрузки не поднимаю'); return; }
-    if (!waitingTail()) return;
-    if (force) { clearTimeout(recheckTimer); recheckTimer = 0; recheckId = ''; }
-    /* Ответ ещё пишется, а у нас только надпись «готовится»? Показываем
-       живой вид и даём кнопку «Остановить» — и следим дальше. */
+    if (!d || !d.chatId || demo) return;
+    const token = d.id;
+    /* Жив ли ответ: у последней реплики нет отметки о закрытии обмена либо
+       служба ещё не завела ответ на мой вопрос. */
+    const alive = () => !!tailOpen() || !!freshEmptyTail();
+    if (force) { clearTimeout(recheckTimer); recheckTimer = 0; recheckId = ''; recheckTries = 0; }
+    if (recheckTimer) return;
+    if (!alive()) return;
+    /* Очень старый пустой ответ: служба его уже не допишет — закрываем
+       спокойно, без вечных повторных загрузок. */
+    const gone = pendingTail();
+    if (gone && isGone(gone)) { restTail(gone); return; }
+    /* Ответ пишется, а на экране только надпись «готовится»: показываем его
+       живым и даём кнопку «Остановить». Дальше присмотр ведёт живой вид. */
     if (liveTakeOver(d)) return;
-    recheck(d);
+    if (recheckId !== token) { recheckId = token; recheckTries = 0; }
+    const step = () => {
+      recheckTimer = 0;
+      if (currentId !== token) return;
+      /* Пока пишет наш собственный поток, заглядывать незачем — он сам
+         сообщит об окончании. */
+      if (stream) { recheckTimer = setTimeout(step, 5000); return; }
+      if (!alive()) { restLiveView(); return; }
+      recheckTries++;
+      memNote('присмотр');
+      dbg('присмотр:шаг', { круг: recheckTries, жив: alive() });
+      /* Заглядываем в саму беседу: служба выкладывает туда текст, файлы и
+         отметку о том, что обмен закрыт. */
+      refreshNewest(d).then(() => {
+        if (currentId !== token) return;
+        if (!alive()) { restLiveView(); return; }
+        const t = pendingTail();
+        if (t && isGone(t)) { restTail(t); return; }
+        /* И прямо спрашиваем службу: она одна знает, живой ли ответ. */
+        return askTailSvc(d).catch(() => null).then((s) => {
+          if (currentId !== token) return;
+          if (s && s.ok && !s.running && !s.done) { settleTail(); return; }
+          if (!alive()) { restLiveView(); return; }
+          recheckTimer = setTimeout(step, recheckTries < 12 ? 6000 : 12000);
+        });
+      }).catch(() => {
+        if (currentId === token) recheckTimer = setTimeout(step, 12000);
+      });
+    };
+    recheckTimer = setTimeout(step, 3000);
+  }
+
+  /* Очень старый пустой ответ: служба его уже не допишет, но и ругаться
+     нельзя — ни красной отметки в списке, ни вечных повторных загрузок.
+     Закрываем его спокойно, с понятной подсказкой. */
+  function restTail(m) {
+    if (!m) return;
+    patch(m.id, (x) => {
+      if (String(x.text || '').trim() || (x.blocks && x.blocks.length)) { x.status = 'done'; x.note = ''; return; }
+      x.status = 'done';
+      x.note = 'Ответ не пришёл — задайте вопрос ещё раз, если он нужен';
+      x.steps = closeSteps(x.steps);
+    }, false);
   }
 
   /* Если ответ так и не пришёл за всё время наблюдения, показываем честный
@@ -1119,47 +1458,125 @@
   }
 
   /* Что о последнем ответе говорит сама служба: идёт он ещё или уже закончен. */
+  /* Официальное слово службы об этой беседе: идёт ли ещё работа над ответом.
+     Ответ, остановленный где-то ещё (в родном клиенте), служба больше не
+     пишет — и мы не должны считать его незаконченным. */
+  let svcRun = { at: 0, running: false, state: '' };
+  function svcRunningNow() {
+    /* Свежее (в пределах минуты) подтверждение службы, что обмен ещё идёт. */
+    return !!svcRun.running && (Date.now() - svcRun.at) < 60 * 1000;
+  }
+  /* Служба прямо сказала, что над ответом больше не работает. Пока такого
+     слова нет — молчание за отказ не считаем: иначе долгий ответ после
+     перезагрузки выглядел бы остановленным. */
+  function svcSaysClosed() {
+    return !!svcRun.at && (Date.now() - svcRun.at) < 60 * 1000 && !svcRun.running;
+  }
   function askTailSvc(d) {
     if (demo || !d || !d.chatId) return Promise.resolve(null);
-    return api.agentAnswerState(d.chatId).catch(() => null);
+    return api.agentAnswerState(d.chatId).then((s) => {
+      if (s && s.ok) svcRun = { at: Date.now(), running: !!s.running, state: String(s.state || '') };
+      return s;
+    }).catch(() => null);
   }
+
+  /* Держим вид у низа, пока свежая часть беседы догружается и пока идёт
+     незаконченный ответ: иначе позицию перебивает сохранённое место чтения
+     и читателя бросает к старому сообщению. Удержание снимается само через
+     некоторое время и сразу — как только читатель взялся листать сам. */
+  /* Слежка за лентой — по образцу официального клиента. Внизу ли читатель,
+     решает накопленное движение вверх (а не одно событие), а каждое изменение
+     ленты, пока читатель внизу, немедленно возвращает вид к низу. Именно это
+     удерживает последние сообщения на экране при подгрузке переписки. */
+  let logWatch = null, logWatchEl = null;
+  let logLastTop = 0, logUpAcc = 0, logLastH = 0;
+  let logOpenAt = 0, logExAt = 0;
+  /* Место прокрутки ленты меняем только через местную ссылку. Прямое обращение
+     к самому узлу Svelte принимает за изменение состояния, снова запускает
+     слежку за низом, а та заводит очередной таймер — от этого лента уходила
+     в бесконечный круг. */
+  function holdBottomNow() {
+    const el = logEl;
+    if (el) el.scrollTop = el.scrollHeight;
+  }
+  let lastEnterId = '';
+  function nearLogBottom() {
+    if (!logEl) return true;
+    return (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 120;
+  }
+  /* Подключаем слежку к самой ленте. Ничего не прокручиваем: только слушаем. */
+  function attachLogWatch() {
+    if (!logEl || logWatchEl === logEl) return;
+    if (logWatch && logWatch.disconnect) { try { logWatch.disconnect(); } catch (e) { /* уже отключён */ } }
+    try { logEl.removeEventListener('scroll', onLogScroll); } catch (e) { /* окна ещё нет */ }
+    logEl.addEventListener('scroll', onLogScroll, { passive: true });
+    logWatchEl = logEl;
+    try {
+      logWatch = new MutationObserver(() => {
+        if (!stickBottom) return;
+        requestAnimationFrame(holdBottomNow);
+      });
+      logWatch.observe(logEl, { childList: true, subtree: true, characterData: true });
+    } catch (e) { logWatch = null; }
+    logLastTop = logEl.scrollTop; logLastH = logEl.scrollHeight; logUpAcc = 0;
+  }
+  /* Вход в беседу (в том числе после перезагрузки) — держим низ. При обычной
+     перерисовке ленты место читателя не трогаем: иначе подгрузка старых
+     сообщений снова утаскивала вид к низу. */
+  function watchLogBottom() {
+    if (!logEl) return;
+    try { if (typeof history !== 'undefined' && history.scrollRestoration) history.scrollRestoration = 'manual'; } catch (e) { /* не критично */ }
+    const entered = lastEnterId !== currentId;
+    lastEnterId = currentId;
+    attachLogWatch();
+    if (!entered && !nearLogBottom()) return;
+    logOpenAt = Date.now();
+    logUpAcc = 0;
+    stickBottom = true;
+    attemptScrollToBottom();
+  }
+  /* Короткая подстраховка на первые мгновения: пока лента ещё собирается,
+     несколько раз доводим вид до низа (сами по себе изменения ленты тоже
+     тянут вид вниз — см. слежку выше). */
+  function attemptScrollToBottom() {
+    /* Один таймер на все случаи: повторный заход только продлевает подстраховку,
+       а не заводит второй круг вместе с первым. */
+    if (bottomPin) clearInterval(bottomPin);
+    let n = 0;
+    bottomPin = setInterval(() => {
+      n++;
+      if (stickBottom) holdBottomNow();
+      if (n >= 8) { clearInterval(bottomPin); bottomPin = 0; }
+    }, 250);
+  }
+  function startBottomPin() { watchLogBottom(); }
+  function stopBottomPin() { if (logEl) holdBottomNow(); }
+
+  /* Лента только что появилась — включаем слежку за низом. */
+  $: if (logEl && logWatchEl !== logEl) watchLogBottom();
+  /* Вход в беседу (в том числе после перезагрузки): сразу тянем вид к низу. */
+  $: if (currentId && !demo && logEl) watchLogBottom();
 
   /* Пока ответ готовится, заглядываем в беседу время от времени:
      он появится сам, без перезагрузки страницы. */
-  function recheck(d) {
-    if (!d || !d.chatId || recheckTimer) return;
-    /* После перезагрузки ничего не досматриваем и не помечаем сбоем:
-       ответ доберётся сам, когда служба его выложит. */
-    if (!autoOk) { dbg('присмотр:после перезагрузки не поднимаю'); return; }
-    const token = d.id;
-    if (recheckId !== token) { recheckId = token; recheckTries = 0; }
-    const step = () => {
-      recheckTimer = 0;
-      if (currentId !== token) return;
-      if (recheckTries >= 45 || busy) {
-        if (currentId === token && busy) { recheckTimer = setTimeout(step, 5000); return; }
-        if (recheckTries >= 45) {
-          /* Перед честным итогом сверимся со службой: если она ещё работает
-             над ответом, ждём дальше, а не пишем «ответ не пришёл». */
-          askTailSvc(d).then((s) => {
-            if (currentId !== token) return;
-            if (s && s.ok && (s.running || s.done) && !s.canceled) { recheckTries = 0; recheckTimer = setTimeout(step, 12000); return; }
-            settleTail();
-          });
-        }
-        return;
-      }
-      recheckTries++;
-      dbg('хвост:шаг', { попытка: recheckTries, ждёт: waitingTail() });
-      refreshNewest(d).then(() => {
-        if (currentId !== token) return;
-        if (!waitingTail()) return;
-        if (recheckTries >= 45) return;
-        /* Первые минуты заглядываем часто, потом реже — но не бросаем. */
-        recheckTimer = setTimeout(step, recheckTries < 10 ? 6000 : 12000);
-      });
-    };
-    recheckTimer = setTimeout(step, 5000);
+  /* Служба закрыла обмен, а строка в памяти ещё считалась «открытой»:
+     тихо возвращаем страницу в обычный вид — без красных отметок,
+     без «Ошибка генерации» и без повторных загрузок переписки. */
+  function restLiveView() {
+    const t = tailAi();
+    const empty = !!(t && t.role !== 'user' && !String(t.text || '').trim() && !(t.blocks && t.blocks.length));
+    const closed = empty ? Number(t.answerTime || 0) * 1000 : 0;
+    /* Служба закрыла обмен, за текстом заглядывали, а его так и нет:
+       показываем пустое место честно — без «готовится» и без точек. */
+    if (empty && closed && (Date.now() - closed) > 90 * 1000) {
+      patch(t.id, (x) => {
+        if (x.asset && !x.enriched) { x.status = 'loading'; x.note = ''; }
+        else { x.status = x.canceled ? 'stopped' : 'gone'; x.note = x.canceled ? 'Ответ отменён' : 'Ответ не сохранился в беседе'; }
+      }, false);
+    }
+    if (stream) return;   /* свой поток ещё пишет — не мешаем */
+    if (recoverMid) endRecover();
+    if (busy) { busy = false; syncCurrent(); }
   }
 
   /* «Поделиться»: открываем доступ к файлу и сразу открываем вкладку
@@ -1188,72 +1605,99 @@
     const top = r.top;
     return () => {
       if (!visible || !logEl || !el.isConnected) return;
+      const box = logEl;
       const d = el.getBoundingClientRect().top - top;
-      if (d) logEl.scrollTop += d;
+      if (d && box) box.scrollTop += d;
     };
   }
 
-  /* старые сообщения показываем при прокрутке вверх — как на самом сайте */
+  /* Ставим порцию старых строк на место и удерживаем место чтения. Строки
+     встают сразу, а ответы (текст и файлы) подставляются в них по мере
+     чтения — как в официальной ленте. */
+  async function placeOlder(d, older, anchorId) {
+    const fix = captureAnchor(anchorId || (messages.length ? messages[0].id : ''));
+    messages = older.concat(messages);
+    await tick();
+    if (fix) fix();
+    /* И ещё раз на следующем кадре: высоты строк устаиваются чуть позже,
+       так место чтения закрепляется точно и лента не дёргается. */
+    requestAnimationFrame(() => { if (fix) fix(); });
+    storeMsgs(d, messages);
+    memNote('порция');
+    if (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)
+        || older.some((m) => (m.attachments || []).some((a) => a && !a.preview))) {
+      prefill(older).then(() => { storeMsgs(d, messages); }).catch(() => {});
+    }
+  }
+
+  /* Кнопка «Загрузить ещё» у начала ленты: старые сообщения подаём только
+     по просьбе читателя. Сначала пробуем свой слепок — из уже полученных
+     записей порция встаёт мгновенно; если слепок исчерпан, берём следующую
+     страницу у службы. */
   async function loadOlder() {
+    const tOlder = performance.now();
     if (demo || histBusy || !histHasMore || !logEl) return;
     const d = dialogs.filter((x) => x.id === currentId)[0];
     if (!d) return;
-    /* Беседа, начатая здесь: старые сообщения лежат в своём слепке,
-       сеть для этого не нужна. */
-    if (!d.remote) { loadOlderLocal(d); return; }
-    if (!d.chatId) return;
-    const page = histPage + 1;
-    const mine = histPrefetch && histPrefetch.chatId === d.chatId && histPrefetch.dialogId === d.id && histPrefetch.page === page ? histPrefetch : null;
-    if (mine && mine.busy) return; /* порция уже в пути — второй раз не просим */
-    const anchorId = messages.length ? messages[0].id : '';
+    /* Занятыми помечаем себя до ожидания: пока порция идёт, кнопка больше
+       не запускает подгрузку. */
     histBusy = true;
+    const anchorId = messages.length ? messages[0].id : '';
     try {
+      /* Старшие записи читаем у службы — порцией целиком, как при открытии
+         беседы. У беседы, начатой здесь, старше ничего нет. */
+      if (!d.chatId) { histHasMore = false; return; }
+      /* Пометку «беседа из аккаунта» могло не донести прошлое сохранение —
+         для чтения старых сообщений достаточно самого номера беседы. */
+      if (!d.remote) d.remote = true;
+      const page = histPage + 1;
+      /* Граница переписки — та же, что при входе в беседу («сейчас»), а
+         дальность задаётся номером страницы: так порции идут строго одна за
+         другой, без пропусков. */
+      const mine = histPrefetch && histPrefetch.chatId === d.chatId && histPrefetch.dialogId === d.id && histPrefetch.page === page ? histPrefetch : null;
+      /* Порция уже в пути: второй раз не просим, а дожидаемся этой же. */
+      if (mine && mine.busy) {
+        if (mine.promise) {
+          try { await Promise.race([mine.promise, new Promise((z) => setTimeout(z, 4000))]); } catch (e) { /* ниже попросим заново */ }
+        }
+        await tick();
+        if (currentId !== d.id) return;
+      }
       let list, hasMore;
       if (mine && mine.list) {
         list = mine.list;
         hasMore = !!mine.hasMore;
         histPrefetch = null;
       } else {
-        const r = await api.messageList(d.chatId, page, histCreate, HIST_SIZE);
+        const r = await readPage(d.chatId, page, HIST_SIZE, histCreate);
         if (currentId !== d.id) return;
         list = toUi(r.list);
         hasMore = !!r.hasMore;
       }
-      /* За один заход поднимаем две порции: так старых сообщений приходит
-         столько же, сколько и при обычном листании на самом сайте. */
-      let pages = 1;
-      if (list.length >= HIST_SIZE && hasMore) {
-        const r2 = await api.messageList(d.chatId, page + 1, histCreate, HIST_SIZE);
-        if (currentId !== d.id) return;
-        const more = toUi(r2.list);
-        if (more.length) { list = more.concat(list); hasMore = !!r2.hasMore; pages = 2; }
-      }
+      /* Одна порция — один запрос (десять сообщений, как в официальной ленте),
+         поэтому второй запрос подряд не нужен: он только удваивал ожидание. */
       if (!list.length) { histHasMore = false; return; }
-      histPage = page + pages - 1;
+      histPage = page;
       histHasMore = hasMore;
       const older = dropKnown(list);
       if (!older.length) return;
-      const fix = captureAnchor(anchorId);
-      messages = older.concat(messages);
-      await tick();
-      if (fix) fix();
-      if (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)) {
-        await fillAnswers(older);
-        await tick();
-        if (fix) fix();
-      }
+      if (currentId !== d.id) return;
+      /* Ответы всей порции читаем ДО вставки: на экран порция выходит одним
+         куском, целиком, поэтому лента не дёргается, а место чтения стоит. */
+      await fillListWhole(older);
+      if (currentId !== d.id) return;
+      await placeOlder(d, older, anchorId);
       if (histHasMore) scheduleOlder(d);
-      storeMsgs(d, messages);
-      rememberHist(d);
+      api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page });
     } catch (e) {
-      histHasMore = false;
+      /* Связь подвела — кнопку не убираем: пусть читатель попробует снова.
+         Спрятав её здесь, мы лишали бы его старых сообщений до перезагрузки. */
       histPrefetch = null;
     } finally {
       histBusy = false;
     }
   }
 
-  /* Показываем предыдущую порцию из своего слепка беседы. */
   /* Оставляем только то, чего в беседе ещё нет. Сверяем и по номеру
      сообщения, и по самому тексту: служба может хранить несколько копий
      одного обмена, а показывать одну и ту же строку дважды незачем. */
@@ -1269,27 +1713,6 @@
     });
   }
 
-  async function loadOlderLocal(d) {
-    const full = d.msgs || [];
-    const shown = messages.length;
-    const start = Math.max(0, full.length - shown);
-    const from = Math.max(0, start - HIST_SIZE * 2);
-    if (from >= start) { histHasMore = false; return; }
-    const older = dropKnown(toUi(full.slice(from, start)));
-    if (!older.length) { histHasMore = false; return; }
-    histHasMore = from > 0;
-    const fix = captureAnchor(messages.length ? messages[0].id : '');
-    messages = older.concat(messages);
-    await tick();
-    if (fix) fix();
-    if (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)) {
-      await fillAnswers(older);
-      await tick();
-      if (fix) fix();
-    }
-    storeMsgs(d, messages);
-  }
-
   /* Трогал ли читатель беседу сам. Нужно, чтобы подгрузка старых сообщений
      шла только по его прокрутке, а не сама собой: при обновлении страницы
      вид на миг оказывается у начала беседы, и автоподгрузка вытаскивала бы
@@ -1297,22 +1720,46 @@
   let logUserAt = 0;
   function markLogUser() { logUserAt = Date.now(); }
 
+  /* Колесо вверх — читатель уходит от низа: удержание низа отпускаем тут же,
+     не дожидаясь, пока он отойдёт «достаточно далеко». */
+  function onWheel(e) {
+    markLogUser();
+    if (e && e.deltaY < 0) stickBottom = false;
+    else if (e && e.deltaY > 0 && logEl && (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 80) stickBottom = true;
+  }
+
   function onLogScroll() {
     if (!logEl || demo) return;
-    /* Читатель внизу — держимся за низ; отмотал вверх — больше не дёргаем. */
-    stickBottom = (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 140;
-    if (logEl.scrollTop > 24 || !histHasMore || histBusy) return;
-    /* Без недавнего движения руки считаем этот подскок перерисовкой, а не
-       листанием: старые сообщения за ним не тянем. */
-    if (Date.now() - logUserAt > 1500) return;
-    loadOlder();
+    const top = logEl.scrollTop, h = logEl.scrollHeight, ch = logEl.clientHeight;
+    /* Пока лента только собирается после входа в беседу, её собственные сдвиги
+       (подстановка сохранённого места чтения, подгрузка переписки) за уход
+       читателя не считаем — иначе удержание низа гасло, и вид застревал на
+       старом сообщении. */
+    if (Date.now() - logOpenAt < 2500 && (Date.now() - logUserAt) > 1500) {
+      stickBottom = true; holdBottomNow(); logLastTop = top; logLastH = h; logUpAcc = 0; return;
+    }
+    const up = logLastTop - top;          /* движение вверх с прошлого раза */
+    const grew = h - logLastH;            /* лента подросла */
+    const fromBottom = h - ch - top;      /* сколько до низа */
+    const byHand = (Date.now() - logUserAt) < 3000;   /* это рука читателя */
+    if (byHand && up > 0) logUpAcc += up; else if (!byHand || up < 0) logUpAcc = 0;
+    /* Как в оригинале: у низа — держимся за низ; рукой вверх — сразу отпускаем.
+       Раньше отпускание требовало «накопленного» движения без роста ленты, но
+       живая лента растёт постоянно — и вид отбрасывало к низу, пока читатель
+       не уходил достаточно далеко. */
+    if (byHand && up > 2) stickBottom = false;        /* рукой вверх — отпускаем низ */
+    else if (fromBottom < 60) stickBottom = true;     /* вернулись к низу — держимся */
+
+    /* Старые сообщения здесь больше не заказываем: у начала ленты стоит
+       кнопка «Загрузить ещё», и порцию подаёт она. Прокрутка только ведёт
+       учёт движения — удержание низа работает как раньше. */
+    logLastTop = top; logLastH = h;
   }
 
   async function removeDialog(id, ev) {
     if (ev && ev.stopPropagation) ev.stopPropagation();
     const d = dialogs.filter((x) => x.id === id)[0];
     dialogs = dialogs.filter((x) => x.id !== id);
-    persist();
     if (d && d.chatId && !demo) await api.aiDelete(d.chatId);
     if (currentId === id) {
       closeStream();
@@ -1351,6 +1798,43 @@
     patch(messages[messages.length - 1].id, fn, stick);
   }
 
+  /* ---------- показ живого ответа ---------- */
+  /* Пока ответ пишется, служба присылает кусочки десятками в секунду, и
+     каждая перерисовка ленты — это новая сборка всего текста ответа. На
+     длинном ответе со множеством шагов это отнимало главный поток: окно
+     подвисало, а браузер писал «страница не отвечает». Показ обновляем
+     мелкими порциями, а все накопленные изменения применяем вместе —
+     ничего не теряется, теряется лишь промежуточный кадр. */
+  let livePaintId = '';
+  let livePaintFns = [];
+  let livePaintTimer = 0;
+  let livePaintText = null;   /* накопленный текст живого ответа */
+
+  function paintLive(id, fn) {
+    if (!id) return;
+    if (livePaintId && livePaintId !== id) { flushLivePaint(); livePaintText = null; }
+    livePaintId = id;
+    livePaintFns.push(fn);
+    if (livePaintTimer) return;
+    livePaintTimer = setTimeout(flushLivePaint, 90);
+  }
+
+  function flushLivePaint() {
+    if (livePaintTimer) { clearTimeout(livePaintTimer); livePaintTimer = 0; }
+    const id = livePaintId, fns = livePaintFns;
+    livePaintId = '';
+    livePaintFns = [];
+    if (!id || !fns.length) return;
+    patch(id, (m) => { fns.forEach((f) => { try { f(m); } catch (e) { /* пропускаем шаг */ } }); }, undefined);
+  }
+
+  /* Текст живого ответа: пока какая-то его часть ещё ждёт показа, берём
+     накопленное, чтобы склейка кусочков считалась от правды, а не от
+     устаревшего кадра. */
+  function liveShownText(id, fallback) {
+    return (livePaintText !== null && livePaintId === id) ? livePaintText : String(fallback || '');
+  }
+
   /* Каждый блок размышлений раскрывается отдельно: в одном ответе их
      бывает несколько, и раскрывать их все сразу не нужно. */
   function isThinkOpen(m, si) {
@@ -1371,23 +1855,106 @@
   }
 
   /* ---------- лента шагов: куски ответа и блоки размышления ---------- */
-  /* Старый слепок шагов (плоский список) не затираем новым разбором,
-     когда у сообщения уже есть готовые блоки с подробностями. */
-  function adoptSteps(cur, next) {
-    if (next && !(cur && cur.parts && cur.parts.length)) return ensureItemD(next);
-    return ensureItemD(cur || next || null);
+  /* Кладём события ответа в один список и заново выводим из него ленту шагов.
+     Правило вывода одно и то же для живого ответа и для переписки, поэтому
+     живой показ и архив совпадают, а повтор потока ничего не добавляет.
+     force — перечитать ленту, даже если новых событий не было (так делаем,
+     когда открылся файл ответа: в нём те же события, но с точными временами). */
+  /* Файл ответа — самая полная запись событий и уже без повторов: берём его за
+     основу, а то, что мы видели в потоке и чего в файле ещё нет, оставляем.
+     Так список не растёт от повторов и место блоков считается по чистому тексту. */
+  function adoptFileEvents(x, fileList) {
+    const cur = Array.isArray(x.events) ? x.events : [];
+    if (!cur.length) return;
+    const have = new Set();
+    const seen = new Set();
+    let top = 0;
+    fileList.forEach((p) => {
+      const k = eventKey(p);
+      if (k) have.add(k);
+      const f = contentKey(p);
+      if (f) seen.add(f);
+      const n = Number(p && p.sequence_number);
+      if (isFinite(n) && n > top) top = n;
+    });
+    const extra = cur.filter((p) => {
+      const f = contentKey(p);
+      if (f && seen.has(f)) return false;      /* тот же поворот событий, лишь перенумерованный */
+      const k = eventKey(p);
+      if (have.has(k)) return false;           /* это событие в файле уже есть */
+      const n = Number(p && p.sequence_number);
+      if (isFinite(n) && top && n <= top) return false;  /* старее файла — это повтор */
+      return true;
+    });
+    x.events = fileList.concat(extra);
   }
 
-  function hasParts(st) { return !!(st && st.parts && st.parts.length); }
+  function applyEvents(x, list, live, force) {
+    if (!x || !list || !list.length) return false;
+    if (!Array.isArray(x.events)) x.events = [];
+    if (!live && force) adoptFileEvents(x, list);
+    const added = addAnswerEvents(x.events, list);
+    if (!added && !force) return false;
+    const d = deriveAnswer(x.events, { live: !!live });
+    x.steps = d.steps;
+    /* Живой ответ: текст берём из того же разбора, что и блоки, — тогда
+       места блоков и текст не разъезжаются (из-за этого текст и рвался). */
+    if (live && d.text) x.text = d.text;
+    return true;
+  }
+
+  function putEvents(mid, list, live, force) {
+    if (!mid || !list || !list.length) return;
+    if (live) { paintLive(mid, (x) => { applyEvents(x, list, true, force); }); return; }
+    patch(mid, (x) => { applyEvents(x, list, false, force); }, false);
+  }
+
+  function hasParts(st) { return !!(st && Array.isArray(st.parts) && st.parts.length); }
+
+  /* Список шагов одной группы. Лента приходит из разных уголков (живой поток,
+     файл ответа, слепок из памяти), и однажды группа без списка валила показ
+     целиком: окно замирало, ни одна кнопка не срабатывала, а после
+     перезагрузки нажатия «догоняли». Поэтому список шагов всегда берём
+     безопасно. */
+  let badPartSeen = false;
+  function partItems(g) {
+    const it = g && g.items;
+    if (Array.isArray(it)) return it;
+    if (g && typeof g === 'object' && !badPartSeen) {
+      badPartSeen = true;
+      try {
+        const rec = JSON.parse(localStorage.getItem('tb.badpart') || '[]');
+        rec.push({ t: Date.now() % 1000000, поля: Object.keys(g), место: Number(g.at) || 0 });
+        localStorage.setItem('tb.badpart', JSON.stringify(rec.slice(-20)));
+      } catch (e) { /* необязательно */ }
+    }
+    return [];
+  }
+
+  /* Группы ленты в безопасном виде: без пустышек и без чужих полей. */
+  function okParts(st) {
+    const raw = (st && Array.isArray(st.parts)) ? st.parts : [];
+    return raw
+      .filter((g) => g && typeof g === 'object')
+      .map((g) => (Array.isArray(g.items) ? g : Object.assign({}, g, { items: partItems(g) })))
+      .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+  }
 
   /* Живой вид ленты шагов («Обдумываю…» и вертушка) показываем только у того
-     ответа, который пишется прямо сейчас: busy — идёт запись, recovering —
-     догоняем оборванный перезагрузкой ответ. Без этой проверки закрытая
-     лента от службы могла бы остаться с вертушкой над готовым ответом. */
+     ответа, который пишется прямо сейчас, — по одному признаку «получаем
+     события». Без этой проверки закрытая лента от службы могла бы остаться
+     с вертушкой над готовым ответом. */
   function liveSteps(m) {
     if (!m || m.role !== 'ai') return false;
-    if (!(busy || recovering)) return false;
-    return messages.length ? messages[messages.length - 1] === m : false;
+    if (m.canceled || m.over || Number(m.answerTime || 0) > 0) return false;
+    const last = messages.length ? messages[messages.length - 1] : null;
+    if (last !== m) return false;
+    /* Пишем ответ сами — вертушка жива. */
+    if (busy) return true;
+    /* Слово службы про незакрытую реплику слушаем только после свежей сверки:
+       до неё показан лишь наш слепок из памяти, и «идёт» над старым сообщением
+       было бы выдумкой. */
+    return tailFresh && m.status === 'loading';
   }
 
   /* Последняя группа размышлений — только к ней добавлем итог по инструментам. */
@@ -1432,19 +1999,24 @@
      на блоки, и переключение бесед). Поэтому основной разбор пробуем, а при
      любой ошибке показываем простой запасной вид — без разрезания на блоки. */
   function answerSegments(m) {
-    try { return buildSegments(m); } catch (e) { return plainSegments(m); }
+    /* Разбор ответа крутится на каждой перерисовке: если он споткнётся,
+       показ замирает целиком (перестают работать и нажатия, и переключение
+       бесед). Поэтому запасной вид — и последняя страховка: пустая лента
+       вместо сбоя. */
+    try { return buildSegments(m); } catch (e) { /* ниже — простой вид */ }
+    try { return plainSegments(m); } catch (e) { return []; }
   }
 
   /* Запасной вид: текст и блоки размышлений по местам, без тонкостей. */
   function plainSegments(m) {
     const st = (m && m.steps) || {};
     const text = String((m && m.text) || '');
-    const parts = (st.parts || []).slice().sort((a, b) => (a.at | 0) - (b.at | 0));
+    const parts = okParts(st);
     const out = [];
     let pos = 0;
     for (let i = 0; i < parts.length; i++) {
       const g = parts[i];
-      if (!(g && g.items && g.items.length)) continue;
+      if (!partItems(g).length) continue;
       let at = Math.max(0, Math.min(g.at | 0, text.length));
       if (at < pos) at = pos;
       if (at > pos) out.push({ kind: 'text', text: text.slice(pos, at) });
@@ -1457,12 +2029,12 @@
 
   function buildSegments(m) {
     const st = (m && m.steps) || {};
-    const all = (st.parts || []).slice().sort((a, b) => a.at - b.at);
+    const all = okParts(st);
     const text = String((m && m.text) || '');
     const notes = noteRanges(m);
     const tail = all.length ? all[all.length - 1] : null;
     const live = liveSteps(m);
-    const parts = all.filter((g) => (g.items && g.items.length) || (g === tail && st.active && live));
+    const parts = all.filter((g) => partItems(g).length || (g === tail && st.active && live));
     const out = [];
     let pos = 0;
     for (let i = 0; i < parts.length; i++) {
@@ -1485,7 +2057,7 @@
 
   function partSecs(g) {
     let s = 0;
-    ((g && g.items) || []).forEach((it) => { s += Number(it.secs) || 0; });
+    partItems(g).forEach((it) => { s += Number(it.secs) || 0; });
     return s;
   }
 
@@ -1500,7 +2072,7 @@
   /* Последний блок ленты — тот, что доходит до конца ответа. Только по нему
      и видно итог всей реплики, который считает сама служба. */
   function lastGroupOf(m) {
-    const p = ((m && m.steps && m.steps.parts) || []);
+    const p = (m && m.steps && Array.isArray(m.steps.parts)) ? m.steps.parts : [];
     return p.length ? p[p.length - 1] : null;
   }
 
@@ -1510,10 +2082,11 @@
      стояло «38 шагов», хотя в ленте их было в разы больше. Числа службы
      оставляем для подсказки при наведении. */
   function stepsCount(g, m) {
-    const own = ((g && g.items) || []).length;
+    const own = partItems(g).length;
     if (own) return own;
     const st = (m && m.steps) || {};
-    const only = (st.parts || []).length === 1;
+    const nParts = Array.isArray(st.parts) ? st.parts.length : 0;
+    const only = nParts === 1;
     if (only && g === lastGroupOf(m) && Number(st.tools) > 0) return Number(st.tools);
     return own;
   }
@@ -1528,7 +2101,7 @@
     const st = (m && m.steps) || {};
     if (Number(st.tools) > 0) return Number(st.tools);
     let n = 0;
-    (st.parts || []).forEach((g) => (g.items || []).forEach((s) => {
+    okParts(st).forEach((g) => partItems(g).forEach((s) => {
       if (s && s.kind !== 'reasoning' && s.kind !== 'note') n++;
     }));
     return n;
@@ -1547,7 +2120,7 @@
   function noteRanges(m) {
     const st = (m && m.steps) || {};
     const out = [];
-    (st.parts || []).forEach((g) => (g.items || []).forEach((s) => {
+    okParts(st).forEach((g) => partItems(g).forEach((s) => {
       if (s && s.kind === 'note' && Number(s.len) > 0) out.push([Number(s.at) | 0, (Number(s.at) | 0) + (Number(s.len) | 0)]);
     }));
     return out.sort((a, b) => a[0] - b[0]);
@@ -1584,6 +2157,25 @@
     return sum;
   }
 
+  /* Итог по всей ленте (он пишется только в самом конце ответа): сколько
+     шагов видно всего и сколько они заняли в сумме — то время, что набегает
+     по ходу генерации. Если по шагам времени нет, берём отчёт службы. */
+  function allStepsCount(m) {
+    const st = (m && m.steps) || {};
+    const parts = Array.isArray(st.parts) ? st.parts : [];
+    let n = 0;
+    parts.forEach((g) => { n += partItems(g).length; });
+    if (n) return n;
+    return (Array.isArray(st.items) ? st.items.length : 0) || Number(st.tools) || 0;
+  }
+
+  function allStepsSecs(m) {
+    const st = (m && m.steps) || {};
+    let s = 0;
+    (Array.isArray(st.parts) ? st.parts : []).forEach((g) => { s += partSecs(g); });
+    return s > 0 ? s : (Number(st.secs) || 0);
+  }
+
   /* Подробности шага прячем: снаружи видно только название действия,
      строку службы и время — как в самом клиенте. Код, вывод и текст
      рассуждений открываются нажатием на сам шаг. */
@@ -1601,6 +2193,9 @@
     }, false);
   }
   /* Есть ли у шага что раскрывать. */
+  /* Содержимое шагов разбирается сразу при чтении ответа, поэтому при
+     раскрытии блока или отдельного шага догружать ничего не нужно. */
+
   function stepMore(s) {
     if (!s) return false;
     if (s.kind === 'reasoning') return !!String(s.text || '').trim();
@@ -1780,7 +2375,7 @@
   }
 
   function scrollDown() {
-    requestAnimationFrame(() => { if (logEl) logEl.scrollTop = logEl.scrollHeight; });
+    requestAnimationFrame(holdBottomNow);
   }
 
   /* Поле ввода растёт под текст, но не выше разумного. */
@@ -1818,23 +2413,21 @@
       atts: (inflightAtts || []).slice(0, 10),
       draft: draft
     };
-    /* Эту запись кладём и в отдельную память: беседы из списка аккаунта
-       в слепок не попадают, а вернуться к начатому ответу надо и в них. */
-    if (d.chatId) { try { savePending(d.chatId, d.inflight); } catch (e) { /* без памяти */ } }
-    persist();
   }
 
   /* Черновик пишем не на каждый кусочек, а раз в мгновение — чтобы не
-     тормозить показ ответа. */
+     тормозить показ ответа. Сам черновик собираем уже в этот момент: пока
+     ответ идёт, его текст переписывается десятки раз в секунду, и снимать
+     с него копию на каждый кусочек — лишняя работа на главном потоке. */
   function noteDraft() {
-    const last = messages.length ? messages[messages.length - 1] : null;
-    if (last && last.role === 'ai') {
-      liveDraftText = String(last.text || '');
-      try { liveDraftSteps = slimSteps(last.steps); } catch (e) { liveDraftSteps = null; }
-    }
     if (draftFlush) return;
     draftFlush = setTimeout(() => {
       draftFlush = 0;
+      const last = messages.length ? messages[messages.length - 1] : null;
+      if (last && last.role === 'ai') {
+        liveDraftText = String(last.text || '');
+        try { liveDraftSteps = slimSteps(last.steps); } catch (e) { liveDraftSteps = null; }
+      }
       const d = liveDlg();
       if (d) setInflight(d);
     }, 900);
@@ -1845,8 +2438,7 @@
     liveDraftSteps = null;
     inflightAtts = [];
     if (draftFlush) { clearTimeout(draftFlush); draftFlush = 0; }
-    if (d && d.chatId) { try { clearPending(d.chatId); } catch (e) { /* без памяти */ } }
-    if (d && d.inflight) { delete d.inflight; persist(); }
+    if (d && d.inflight) delete d.inflight;
   }
 
   let restoreStash = null;
@@ -1951,7 +2543,6 @@
      «Остановить» — вместо безликого «Ответ ещё готовится…» с кнопкой отправки.
      Так же ведёт себя и сам клиент, когда возвращаешься в беседу. */
   function beginRecoverLook(mid) {
-    recovering = true;
     recoverMid = mid;
     recoverAt = Date.now();
     patch(mid, (m) => {
@@ -1959,13 +2550,11 @@
       if (st && ((st.parts && st.parts.length) || (st.items && st.items.length) || st.tools)) {
         /* Настоящий ход рассуждений уже подтянулся — только оживляем его. */
         m.steps = Object.assign({}, st, { active: true });
-      } else if (st && st.secs) {
-        m.steps = Object.assign({}, st, { active: true });
-      } else {
-        /* Своего хода рассуждений пока нет — показываем «Обдумываю…» и считаем
-           секунды сами; настоящая лента подставится, как только придёт. */
-        m.steps = { parts: [], title: '', chatTitle: '', active: true, done: false, secs: 0, tools: 0, toolBreak: {}, open: { at: Date.now() } };
       }
+      /* Своего хода рассуждений пока нет — своих шагов не выдумываем: покажем
+         «Обдумываю…» и посчитаем секунды сами, а лента подставится, как только
+         придёт от службы (из событий ответа или из файла). */
+      m.thinkSecs = 0;
       m.status = 'loading';
       m.note = '';
     }, false);
@@ -1977,19 +2566,17 @@
     stopRecoverTick();
     const step = () => {
       recoverTick = 0;
-      if (!recovering || recoverMid !== mid) return;
+      if (recoverMid !== mid) return;
       const m = messages.filter((x) => x.id === mid)[0];
       if (!m) { stopRecoverTick(); return; }
       const secs = (Date.now() - recoverAt) / 1000;
       patch(mid, (x) => {
+        x.thinkSecs = secs;
         const st = x.steps;
-        if (!st) return;
-        const synth = !(st.parts && st.parts.length) && !(st.items && st.items.length) && !st.tools;
-        if (synth) { x.steps = Object.assign({}, st, { active: true, secs: secs }); return; }
         /* Ответ ещё пишется — держим ленту шагов «живой», даже если из файла
            ответа она пришла уже закрытой. Иначе плашка «Обдумываю…»
            пропадала и было непонятно, что ответ всё ещё идёт. */
-        if (!st.active) x.steps = Object.assign({}, st, { active: true });
+        if (st && !st.active) x.steps = Object.assign({}, st, { active: true });
       }, false);
       recoverTick = setTimeout(step, 1000);
     };
@@ -2020,7 +2607,9 @@
      «Обдумываю…»: иначе плашка осталась бы висеть над готовым ответом. */
   function endRecover() {
     if (recoverMid) patch(recoverMid, (m) => { if (m.steps) m.steps = closeSteps(m.steps); }, false);
-    recovering = false; recoverMid = ''; stopRecoverTick();
+    recoverMid = ''; stopRecoverTick();
+    /* Ответ закончен — самое время добрать то, что не читали, пока он шёл. */
+    if (laterFill) fillMissing();
   }
 
   /* Перезагрузка могла оборвать ответ на полуслове. Пока служба не выложит
@@ -2039,28 +2628,34 @@
     let steady = 0;
     let own = false;
     let attached = false;
-    /* Поток уже ведёт этот ответ (привязались в «возврате к ответу»). */
-    resumeDrove = !!stream;
 
-    /* Ответ дописан: либо это сделал живой поток, либо служба выложила его
-       файл и текст перестал расти — иначе недописанное приняли бы за готовое. */
+    /* Готов ли ответ — решает служба, а не наши догадки: у последней реплики
+       появилось время окончания, либо её закрыли отменой. Конец потока,
+       замерший текст и прочитанный файл ответа концом ответа НЕ считаются —
+       именно из-за этого после перезагрузки недописанный ответ выглядел
+       готовым: лента размышлений замирала, а кнопка «Остановить» гасла. */
     const isFull = (m) => {
-      if (!m || !String(m.text || '').trim()) return false;
-      /* Служба сама отметила конец ответа — это точнее любых догадок по
-         замершему тексту: файл выложен целиком. */
-      if (m.done) return true;
-      if (resumeDrove && !stream) return true;
-      /* Что говорит сама служба: пока она ещё пишет ответ, ни ровный текст, ни
-         его длина концом не считаются — после перезагрузки слежка обрывалась
-         именно здесь, и ответ выглядел прекращённым. */
-      if (!m.asset) return svc.state !== 'running' && steady >= 4;
-      /* Готовые файлы ответа говорят, что он выложен целиком; если их нет,
-         верим ровному, не растущему тексту на нескольких проверках. */
-      return svc.state !== 'running' && (m.enriched ? steady >= 2 : steady >= 3);
+      if (!m) return false;
+      if (m.over || Number(m.answerTime || 0) > 0) return true;
+      if (m.canceled || stoppedLocally(m.messageId)) return true;
+      if (svc.state === 'done') return true;
+      return false;
     };
 
-    const take = () => { if (!own) { dbg('присмотр:беру на себя', mid); own = true; busy = true; stickBottom = true; watchNow = { on: true, st: watchNow.on ? watchNow.st : '' }; beginRecoverLook(mid); syncCurrent(); } };
-    const release = () => { dbg('присмотр:отпускаю', { был: own }); watchNow = { on: false, st: '' }; endRecover(); if (own) { own = false; busy = false; syncCurrent(); } };
+    /* Официальное слово службы: у этой реплики уже есть время окончания или
+       обмен отменён. Такой ответ закончен — над ним больше никто не работает
+       (в том числе и мы): ни живого вида, ни присмотра. */
+    const svcClosed = (m) => !!m && (m.canceled || m.over || Number(m.answerTime || 0) > 0);
+
+    const take = () => { if (!own) { dbg('присмотр:беру на себя', mid); own = true; busy = true; stickBottom = true; beginRecoverLook(mid); syncCurrent(); } };
+    const release = () => {
+      dbg('присмотр:отпускаю', { был: own });
+      endRecover();
+      if (own) own = false;
+      /* Живой вид и «Остановить» гасим только тогда, когда свой поток уже
+         не пишет: иначе кнопка оставалась бы гореть над готовым ответом. */
+      if (!stream) { busy = false; syncCurrent(); }
+    };
 
     /* Наша реплика могла быть заменена версией из беседы (у неё есть номер
        от службы) — тогда следим уже за ней. */
@@ -2082,9 +2677,14 @@
 
     /* Свежее чтение самого файла ответа: у службы он дописывается на глазах,
        а из своей копии текст приходил бы уже застывшим. */
-    const pull = async () => {
+    const pull = async (force) => {
       const cur = messages.filter((x) => x.id === mid)[0];
-      if (!cur || !cur.asset || isFull(cur)) return;
+      if (!cur || !cur.asset || cur.canceled) return;
+      /* Файл ответа читаем до тех пор, пока он не прочитан целиком. Отметка
+         службы «ответ готов» — это как раз тот момент, когда порции уже все:
+         пропускать чтение из-за неё нельзя, иначе недописанный черновик так и
+         остался бы на экране под видом готового ответа. */
+      if (!force && cur.done && isFull(cur)) return;
       try {
         const r = await readAnswer(cur.asset, true);
         dbg('файл ответа', { пусто: r.empty, готов: !!r.done, знаков: String(r.text || '').length });
@@ -2095,7 +2695,7 @@
         patch(mid, (x) => {
           x.text = r.text;
           x.blocks = r.blocks;
-          x.steps = adoptSteps(x.steps, r.steps);
+          applyEvents(x, r.payloads, false, true);
           x.note = '';
           x.enriched = !!(x.blocks && x.blocks.length);
         }, false);
@@ -2106,10 +2706,10 @@
        с самого начала и до конца, вживую показывая ход рассуждений. */
     const attach = () => {
       if (attached || !d.chatId) return false;
-      /* После перезагрузки к живому потоку не подключаемся: служба в ответ на
-         такую привязку заводит вопрос и ответ заново. Подключаемся только к
-         тому потоку, который начали на этой же странице. */
-      if (!autoOk && !busy && !stream) { dbg('привязка:после перезагрузки не поднимаем'); return false; }
+      /* Возвращаемся к уже начатому ответу по его номерам — так же делает и
+         сам клиент: служба отдаёт тот же ответ с начала и продолжает его.
+         Новый вопрос при этом не заводится: подключаемся только тогда, когда
+         номера настоящие, из беседы. */
       const cur = messages.filter((x) => x.id === mid)[0];
       if (!cur || !cur.queryId || !cur.messageId) { dbg('привязка:без номеров'); return false; }
       /* По этим номерам привязка уже не удалась — второй раз не ломимся,
@@ -2117,7 +2717,6 @@
       if (failedResume && failedResume === cur.queryId + '/' + cur.messageId) return false;
       attached = true;
       dbg('привязка:пошла', { qid: cur.queryId.slice(-6), mid: cur.messageId.slice(-6) });
-      resumeDrove = true;
       busy = true;
       stickBottom = true;
       gotText = false;
@@ -2130,6 +2729,7 @@
       }
       inflightText = question;
       resumeRebuild = true;
+      livePaintText = null;
       setInflight(d);
       syncCurrent();
       stream = api.agentStream(Object.assign({
@@ -2147,15 +2747,19 @@
     const finish = () => {
       dbg('присмотр:готово', mid);
       patch(mid, (x) => {
-        x.status = 'done';
-        x.note = '';
+        if (x.canceled) { x.status = 'stopped'; x.note = 'Ответ отменён'; }
+        else if (x.status === 'gone') { /* пустое место под закрытым обменом оставляем честным */ }
+        else { x.status = 'done'; x.note = ''; }
         /* Наш показ «Обдумываю…» убираем, настоящий — закрываем. */
         x.steps = closeSteps(x.steps);
       }, false);
-      if (d.chatId) markLive(d.chatId, 'done');
       /* Ответ доведён до конца — запись о начатом ответе больше не нужна:
          иначе при каждом обновлении страницы этот же ответ снова
          поднимался и снова «загружался заново». */
+      /* Поток больше не нужен, живой вид и «Обдумываю…» убираем: ответ
+         закрывает именно этот присмотр. */
+      stopQuietResume();
+      if (stream) closeStream();
       try { clearInflight(d); } catch (e) { /* без памяти */ }
       release();
     };
@@ -2185,13 +2789,6 @@
       }
       return '';
     };
-    const attsOf = () => {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        const x = messages[i];
-        if (x && x.role === 'user') return (x.attachments || []).slice();
-      }
-      return [];
-    };
     /* Беседа, к которой относится ответ: если поток оборвался до того, как
        служба назвала её номер, ищем её по списку бесед аккаунта — по вопросу.
        Вместе с ней забираем номера ответа: по ним можно к нему привязаться. */
@@ -2212,30 +2809,6 @@
       dbg('беседа найдена', { чат: String(found.chatId).slice(-6), qid: !!(found.state && found.state.queryId) });
       return true;
     };
-    /* Каждый вопрос сами отправляем заново не больше двух раз. */
-    const autoSendLeft = (q) => {
-      const key = d.id + '|' + q;
-      if (autoSend.key !== key) autoSend = { key: key, n: 0 };
-      return !!q && autoSend.n < 2;
-    };
-    /* К одному и тому же ответу привязываемся заново не больше двух раз. */
-    const reattachLeft = () => {
-      const key = d.id + '|' + mid;
-      if (reattach.key !== key) reattach = { key: key, n: 0 };
-      return reattach.n < 2;
-    };
-    /* Служба нередко продолжает ответ со второго обращения к нему — ровно так
-       же ведёт себя и открытие беседы в другой сессии. */
-    const attachAgain = () => {
-      const cur = messages.filter((x) => x.id === mid)[0];
-      if (!cur || !cur.queryId || !cur.messageId) return false;
-      failedResume = '';
-      attached = false;
-      if (stream) { closeStream(); stream = null; }
-      resumeDrove = true;
-      return attach();
-    };
-
     /* Итог — по правде службы, а не по нашим догадкам. */
     const settle = () => {
       const m = messages.filter((x) => x.id === mid)[0];
@@ -2244,6 +2817,16 @@
       if (String(m.text || '').trim() || (m.blocks && m.blocks.length)) {
         patch(mid, (x) => { x.status = 'done'; x.note = ''; x.steps = closeSteps(x.steps); }, false);
         /* Ответ показан целиком — запись о начатом ответе убираем. */
+        try { clearInflight(d); } catch (e) { /* без памяти */ }
+      } else if (Number(m.answerTime || 0) > 0) {
+        /* Служба закрыла обмен (окончила или отменила), а текста в беседе
+           нет: ждать больше нечего — показываем это честно, без живого
+           вида и без «готовится». */
+        patch(mid, (x) => {
+          x.status = x.canceled ? 'stopped' : 'gone';
+          x.note = x.canceled ? 'Ответ отменён' : 'Ответ не сохранился в беседе';
+          x.steps = closeSteps(x.steps);
+        }, false);
         try { clearInflight(d); } catch (e) { /* без памяти */ }
       } else if (svc.state === 'running') {
         /* Ответ действительно ещё пишется — не пугаем ошибкой, а честно
@@ -2274,16 +2857,33 @@
       release();
     };
 
+    /* Перед тем как объявить ответ готовым, дочитываем файл ответа: служба
+       выкладывает его порциями, и последняя порция приходит к самому концу,
+       уже после того, как обмен закрыт. Без этого дочитывания на экране
+       оставалась та часть, что успела прийти до перезагрузки. */
+    let finalized = false;
+    const finalize = async () => {
+      if (finalized) { finish(); return; }
+      finalized = true;
+      try { await pull(true); } catch (e) { /* файл недоступен — покажем, что есть */ }
+      if (currentId !== token) { release(); return; }
+      finish();
+    };
+
     const step = () => {
       finishTimer = 0;
       if (currentId !== token) { release(); return; }
       let m = messages.filter((x) => x.id === mid)[0];
       if (m && m.status === 'stopped') { release(); return; }
+      /* Служба уже сказала, что у этой реплики есть время окончания (или
+         обмен отменён): присмотр за ней закрываем — иначе после перезагрузки
+         за уже закрытым ответом тянулся бы живой вид и он «шёл» без конца. */
+      if (m && svcClosed(m)) { finalize(); return; }
       if (!m) {
         m = pick();
         if (m) { mid = m.id; if (own) beginRecoverLook(mid); }
       }
-      if (m && isFull(m)) { finish(); return; }
+      if (m && isFull(m)) { finalize(); return; }
       const len = String((m && m.text) || '').length;
       if (len && len === lastLen) steady++; else steady = 0;
       lastLen = len;
@@ -2294,8 +2894,10 @@
         if (currentId !== token) { release(); return; }
         let m2 = messages.filter((x) => x.id === mid)[0];
         if (!m2) { const alt = pick(); if (alt) { mid = alt.id; m2 = alt; } }
+        /* Свежая ли реплика: у такой мы не спешим объявлять конец. */
+        let young = !!(m2 && Number(m2.created || 0) && (Date.now() - Number(m2.created)) < 3 * 60 * 1000);
         if (m2 && m2.status === 'stopped') { release(); return; }
-        if (m2 && isFull(m2)) { finish(); return; }
+        if (m2 && isFull(m2)) { finalize(); return; }
         /* Спросим саму службу, что с ответом: идёт, закончен или вопроса она
            не приняла. Так видно правду, даже когда наш поток молчит. */
         return askSvc().then((s) => {
@@ -2322,11 +2924,15 @@
             /* Четыре правдивых состояния: ответ закончен / служба ещё пишет /
                вопрос принят, а ответ ещё не заведён / вопроса вовсе нет. */
             const state = !accepted ? 'none' : (s.done ? 'done' : (s.created ? 'running' : 'queued'));
+            /* Свежая реплика (young) уже посчитана выше — не закрываем её
+               раньше времени. */
+            const lost = (state === 'none' && svc.none >= 4) || (state === 'queued' && svc.none >= 8);
             svc = { state: state, none: (state === 'none' || state === 'queued') ? svc.none + 1 : 0 };
-            /* То же самое говорим и в списке бесед слева. */
-            watchNow = { on: true, st: state === 'running' ? 'gen' : (state === 'done' ? 'done' : 'err') };
-            markLive(d.chatId, watchNow.st);
             dbg('служба:ответ', { состояние: state, ждал: svc.none, ровно: steady, попытки: tries, вопрос_службы: clean(s.question).slice(0, 24) });
+            /* Обмен закрыт, а текста нет: даём службе пару мгновений (текст
+               приходит с задержкой) и заканчиваем честно — иначе страница
+               висела бы с «Обдумываю…» над уже закрытым ответом. */
+            if (state === 'done' && !String((m2 && m2.text) || '').trim() && tries >= 6) { settle(); return; }
             /* Служба говорит «ответ закончен» — запись о начатом ответе больше
                не нужна: иначе она переживёт ответ и при каждой перезагрузке
                станет снова поднимать этот же ответ («грузится заново»). */
@@ -2334,38 +2940,16 @@
             if (state === 'running' && m2 && !String(m2.text || '').trim()) {
               patch(mid, (x) => { if (!String(x.text || '').trim()) x.note = 'Служба ещё готовит ответ…'; }, false);
             }
-            /* По правде службы ждать нечего: вопроса нет либо ответ не заведён —
-               отправляем вопрос заново, как это делает открытие беседы в другой
-               сессии. Больше двух раз не повторяем. */
-            const nowhere = (state === 'none' && svc.none >= 4) || (state === 'queued' && svc.none >= 8);
-            if (nowhere) {
-              /* Отправляем вопрос заново ТОЛЬКО когда мы сами послали его в
-                 этой сессии. После перезагрузки вопроса не переотправляем:
-                 иначе в беседе появлялся дубликат вопроса и второй ответ. */
-              if (!autoOk) {
-                dbg('повтор:запрещён', { состояние: state, ждал: svc.none });
-                settle();
-                return;
-              }
-              if (!autoSendLeft(q)) { settle(); return; }
-              const at = attsOf();
-              autoSend.n++;
-              dbg('своя отправка', { раз: autoSend.n, ждал: svc.none, состояние: state });
-              patch(mid, (x) => { x.note = 'Служба не приняла вопрос — отправляю его ещё раз…'; }, false);
-              release();
-              say('Служба не приняла вопрос — отправляю ещё раз');
-              send(q, at, { auto: true });
-              return;
-            }
-            /* Текст замер (или его всё нет), а служба говорит, что ответ идёт:
-               обращаемся к нему заново — так же его продолжает и открытие
-               беседы со стороны. Нового вопроса при этом не заводится. */
-            const noText = !String((m2 && m2.text) || '').trim();
-            if (state === 'running' && (steady >= 12 || (noText && tries >= 60)) && reattachLeft()) {
-              reattach.n++;
-              dbg('новая привязка', { раз: reattach.n, ровно: steady });
-              if (!attachAgain()) { /* номеров нет — останется присмотр */ }
-              finishTimer = setTimeout(step, stream ? 4000 : 5000);
+            /* Служба не знает такого вопроса, а ответа нет — ждать нечего:
+               закрываем честно, и под ответом остаётся кнопка повторной
+               отправки. Сами вопрос заново не шлём: иначе в беседе появлялся
+               бы второй такой же вопрос и второй ответ.
+               Но у СВЕЖЕЙ реплики «вопроса нет» — это чаще всего ещё не
+               поднятая связь после перезагрузки, а не потерянный вопрос:
+               такую реплику не бросаем, а продолжаем ждать и дочитывать. */
+            if (lost && !young) {
+              dbg('служба:вопроса нет — закрываю', { состояние: state, ждал: svc.none });
+              settle();
               return;
             }
           }
@@ -2376,7 +2960,15 @@
             if (m2) attach();
             /* Пока служба говорит, что ответ идёт, ждём дольше: не бросаем
                работу, которую она ещё ведёт. */
-            const patience = (svc.state === 'running' || svc.state === 'done') ? 240 : 60;
+            /* Пока служба ведёт ответ, присмотр не бросаем и живой вид не
+               гасим, сколько бы это ни длилось: обмен закрывает только она. */
+            if (svc.state === 'running' || svc.state === 'queued') {
+              tries = 0;
+              steady = 0;
+              finishTimer = setTimeout(step, stream ? 4000 : 8000);
+              return;
+            }
+            const patience = (svc.state === 'running' || svc.state === 'done') ? 240 : (young ? 120 : 60);
             if (tries >= patience || steady >= 40) { settle(); return; }
           }
           finishTimer = setTimeout(step, stream ? 4000 : 5000);
@@ -2460,16 +3052,13 @@
       onStep: (payload) => {
         if (currentId !== token) return;
         lastChunkAt = Date.now();
-        const mid = messages.length ? messages[messages.length - 1].id : '';
+        const lastM = messages.length ? messages[messages.length - 1] : null;
+        const mid = lastM ? lastM.id : '';
         if (!mid) return;
-        /* Место блока размышления считаем по уже показанному тексту, а
-           длительность шага — по часам браузера: служба присылает не всё. */
-        patch(mid, (x) => {
-          /* Наш собственный показ «Обдумываю…» уступает настоящей ленте. */
-          const st = x.steps;
-          if (recovering && st && !(st.parts && st.parts.length) && !(st.items && st.items.length) && !st.tools) x.steps = null;
-          x.steps = ingestSteps(x.steps, payload, { textLen: String(x.text || '').length, now: Date.now(), merge: !!resume });
-        });
+        /* Событие ответа идёт в тот же список, из которого выводится лента
+           шагов: ровно тот же список, что потом придёт файлом ответа. Повтор
+           того же события (служба перезапускает поток) ничего не добавляет. */
+        putEvents(mid, [payload], true);
         noteDraft();
       },
       onText: (chunk) => {
@@ -2479,19 +3068,18 @@
         restoreStash = null;
         gotText = true;
         const _m = messages.length ? messages[messages.length - 1] : null;
-        const _shown = String((_m && _m.text) || '');
+        if (!_m) return;
+        const _shown = liveShownText(_m.id, _m.text);
         /* Служба и перезапускает поток с самого начала, и повторяет уже
            присланные куски. Склеиваем по общему месту: то, что уже показано,
            второй раз не выводим. */
         const _merged = resumeRebuild ? String(chunk || '') : glueChunk(_shown, chunk);
         resumeRebuild = false;
         if (_merged === _shown) return;
-        patchLast((m) => {
-          if (m.steps) m.steps = noteChunk(m.steps, { text: chunk, msgId: '', at: String(m.text || '').length });
+        livePaintText = _merged;
+        paintLive(_m.id, (m) => {
           m.text = _merged;
           m.status = 'loading';
-          /* Пошёл готовый текст — значит, текущий шаг размышления закрыт. */
-          if (m.steps && m.steps.open) m.steps = stepTick(m.steps, { now: Date.now() });
         });
         noteDraft();
       },
@@ -2511,11 +3099,16 @@
         disarmRestoreGuard();
         gotText = true;
         resumeRebuild = false;
-        patchLast((m) => { m.text = full; m.draft = false; });
+        const _rl = messages.length ? messages[messages.length - 1] : null;
+        if (!_rl) return;
+        livePaintText = String(full == null ? '' : full);
+        paintLive(_rl.id, (m) => { m.text = livePaintText; m.draft = false; });
         noteDraft();
       },
       onDone: () => {
         if (currentId !== token) return;
+        flushLivePaint();
+        livePaintText = null;
         dbg('поток:конец', { знаков: String(((messages.length ? messages[messages.length - 1].text : '') || '')).length });
         stopQuietResume();
         disarmRestoreGuard();
@@ -2523,27 +3116,45 @@
         resumeRebuild = false;
         failedResume = '';
         closeStream();
-        /* Текст ещё не пришёл — ответ доведёт присмотр: живой вид и кнопку
-           «Остановить» не гасим, иначе она на миг станет кнопкой отправки. */
-        const keepLive = !String(((messages.length ? messages[messages.length - 1] : {}) || {}).text || '').trim();
-        patchLast((m) => {
-          if (String(m.text || '').trim()) { m.steps = closeSteps(m.steps); m.status = 'done'; m.note = ''; m.draft = false; return; }
-          /* Текст не пришёл потоком — ответь служба выложит позже.
-             Забираем его из беседы, чтобы пузырь не остался пустым. */
-          m.status = 'waiting';
-          m.note = 'Ответ ещё готовится…';
-        });
         const d = liveDlg();
-        clearInflight(d);
+        /* Обмен закрывает только служба. Пока она его не закрыла, ответ НЕ
+           готов — и запись о нём сохраняем. Раньше запись стиралась вместе с
+           концом потока, и обновление страницы посреди ответа (а поток к тому
+           времени уже мог закрыться) оставляло на экране недописанный слепок,
+           который выглядел как готовый ответ. */
+        const open = tailOpen();
+        if (open) {
+          const _lastM = messages.length ? messages[messages.length - 1] : null;
+          if (_lastM && _lastM.role === 'ai') {
+            liveDraftText = String(_lastM.text || '');
+            try { liveDraftSteps = slimSteps(_lastM.steps); } catch (e) { liveDraftSteps = null; }
+          }
+          try { setInflight(d); } catch (e) { /* без памяти */ }
+        } else {
+          clearInflight(d);
+        }
+        patchLast((m) => { m.draft = false; });
         syncCurrent();
         if (first) refreshHistory();
-        if (keepLive) {
-          /* Поток кончился, а текста нет: служба выложит ответ позже. Не гасим
-             живой вид — иначе на его месте встанет «Ответ ещё готовится…». */
-          liveTakeOver(d);
+        /* Конец потока — это НЕ конец ответа: обмен закрывает служба, и видно
+           это по времени окончания у последней реплики. Пока его нет, ответ
+           ведёт присмотр: он и дописывает текст из беседы, и держит живой вид
+           вместе с лентой шагов, пока служба не закроет обмен. */
+        if (open) {
+          patchLast((m) => {
+            if (!String(m.text || '').trim()) { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
+            else { m.status = 'loading'; m.note = ''; }
+          });
+          busy = true;
+          syncCurrent();
+          if (d && open.id) { finishAfterReload(d, open.id); return; }
         } else {
-          /* Ответ кончился — присмотр за ним прекращаем вместе с показом
-             «Обдумываю…»: иначе плашка осталась бы висеть над ответом. */
+          /* Обмен служба уже закрыла — значит ответ и правда закончен. */
+          patchLast((m) => {
+            if (String(m.text || '').trim()) { m.steps = closeSteps(m.steps); m.status = 'done'; m.note = ''; return; }
+            m.status = 'waiting';
+            m.note = 'Ответ ещё готовится…';
+          });
           busy = false;
           endRecover();
         }
@@ -2564,16 +3175,19 @@
         patchLast((m) => {
           if (!String(m.text || '').trim()) { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
           else if (m.draft) { m.status = 'waiting'; m.note = 'Дописываю ответ…'; }
-          else { m.status = 'done'; m.note = ''; m.steps = closeSteps(m.steps); }
+          else { m.status = 'loading'; m.note = ''; }
         });
         const d = liveDlg();
         syncCurrent();
         if (d && d.chatId) refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
-        /* Ответ ещё не выложен — дальше его ведёт присмотр: живой вид и кнопку
-           «Остановить» не гасим, иначе она на миг станет кнопкой отправки. */
-        const openId = pendingTail() ? (recoverMid || liveAnswerId()) : '';
+        /* Обмен закрывает только служба: пока у последней реплики нет времени
+           окончания, ответ ведёт присмотр — он и дописывает текст, и держит
+           живой вид с лентой шагов. Раньше здесь ответ объявлялся готовым, и
+           лента размышлений замирала вместе с погасшей кнопкой «Остановить». */
+        const openId = tailOpen() ? (recoverMid || liveAnswerId()) : '';
         if (queryId && messageId) failedResume = queryId + '/' + messageId;
         if (openId) { finishAfterReload(liveDlg(), openId); return; }
+        patchLast((m) => { if (String(m.text || '').trim()) { m.status = 'done'; m.note = ''; m.steps = closeSteps(m.steps); } });
         busy = false;
         endRecover();
         if (d && d.chatId) refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
@@ -2597,7 +3211,6 @@
     if (d && d.chatId) refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
     /* Сбою не верим на слово: вопрос мог дойти до службы, и она уже пишет
        ответ. Сверяемся с беседой и, если вопроса там нет, отправляем заново. */
-    if (d && d.chatId) markLive(d.chatId, 'err');
     const openId = liveAnswerId();
     if (openId) finishAfterReload(d, openId);
   }
@@ -2723,18 +3336,16 @@
   async function send(textArg, attsArg, opts) {
     const text = String(textArg === undefined ? input : textArg).trim();
     if (!text || busy || gate) return false;
-    /* Отправка по своей воле (не наш повтор) обнуляет счётчики повторов. */
-    const auto = !!(opts && opts.auto);
-    if (!auto) { autoSend = { key: '', n: 0 }; reattach = { key: '', n: 0 }; autoOk = true; }
     input = '';
     tick().then(grow);
+    livePaintText = null;
+    livePaintId = '';
     const first = !messages.some((m) => m.role === 'user');
     /* К вопросу идут приложенные файлы; после отправки список очищаем. */
     const sent = attsArg ? attsArg.slice() : attach.slice();
     if (!attsArg) attach = [];
     messages = messages.concat(userMsg(text, sent), aiMsg('', 'loading'));
-    stickBottom = true;
-    scrollDown();
+    startBottomPin();
     busy = true;
     gotText = false;
     queryId = '';
@@ -2749,9 +3360,9 @@
        кадра, вопрос уже сохранён и не потеряется. */
     const d0 = liveDlg();
     if (d0) setInflight(d0);
-    /* В списке бесед сразу видно, что здесь пошёл ответ. */
-    if (d0 && d0.chatId) markLive(d0.chatId, 'gen');
-
+    /* Своё новое сообщение учитываем сами: пересчитывать из-за него всю
+       беседу не нужно. */
+    if (countDone && d0) myTotal = (myTotal || 0) + 1;
     if (demo) { demoAnswer(text); return true; }
 
     stream = api.agentStream(Object.assign({
@@ -2783,8 +3394,6 @@
       if (x && x.role === 'user') { q = String(x.text || '').trim(); atts = (x.attachments || []).slice(); break; }
     }
     if (!q) { say('Не нашёл вопрос для повторной отправки'); return; }
-    autoSend = { key: '', n: 0 };
-    reattach = { key: '', n: 0 };
     send(q, atts);
   }
 
@@ -2811,11 +3420,23 @@
     } else {
       const tail = messages.slice(qi + 1);
       const live = tail.filter((m) => m.role === 'ai' && (m.draft || m.status === 'loading' || m.status === 'waiting'))[0];
+      /* В памяти браузера незаконченный ответ лежит спокойным («остановлен»),
+         чтобы страница не крутила вечное «Обдумываю…». Но пока запись о
+         начатом ответе свежа, служба над ним работает — и это место надо
+         снова объявить живым: иначе после обновления страницы под вопросом
+         оставалась пустая отметка, а кнопка остановки превращалась в
+         отправку. */
+      const blanks = tail.filter((m) => m.role === 'ai' && !String(m.text || '').trim() && !(m.blocks && m.blocks.length));
+      const blank = blanks.length ? blanks[blanks.length - 1] : null;
       if (live) bubble = live;
       else if (!tail.length) {
         /* Вопрос показан, а живого ответа под ним нет — заводим заново. */
         messages = messages.concat([aiMsg('', 'loading')]);
         bubble = messages[messages.length - 1];
+      } else if (blank) {
+        /* Под вопросом только пустое место ответа — продолжаем в нём. */
+        bubble = blank;
+        patch(blank.id, (m) => { m.status = 'loading'; m.note = ''; }, false);
       } else {
         /* Под вопросом уже есть показанный ответ — не мешаем. */
         return false;
@@ -2854,9 +3475,6 @@
      затем привязываемся к тому же ответу и дописываем его. */
   async function maybeRestore(d) {
     if (demo || !d) { dbg('сторож:нет беседы'); return; }
-    /* Возврат к прерванному ответу — это не наша только что сделанная
-       отправка: вопрос заново не переотправляем, иначе будут дубликаты. */
-    autoOk = false;
     if (restoreDone === d.id) { dbg('сторож:уже смотрели'); return; }
     /* На этой странице ответ уже пишется живьём — восстанавливать нечего. */
     if (busy && stream) { dbg('сторож:ответ идёт живьём'); return; }
@@ -2871,25 +3489,6 @@
     /* Ответ уже целиком лежит в памяти этого браузера — показываем его
        готовым и привязку заново не запускаем: иначе готовый ответ выглядел
        бы как загружающийся заново и за ним тянулся бы бесконечный присмотр. */
-    {
-      const last0 = messages.length ? messages[messages.length - 1] : null;
-      const lastAi0 = (last0 && last0.role === 'ai') ? last0 : null;
-      if (lastAi0 && lastAi0.asset && !String(lastAi0.text || '').trim()) {
-        let kept = null;
-        try { kept = loadAnswer(lastAi0.asset); } catch (e) { kept = null; }
-        if (kept && (String(kept.text || '').trim() || (kept.blocks && kept.blocks.length))) {
-          patch(lastAi0.id, (m) => {
-            if (String(kept.text || '').trim()) m.text = kept.text;
-            if (kept.blocks && kept.blocks.length) m.blocks = kept.blocks;
-            if (kept.steps) m.steps = adoptSteps(m.steps, kept.steps);
-            m.status = 'done'; m.note = ''; m.enriched = true;
-          }, false);
-          dbg('сторож:выход', 'ответ找回 из памяти');
-          clearInflight(d);
-          return;
-        }
-      }
-    }
     /* Сперва вернём на экран сам начатый ответ: иначе готовый прежний ответ
        в конце списка обманет сторожа, и он решит, что догонять нечего. */
     /* Но если последний ответ был отменён (в том числе со стороны другого
@@ -2916,7 +3515,32 @@
        Готовый файл ответа появляется ещё до конца записи, поэтому одного
        его присутствия мало: смотрим также на состояние самого ответа. */
     dbg('сторож:вход', { последних: messages.length, запись: !!rec, свежая: recent, ждёт: lastWait, файл: !!(lastAi && lastAi.asset) });
-    if (lastAi && lastAi.asset && !lastWait) { dbg('сторож:выход', 'ответ готов, файл есть'); clearInflight(d); return; }
+    if (lastAi && lastAi.asset) {
+      /* Файл ответа выкладывается ещё до конца записи, поэтому по одному его
+         наличию судить о готовности нельзя. Спрашиваем саму службу: пока она
+         говорит, что ответ ещё пишется, ответ готовым НЕ объявляем, а несём
+         прежний показ дальше и продолжаем присмотр за беседой — он и дочитает
+         файл, и допишет текст. Вопрос при этом заново не отправляется. */
+      const q0 = (recent && !lastWait) ? await askTailSvc(d).catch(() => null) : null;
+      if (lastWait || !(q0 && q0.ok && q0.running)) {
+        if (!lastWait) { dbg('сторож:выход', 'ответ готов, файл есть'); clearInflight(d); return; }
+      } else {
+        dbg('сторож:ответ ещё идёт, досматриваю');
+        restoreDone = d.id;
+        emptyWait = 0;
+        busy = true;
+        stickBottom = true;
+        patch(lastAi.id, (m) => {
+          if (!String(m.text || '').trim() && !(m.blocks && m.blocks.length)) { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
+          else { m.status = 'loading'; m.note = ''; }
+        }, false);
+        beginRecoverLook(lastAi.id);
+        syncCurrent();
+        if (d.chatId) refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
+        finishAfterReload(d, lastAi.id);
+        return;
+      }
+    }
     const open = openAnswer();
     const openWait = !!(open && (open.status === 'waiting' || open.status === 'loading'));
     if (!recent && !openWait && !lastWait) { dbg('сторож:выход', 'нечего догонять'); clearInflight(d); return; }
@@ -2936,9 +3560,26 @@
        тому, что после обновления страницы ответ начинал грузиться снова.
        Ответ появится сам, когда служба его выложит: за этим присматривает
        отдельный наблюдатель. */
-    dbg('сторож:после перезагрузки ничего не перезапускаю');
     restoreDone = d.id;
-    return;
+    /* После перезагрузки подключаемся к НЕЗАКОНЧЕННОМУ ответу по его номерам —
+       ровно так делает официальный клиент, входя в беседу: служба отдаёт ленту
+       размышлений заново с начала, и клиент собирает её наново. Именно поэтому
+       у родного клиента лента идёт живьём, а не стоит на старых числах.
+       Вопрос при этом НЕ переотправляется. Если служба говорит, что ответ
+       закончен или отменён — ничего не перезапускаем, а тихо доводим ответ
+       до конца присмотром за беседой. */
+    const svcTail = await askTailSvc(d).catch(() => null);
+    const stillOpen = !!(svcTail && svcTail.ok && svcTail.running);
+    if (!stillOpen) {
+      dbg('сторож:после перезагрузки ничего не перезапускаю', svcTail && svcTail.state);
+      const tail0 = lastAi || openAnswer();
+      if (tail0 && tail0.id) finishAfterReload(d, tail0.id);
+      else watchTail(d, true);
+      return;
+    }
+    dbg('сторож:подключаюсь к незаконченному ответу по номерам');
+    /* Дальше — прежний, проверенный ход: показать вопрос, привязаться к тому
+       же ответу и дописать его вместе с живой лентой. */
 
     /* Черновик, собранный до перезагрузки: если он есть, показываем его
        сразу, вместо пустых точек, и не стираем — он останется, даже если
@@ -2960,11 +3601,12 @@
       liveDraftSteps = draft.steps || null;
       patch(bubble.id, (m) => { m.text = draft.text; m.steps = draft.steps || null; m.draft = true; m.note = ''; m.status = 'loading'; }, false);
     } else if (bubble && (String(bubble.text || '').trim() || (bubble.blocks && bubble.blocks.length) || bubble.steps)) {
-      /* Ответ будет отдан заново с самого начала — прежний показ убираем,
-         но держим его под рукой: если привязка промолчит, вернём как был. */
-      restoreStash = { id: bubble.id, text: bubble.text || '', blocks: bubble.blocks || null, steps: bubble.steps || null };
+      /* Ответ служба отдаёт заново с самого начала — новый текст сам собой
+         продолжится (одинаковое начало не задваивается). Прежний показ НЕ
+         убираем: во время обновления страницы он и есть самое ценное — без
+         него пузырь оставался пустым, а вернуться к нему было нечем. */
       hadShown = true;
-      patch(bubble.id, (m) => { m.text = ''; m.note = ''; m.blocks = []; m.steps = null; m.thinkOpen = undefined; m.status = 'loading'; }, false);
+      patch(bubble.id, (m) => { m.note = ''; m.status = 'loading'; }, false);
       scrollDown();
     }
 
@@ -3013,6 +3655,7 @@
     messageId = mid;
     inflightText = question;
     resumeRebuild = !!draft;
+    livePaintText = null;
     stickBottom = true;
     dbg('сторож:с номерами', { qid: qid.slice(-6), mid: mid.slice(-6), черновик: !!draft });
     setInflight(d);
@@ -3040,7 +3683,7 @@
   }
 
   async function stop() {
-    if (!busy && !recovering) return;
+    if (!busy) return;
     /* Оборванный перезагрузкой ответ тоже останавливаем: прекращаем присмотр
        и снимаем показ «Обдумываю…», чтобы не осталось ни точек, ни ложного
        ожидания. */
@@ -3052,6 +3695,12 @@
     patchLast((m) => { m.status = 'stopped'; m.steps = closeSteps(m.steps); });
     busy = false;
     clearInflight(liveDlg());
+    /* Помним в этой сессии, что ответ остановили именно мы: служба закроет
+       обмен чуть позже, а страница уже не должна считать его идущим. */
+    if (messageId) {
+      if (stopCache.chat !== chatId) stopCache = { chat: chatId, at: Date.now(), ids: new Set() };
+      stopCache.ids.add(String(messageId));
+    }
     syncCurrent();
     say('Остановлено');
     if (queryId && messageId) api.aiStop(ids);
@@ -3097,6 +3746,9 @@
     if (!f || !f.doc_id) { say('У этого файла нет ссылки для скачивания'); return; }
     say('Готовим ссылку…');
     const name = saveName(f);
+    /* Если служба отдаёт прямую ссылку — сразу готовим файл. */
+    const direct = f.raw || f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src || '';
+    if (direct) { say('Готовим файл…'); startDownload(api.blobUrl(direct, name, '', true), name); return; }
     try {
       const dlink = await api.fileDownload({ docId: f.doc_id, toType: toTypeOf(f), filename: f.filename || f.title || '' });
       if (!dlink) { say('У этого файла нет ссылки для скачивания'); return; }
@@ -3109,6 +3761,7 @@
 
   /* ---------- просмотр вложений: панель справа ---------- */
   let pv = null;        // { kind: 'image'|'video'|'audio'|'file', items: [], index: 0 }
+  let pvPage = 0;       // выбранная страница документа — из ряда картинок страниц
   let badImg = {};      // снимки, которые наша сторона не смогла отдать, — показываем значок
   let pvOpen = false;   // панель показана
   let pvText = '';      // текст файла или выбранной записи архива
@@ -3199,6 +3852,7 @@
     const cur = list[i] || {};
     const show = previewKind(cur, kind);
     pvText = ''; pvNote = ''; pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
+    pvPage = 0;
     pv = null;
     pv = { kind: show, base: kind, items: list, index: i, cur: cur, link: '', busy: true, failed: false, viaHelper: false, stage: 0 };
     pvOpen = true;
@@ -3276,7 +3930,7 @@
       const raw = await pvUrl(cur);
       pvRaw = raw || pvRaw;
     api.tlog('предпросмотр:', fname, '| адрес:', String(raw || '').slice(0, 90) || '(нет)',
-      '| служба:', data ? (data.error ? ('ошибка: ' + data.error) : String(data.kind || 'ок')) : 'нет ответа');
+      '| служба:', data ? (data.error ? ('ошибка: ' + data.error) : String(data.kind || 'ок')) : '');
     if (pv !== token) return;
       if (raw) { pv = Object.assign({}, pv, { link: api.blobUrl(raw, name, '', false), viaHelper: true, stage: 1 }); return; }
     } else if (stage === 1 && direct) {
@@ -3817,7 +4471,6 @@
      даже очень длинная беседа считается за считанные секунды. */
   async function countMine(d) {
     if (demo || !d || !d.chatId) { countDone = true; return; }
-    if (d.myTotal) { myTotal = d.myTotal; countDone = true; return; }
     if (counting || !d.loaded) return;
     if (currentId !== d.id) return;
     if ((d.countTries || 0) >= 3) return;    /* три попытки — и оставляем как есть */
@@ -3840,15 +4493,19 @@
       return n;
     };
     let sum = take(messages);
+    /* Счёт ведём до текущего времени: с прежней отметкой (из открытия) самые
+       последние сообщения в счёт не попадали. */
+    const countAt = Date.now();
     let page = 1;
     let pages = 0;
     let ended = false;
     let failed = false;
     try {
       while (!ended && !failed && pages < COUNT_MAX && currentId === token) {
+        if (currentId !== token) { counting = false; return; }
         const nums = [];
         for (let k = 0; k < COUNT_BATCH && pages + k < COUNT_MAX; k++) nums.push(page + k);
-        const got = await Promise.all(nums.map((p) => api.messageList(d.chatId, p, histCreate, COUNT_PAGE).catch(() => null)));
+        const got = await Promise.all(nums.map((p) => readPage(d.chatId, p, COUNT_PAGE, countAt).catch(() => null)));
         if (currentId !== token) { counting = false; return; }
         if (got.some((r) => !r)) { failed = true; break; }
         got.forEach((r) => {
@@ -3858,6 +4515,9 @@
           if (!list.length || !r.hasMore) ended = true;
         });
         page += COUNT_BATCH;
+        /* Дальше идём с короткой паузой: не заваливаем службу запросами и не
+           грузим беседу всей очередью сразу. */
+        if (!ended) await new Promise((r) => setTimeout(r, 250));
       }
     } catch (e) {
       counting = false;
@@ -3871,7 +4531,6 @@
       if (!failed && pages >= COUNT_MAX) d.countTries = 3;
       return;
     }
-    d.myTotal = sum;
     myTotal = sum;
     countDone = true;
   }
@@ -3885,7 +4544,7 @@
   function onPageFocus() {
     if (demo || busy) return;
     const d = curDlg || dialogs.filter((x) => x.id === currentId)[0];
-    if (d) { watchTail(d, true); watchAnswers(d, true); }
+    if (d) watchTail(d, true);
   }
 
   function jumpTo(id) {
@@ -3936,134 +4595,8 @@
     }, 16);
   }
 
-  /* ---------- звук о готовом ответе ---------- */
-  /* Звук играет всегда: и когда вы сидите в чате, и когда смотрите список
-     бесед. Сам он не замолкает — выключается только вашей кнопкой. */
-  const SKEY = 'cloud.ai.sound.v2';
-  const loadSound = () => { try { return localStorage.getItem(SKEY) !== '0'; } catch (e) { return true; } };
-  let soundOn = loadSound();
-  let seenLive = {};          /* ответы, которые мы видели в работе */
-  let rungIds = {};           /* по каким ответам уже прозвучало */
-
-  function toggleSound() {
-    soundOn = !soundOn;
-    try { localStorage.setItem(SKEY, soundOn ? '1' : '0'); } catch (e) { /* тихо */ }
-    if (soundOn) { armSound(); playDing(); }
-    say(soundOn ? 'Звук о готовом ответе включён' : 'Звук о готовом ответе выключен');
-  }
-  function ringOnce(key) {
-    if (!key || rungIds[key]) return;
-    rungIds[key] = true;
-    if (!soundOn) { dbg('звук:выключен', String(key).slice(-8)); return; }
-    playDing();
-    dbg('звук:готовый ответ', String(key).slice(-8));
-  }
-  /* Следим за переходами: ответ был в работе — стал готовым. Тогда и звучим. */
-  function ringWatch(list) {
-    (list || []).forEach((m) => {
-      if (!m || m.role !== 'ai' || !m.id) return;
-      if (m.status === 'loading' || m.status === 'waiting') { seenLive[m.id] = true; return; }
-      const ok = m.status === 'done' && !!(String(m.text || '').trim() || (m.blocks && m.blocks.length));
-      if (ok && seenLive[m.id]) ringOnce(m.id);
-    });
-  }
-  /* Список бесед — та же правда, только кружком вместо слов. */
-
-  $: ringWatch(messages);
 
   /* Живое состояние бесед для списка слева ---------- */
-  /* У каждой беседы в списке видно, что с ней сейчас: идёт ответ, состояние
-     уточняется, была ошибка генерации или ответ уже готов. Порядок списка не
-     меняется — он и дальше идёт по времени использования. */
-  let chatLive = {};                       /* номер беседы -> { st, at } */
-  let watchNow = { on: false, st: '' };    /* что сейчас с присмотром за ответом */
-  let liveTimer = 0;
-  const LIVE_TTL = 45 * 1000;              /* сколько верим ответу службы */
-  const DONE_SHOW = 3 * 60 * 1000;         /* «Ответ готов» держим недолго */
-
-  const ST_TEXT = { gen: 'Идёт ответ', check: 'Уточняю состояние', err: 'Ошибка генерации', done: 'Ответ готов' };
-  const ST_TITLE = {
-    gen: 'Сейчас генерируется ответ',
-    check: 'Уточняю состояние ответа у службы',
-    err: 'Ошибка генерации — ответ не пришёл',
-    done: 'Ответ готов'
-  };
-  const stText = (st) => ST_TEXT[st] || '';
-  const stTitle = (st) => ST_TITLE[st] || '';
-
-  function lastAiOf(msgs) {
-    const list = msgs || [];
-    for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i];
-      if (m && m.role === 'ai') return m;
-    }
-    return null;
-  }
-  /* Живое состояние беседы. Свой опыт точнее: сбой и ход ответа видно сразу,
-     а про беседы, которые сейчас закрыты, тихо спрашиваем саму службу. */
-  function stateOf(d) {
-    const last = lastAiOf(d.msgs);
-    /* Пустое место, которое служба так и не заполнила, беседу не «зажигает». */
-    if (last && isGone(last)) return '';
-    if (last && last.status === 'failed') return 'err';
-    if (last && (last.status === 'loading' || last.status === 'waiting')) return 'gen';
-    const isCur = d.id === currentId;
-    if (isCur && watchNow.on) return watchNow.st || 'check';
-    if (isCur && busy) return 'gen';
-    if (isCur && (recovering || finishTimer)) return 'gen';
-    const live = d.chatId ? chatLive[d.chatId] : null;
-    if (live && live.st === 'done') return (Date.now() - live.at < DONE_SHOW) ? 'done' : '';
-    if (live && live.st && Date.now() - live.at < LIVE_TTL) return live.st;
-    /* Служба отдала ответ, а у нас он ещё не показан — значит, он готов. */
-    if (last && last.status === 'done' && !String(last.text || '').trim() && !(last.blocks || []).length) return 'done';
-    return '';
-  }
-  /* Запомнить состояние беседы по её номеру — для списка слева. */
-  function markLive(chatId, st) {
-    if (!chatId) return;
-    const prev = chatLive[chatId];
-    if (prev && prev.st === st) { chatLive[chatId] = { st: st, at: Date.now() }; return; }
-    const next = Object.assign({}, chatLive);
-    next[chatId] = { st: st || '', at: st ? Date.now() : 0 };
-    chatLive = next;
-  }
-  /* Спрашиваем службу о беседах из списка: идёт ли там ответ, закончился ли
-     он, принят ли вопрос. По очереди и нечасто, чтобы не мешать работе. */
-  function pollLive() {
-    if (demo || document.hidden || !ordered.length) return;
-    const list = ordered.filter((d) => d.chatId).slice(0, 10);
-    let i = 0;
-    const next = () => {
-      if (i >= list.length) return;
-      const d = list[i++];
-      api.agentAnswerState(d.chatId).then((s) => {
-        if (s && s.ok) {
-          const prev = chatLive[d.chatId] || { st: '', at: 0 };
-          const last = lastAiOf(d.msgs);
-          const shown = !!(last && (String(last.text || '').trim() || (last.blocks || []).length));
-          let st = '';
-          if (s.created && !s.done) st = (last && isGone(last)) ? '' : 'gen';
-          else if (s.created && s.done) {
-            /* Служба ответ закончила. Если у нас он ещё не показан или только
-               что был в работе — так и пишем: «Ответ готов». */
-            if (last && !shown) st = 'done';
-            else if (prev.st === 'gen' || prev.st === 'check') st = 'done';
-            /* Ответ завершился, пока мы смотрели список, — звучим. */
-            if (st === 'done' && (prev.st === 'gen' || prev.st === 'check')) ringOnce('chat:' + d.chatId);
-          } else if (prev.st === 'gen' || prev.st === 'check' || (last && !shown)) {
-            /* Ответа в беседе ещё нет: вопрос ждёт очереди или не принят —
-               честно говорим, что состояние уточняется. */
-            st = 'check';
-          }
-          if (st) markLive(d.chatId, st);
-          else if (prev.st) markLive(d.chatId, '');
-        }
-        setTimeout(next, 350);
-      }).catch(() => setTimeout(next, 350));
-    };
-    next();
-  }
-
   $: lastUserText = (messages.filter((m) => m.role === 'user').slice(-1)[0] || {}).text || '';
   $: leftChars = 2000 - input.length;
   $: ordered = dialogs.slice().sort((a, b) => (b.at || 0) - (a.at || 0));
@@ -4084,12 +4617,8 @@
   }
   function publishNav() {
     chatNav.set({
-      /* Порядок как и был — по времени использования; добавилась только
-         живая пометка о состоянии ответа. */
-      items: ordered.map((d) => {
-        const st = stateOf(d);
-        return { id: d.id, title: d.title, line: lineOf(d), st: st, stText: stText(st), stTitle: stTitle(st) };
-      }),
+      /* Порядок — по времени использования. */
+      items: ordered.map((d) => ({ id: d.id, title: d.title, line: lineOf(d) })),
       currentId: currentId,
       pick: openDialog,
       create: newChat,
@@ -4098,19 +4627,31 @@
     msgNav.set({
       open: msgOpen,
       total: countDone ? base : 0,
-      toggle: () => { msgOpen = !msgOpen; },
+      /* Короткий снимок состояния на случай сбоя перерисовки: по нему потом
+         видно, что именно происходило в тот момент. */
+      diag: {
+        chat: currentId,
+        busy: busy,
+        stream: !!stream,
+        finish: !!finishTimer,
+        msgs: messages.length
+      },
+      toggle: () => {
+        msgOpen = !msgOpen;
+        /* Панель открыли вручную — если в прошлый раз подсчёт не удался,
+           даём ему ещё попытку. */
+        if (msgOpen) {
+          const dd = curDlg || dialogs.filter((x) => x.id === currentId)[0];
+          if (dd) dd.countTries = 0;
+        }
+      },
       hide: () => { msgOpen = false; }
     });
   }
-  /* То же состояние — в шапке открытой беседы, по этим словам оно и читается. */
-  $: headState = (() => {
-    const d = dialogs.filter((x) => x.id === currentId)[0];
-    return d ? stateOf(d) : '';
-  })();
+  $: publishNav(ordered, currentId, msgOpen, base, countDone, busy, finishTimer);
 
-  $: publishNav(ordered, currentId, msgOpen, base, countDone, chatLive, watchNow, busy, recovering, finishTimer, headState);
-
-  /* После открытия беседы считаем все свои сообщения — один раз, не мешая чтению. */
+  /* После открытия беседы считаем все свои сообщения — заново при каждом
+     открытии, не мешая чтению ответов. */
   /* Подсчёт начинаем, только когда ответы уже показаны: иначе он отбирает
      время у самих сообщений, и всё грузится заметно медленнее. */
   let countTimer = 0;
@@ -4122,7 +4663,118 @@
       refreshCount();
     }, 600);
   }
+  /* Число своих сообщений считаем при каждом открытии беседы: переключились
+     на беседу — число посчитано заново. Никакого переноса прошлого числа. */
   $: if (currentId && !histBusy && !countDone && messages.length) queueCount();
+
+  /* Вид списка файлов ответа: «без повторов» (обычный) или «как в
+     оригинале» — ровно так, как перечисляет служба. Выбор запоминаем. */
+  /* Раскрытые тексты документов и те, за которыми уже пошли в службу. */
+  let openDoc = {};
+  let docBusy = {};
+
+  const FILE_VIEW_KEY = 'ai.files.orig';
+  let origFiles = false;
+  try { origFiles = localStorage.getItem(FILE_VIEW_KEY) === '1'; } catch (e) { origFiles = false; }
+  let fileViews = new WeakMap();
+
+  function toggleFileView() {
+    origFiles = !origFiles;
+    try { localStorage.setItem(FILE_VIEW_KEY, origFiles ? '1' : '0'); } catch (e) { /* необязательно */ }
+    fileViews = new WeakMap();
+  }
+
+  /* Один ответ показывает файлы одним набором: без повторов — служебные
+     повторы убираем, как в оригинале — оставляем строки службы и берём
+     вид файла из её описания. Пересчитываем только при смене беседы,
+     нового ответа или самого выбора. */
+  /* ---------- сведения о файлах, текст документов и поиск ---------- */
+
+  /* Вид файла как у службы: DOCX у заметок, TGZ у архивов. Служба иногда
+     пишет вид с разделителем — берём последнюю понятную часть. */
+  function labelOf(f) {
+    let s = String((f && (f.content_type || f.kind || f.file_type || f.ext)) || '').toLowerCase();
+    if (s.indexOf('|') >= 0) {
+      const parts = s.split('|').filter((x) => x.trim());
+      s = parts.length ? parts[parts.length - 1] : '';
+    }
+    s = s.replace(/^\./, '').replace(/[^a-z0-9]/g, '');
+    if (!s || s.length > 5) s = String(extOf(f) || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    /* Вид из имени файла не выдумываем: подпись — только короткая и понятная. */
+    if (s.length > 5) s = '';
+    return s ? s.toUpperCase() : '';
+  }
+
+  /* Виды, у которых есть страницы и читаемый текст. */
+  const DOC_KINDS = { docx: 1, doc: 1, pdf: 1, md: 1, txt: 1, rtf: 1, odt: 1, ppt: 1, pptx: 1, xls: 1, xlsx: 1, csv: 1, wps: 1, html: 1, json: 1 };
+  function isDoc(f) { return !!DOC_KINDS[String(labelOf(f)).toLowerCase()]; }
+  function pagesOf(f) { return isDoc(f) ? Number((f && f.pages) || 0) : 0; }
+
+  /* Строка подробностей под именем файла: вид · размер · число страниц, дальше
+     дата службы (в виде «как в оригинале»), время правки и отметка публикации. */
+  function fileSub(f) {
+    const out = [];
+    const lb = labelOf(f);
+    if (lb) out.push(lb);
+    const sz = sizeText(f && f.size);
+    if (sz) out.push(sz);
+    const pg = pagesOf(f);
+    if (pg) out.push(pg + ' стр.');
+    if (origFiles && f && f.ctime) out.push(stamp(f.ctime));
+    if (f && f.mtime && f.ctime && f.mtime > f.ctime + 60) out.push('изменён ' + stamp(f.mtime));
+    if (f && f.shared) out.push('опубликован');
+    return out.join(' · ');
+  }
+
+  /* Текст документа показываем только у тех файлов, где он есть. */
+  function docTextOn(f) { return !!(f && f.doc_id && isDoc(f)); }
+  function docWait(f) { return !!(f && docBusy[f.doc_id] && !f.docText); }
+
+  async function toggleDocText(f) {
+    const id = String((f && f.doc_id) || '');
+    if (!id) return;
+    if (openDoc[id]) { openDoc = Object.assign({}, openDoc, { [id]: 0 }); return; }
+    openDoc = Object.assign({}, openDoc, { [id]: 1 });
+    if (f.docText || docBusy[id]) return;
+    docBusy = Object.assign({}, docBusy, { [id]: 1 });
+    try {
+      /* Спрашиваем сведения заново: текст документа нужен свежий, а в памяти
+         могла остаться запись без него. */
+      let map = await api.fileDetails([id], true);
+      let info = map[id] || {};
+      if (!info.text) { map = await api.fileDetails([id], true); info = map[id] || info; }
+      if (info.text) f.docText = info.text;
+      if (!f.docText) f.docText = '';
+      if (info.pages && !f.pages) f.pages = info.pages;
+      if (info.size != null && !f.size) f.size = info.size;
+      if (info.pageImages && info.pageImages.length && !f.pageThumbs) f.pageThumbs = info.pageImages;
+    } catch (e) { /* необязательно */ }
+    docBusy = Object.assign({}, docBusy, { [id]: 0 });
+    messages = messages;
+  }
+
+  /* Картинки страниц документа в карточке показа: по ним видно, сколько
+     страниц и как они выглядят. */
+  function pvCur() { return pv ? (pv.cur || pv.items[pv.index]) : null; }
+  function pvThumbs() { const f = pvCur(); return (f && f.pageThumbs) || []; }
+  /* Что показываем крупно: выбранную страницу или снимок, который дала служба. */
+  function pvPageSrc() {
+    const t = pvThumbs();
+    return (t.length && t[pvPage]) ? t[pvPage] : (pv ? pv.link : '');
+  }
+
+  function viewBlocks(m) {
+    if (!m) return [];
+    const own = m.blocks || [];
+    const atts = m.attachments || [];
+    const hit = fileViews.get(m);
+    if (hit && hit.own === own && hit.atts === atts && hit.orig === origFiles) return hit.res;
+    const list = origFiles ? originalsOf(own, atts) : withoutCopies(own);
+    const res = mergeFiles(list);
+    fileViews.set(m, { own: own, atts: atts, orig: origFiles, res: res });
+    return res;
+  }
+
 </script>
 
 <svelte:window on:keydown={onGlobalKey} on:focus={onPageFocus} />
@@ -4163,9 +4815,8 @@
         <div class="ai-mark">AI</div>
         <div>
           <div class="ai-name">ИИ-агент</div>
-          <div class="ai-sub" class:s-gen={headState === 'gen'} class:s-check={headState === 'check'}
-               class:s-err={headState === 'err'} class:s-done={headState === 'done'}>
-            {#if headState}{stText(headState)}{:else if busy}печатает ответ…{:else if gate}нужен вход в аккаунт{:else}готов помочь{/if}
+          <div class="ai-sub">
+            {#if busy}печатает ответ…{:else if gate}нужен вход в аккаунт{:else}готов помочь{/if}
           </div>
         </div>
       </div>
@@ -4173,14 +4824,13 @@
         <button class="chip" title="Язык названий шагов: русский или как присылает служба" on:click={toggleStepLang}>
           Шаги: {stepLang === 'ru' ? 'Рус' : 'Ориг'}
         </button>
-        <button class="chip" title="Звук о готовом ответе: звучит и в чате, и в списке бесед; выключается только этой кнопкой"
-                on:click={toggleSound}>
-          {soundOn ? '🔔 Звук' : '🔕 Звук'}
-        </button>
         <button class="chip" title="Раскрыть или сжать все блоки размышлений сразу" on:click={toggleThinkAll}>
           {anyThinkClosed() ? 'Развернуть всё' : 'Свернуть всё'}
         </button>
-        {#if busy || recovering}<button class="chip" on:click={stop}>Остановить</button>{/if}
+        <button class="chip" title="Как показывать файлы ответа: без повторов или ровно как перечисляет служба" on:click={toggleFileView}>
+          Файлы: {origFiles ? 'как в оригинале' : 'без повторов'}
+        </button>
+        {#if busy}<button class="chip" on:click={stop}>Остановить</button>{/if}
         {#if pv && !pvOpen}
           <button class="icon-btn" title="Показать просмотр" on:click={showPreview}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10 3.5 5.5 8l4.5 4.5" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"></path></svg>
@@ -4205,12 +4855,23 @@
         </div>
       </div>
     {:else}
-      {#if histBusy && messages.length}
-        <div class="hist-note">Подгружаем более старые сообщения…</div>
-      {/if}
-      <div class="chat-log" bind:this={logEl} on:scroll={onLogScroll} on:click={closeMenus} on:wheel={markLogUser} on:touchstart={markLogUser} on:pointerdown={markLogUser}>
+      <div class="chat-log" bind:this={logEl} on:scroll={onLogScroll} on:click={closeMenus} on:wheel={onWheel} on:touchstart={markLogUser} on:pointerdown={markLogUser}>
         {#if !messages.length}
           <div class="mini" style="margin:18px auto">Загружаем беседу…</div>
+        {/if}
+        {#if messages.length}
+          <div class="hist-load" class:quiet={!(histHasMore || histBusy)} aria-live="polite">
+            {#if histHasMore}
+              <button class="hist-btn" on:click={loadOlderMore} disabled={histBusy}>
+                {#if histBusy}
+                  <span class="hd"></span><span class="hd"></span><span class="hd"></span>
+                  <span class="hist-load-lb">Загружаем более старые…</span>
+                {:else}
+                  <span>Загрузить ещё</span>
+                {/if}
+              </button>
+            {/if}
+          </div>
         {/if}
         {#each messages as m (m.id)}
           <div class="msg {m.role}" data-mid={m.id}>
@@ -4243,12 +4904,12 @@
                         {#if isThinkOpen(m, si)}
                           <div class="think-body">
                             {#if groupAlt(g, m)}<div class="think-sub">{groupAlt(g, m)}</div>{/if}
-                            {#each g.items as s, sj (sj)}
+                            {#each partItems(g) as s, sj (sj)}
                               {@const sd = s.d || {}}
                               <div class="think-step" class:done={s.done} class:note={s.kind === 'note'} class:open={stepMore(s) && isStepOpen(m, si, sj)}>
                                 <span class="think-dot" class:busy={!s.done}></span>
                                 <div class="think-step-main">
-                                  <div class="think-step-head" class:tappable={stepMore(s)} title={stepMore(s) ? (isStepOpen(m, si, sj) ? 'Свернуть подробности' : 'Показать подробности') : ''} on:click={() => stepMore(s) && toggleStep(m.id, si, sj)} on:keydown={(e) => { if (stepMore(s) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(m.id, si, sj); } }} role={stepMore(s) ? 'button' : undefined} tabindex={stepMore(s) ? 0 : undefined}>
+                                  <div class="think-step-head" class:tappable={stepMore(s)} title={stepMore(s) ? (isStepOpen(m, si, sj) ? 'Свернуть подробности' : 'Показать подробности') : ''} on:click={() => { if (stepMore(s)) toggleStep(m.id, si, sj); }} on:keydown={(e) => { if (stepMore(s) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(m.id, si, sj); } }} role={stepMore(s) ? 'button' : undefined} tabindex={stepMore(s) ? 0 : undefined}>
                                     <span class="think-step-title">{stepTitle(s, stepLang)}</span>
                                     {#if sd.model}<span class="think-step-sec">{sd.model}</span>{/if}
                                     {#if s.secs && s.secs > 0}<span class="think-step-sec">{fmtSecs(s.secs)}</span>{:else if !s.done}<span class="think-step-sec live">идёт</span>{/if}
@@ -4320,11 +4981,11 @@
                             {#if seg.group === lastPart(m.steps) && (breakText(msgToolBreak(m)) || m.steps.chatTitle)}
                               <div class="think-foot">
                                 {#if breakText(msgToolBreak(m))}Всего обращений: {breakText(msgToolBreak(m))}{/if}
-                                {#if m.steps.tools}{#if breakText(msgToolBreak(m))}<br>{/if}В ленте: {stepsCount(lastGroupOf(m), m) || m.steps.tools} {wordSteps(stepsCount(lastGroupOf(m), m) || m.steps.tools)}{#if m.steps.secs} · {fmtSecs(m.steps.secs)}{/if}{#if m.steps.secs} · {fmtSecs(m.steps.secs)}{/if}{/if}
+                                {#if m.steps.tools}{#if breakText(msgToolBreak(m))}<br>{/if}В ленте: {allStepsCount(m) || m.steps.tools} {wordSteps(allStepsCount(m) || m.steps.tools)}{#if allStepsSecs(m)} · {fmtSecs(allStepsSecs(m))}{/if}{/if}
                                 {#if m.steps.chatTitle}{#if breakText(msgToolBreak(m)) || m.steps.tools}<br>{/if}Тема беседы: {m.steps.chatTitle}{/if}
                               </div>
                             {/if}
-                            {#if seg.active && liveSteps(m) && !g.items.length}
+                            {#if seg.active && liveSteps(m) && !partItems(g).length}
                               <div class="think-step"><span class="think-dot busy"></span><div class="think-step-main"><div class="think-step-head"><span class="think-step-title">Готовлю ответ…</span></div></div></div>
                             {/if}
                           </div>
@@ -4352,7 +5013,7 @@
                     </button>
                     {#if isThinkOpen(m)}
                       <div class="think-body">
-                        {#each m.steps.items as s, si (si)}
+                        {#each (m.steps.items || []) as s, si (si)}
                           <div class="think-step" class:done={s.done} class:open={stepMore(s) && isStepOpen(m, 'flat', si)}>
                             <span class="think-dot" class:busy={!s.done}></span>
                             <div class="think-step-main">
@@ -4381,6 +5042,16 @@
                       </div>
                     {/if}
                   </div>
+                {:else if m.role === 'ai' && liveSteps(m)}
+                  <!-- Ответ пишется, а хода рассуждений ещё нет: показываем
+                       «Обдумываю…» и считаем секунды — как сам клиент. -->
+                  <div class="think">
+                    <div class="think-head">
+                      <span class="think-ic busy"><span class="think-spin"></span></span>
+                      <span class="think-title">Обдумываю…</span>
+                      <span class="think-meta">{#if m.thinkSecs}{fmtSecs(m.thinkSecs)}{/if}</span>
+                    </div>
+                  </div>
                 {/if}
                 {#if m.role === 'user' && m.attachments && m.attachments.length}
                   <div class="attach-list">
@@ -4390,7 +5061,9 @@
                           <span class="file-ext">{extOf(a).toUpperCase().slice(0, 4)}</span>
                           <div class="file-main">
                             <div class="file-title">{a.title}</div>
-                            <div class="file-sub">{extOf(a).toUpperCase()}{#if sizeText(a.size)} · {sizeText(a.size)}{/if}</div>
+                            <div class="file-sub">{fileSub(a)}</div>
+                            {#if docTextOn(a)}<button class="link-btn" on:click={() => toggleDocText(a)}>{openDoc[a.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
+                            {#if docTextOn(a) && openDoc[a.doc_id]}<div class="doc-text">{docWait(a) ? 'Читаю документ…' : (a.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                           </div>
                         </div>
                         <div class="file-acts">
@@ -4419,7 +5092,9 @@
                           <span class="file-ext">{extOf(f).toUpperCase().slice(0, 4)}</span>
                           <div class="file-main">
                             <div class="file-title">{f.title || 'Файл'}</div>
-                            <div class="file-sub">{extOf(f).toUpperCase()}{#if sizeText(f.size)} · {sizeText(f.size)}{/if}</div>
+                            <div class="file-sub">{fileSub(f)}</div>
+                            {#if docTextOn(f)}<button class="link-btn" on:click={() => toggleDocText(f)}>{openDoc[f.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
+                            {#if docTextOn(f) && openDoc[f.doc_id]}<div class="doc-text">{docWait(f) ? 'Читаю документ…' : (f.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                           </div>
                         </div>
                         <div class="file-acts">
@@ -4437,7 +5112,7 @@
                     {/each}
                   </div>
                 {/if}
-                {#if (m.status === 'loading' || m.status === 'waiting') && !String(m.text || '').trim() && !(m.steps && m.steps.active)}<div class="dots"><span></span><span></span><span></span></div>{/if}
+                {#if (m.status === 'loading' || m.status === 'waiting') && !String(m.text || '').trim() && !(m.steps && m.steps.active) && !liveSteps(m)}<div class="dots"><span></span><span></span><span></span></div>{/if}
                 {#if m.status === 'waiting' && m.note && !String(m.text || '').trim()}<div class="mini">{m.note}</div>{/if}
                 {#if m.status === 'failed' && !String(m.text || '').trim()}<div class="mini bad">{m.note || 'Ответ не получился'}</div>{/if}
                 {#if m.status === 'done' && m.note}<div class="mini">{m.note}</div>{/if}
@@ -4445,17 +5120,19 @@
                 {#if m.status === 'stopped'}<div class="mini">Остановлено вами</div>{/if}
                 {#if m.role === 'ai' && m.blocks && m.blocks.length}
                   <div class="block-file">
-                    {#each m.blocks as b}
+                    {#each viewBlocks(m) as b}
                       {#if b.media === 'video'}
                         <div class="video-list">
-                          {#each b.files as f, vi}
+                          {#each (b.files || []) as f, vi}
                             <div class="video-item">
                               <video class="chat-video" src={api.toLocal(f.raw || f.url || '')} poster={api.toLocal(f.preview || f.url || '')} controls preload="metadata" playsinline></video>
                               <div class="video-foot">
                                 <div class="file-info">
                                   <div class="file-main">
                                     <div class="file-title">{f.filename || 'Видео'}</div>
-                                    <div class="file-sub">{extOf(f).toUpperCase()}{#if sizeText(f.size)} · {sizeText(f.size)}{/if}</div>
+                                    <div class="file-sub">{fileSub(f)}</div>
+                            {#if docTextOn(f)}<button class="link-btn" on:click={() => toggleDocText(f)}>{openDoc[f.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
+                            {#if docTextOn(f) && openDoc[f.doc_id]}<div class="doc-text">{docWait(f) ? 'Читаю документ…' : (f.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                                   </div>
                                 </div>
                                 <div class="file-acts">
@@ -4474,8 +5151,8 @@
                           {/each}
                         </div>
                       {:else if b.media === 'image'}
-                        <div class="image-grid {(b.files.length >= 1 && b.files.length <= 3) ? 'grid-col-3' : 'grid-col-4'}">
-                          {#each b.files as f, fi}
+                        <div class="image-grid {((b.files || []).length >= 1 && (b.files || []).length <= 3) ? 'grid-col-3' : 'grid-col-4'}">
+                          {#each (b.files || []) as f, fi}
                             <div class="image-thumbnail" role="button" tabindex="0" title={f.filename || 'Открыть'} on:click={() => openPreview(b.media, b.files, fi, { queryId: m.queryId })} on:keydown={(e) => e.key === 'Enter' && openPreview(b.media, b.files, fi, { queryId: m.queryId })}>
                               {#if badImg[f.doc_id || f.filename || fi]}
                                 <div class="image-thumbnail__img img-fallback">{(extOf(f) || 'файл').toUpperCase().slice(0, 4)}</div>
@@ -4496,14 +5173,16 @@
                         </div>
                       {:else if b.media === 'audio'}
                         <div class="audio-list">
-                          {#each b.files as f, ai}
+                          {#each (b.files || []) as f, ai}
                             <div class="file-row audio-item">
                               <div class="file-top">
                                 <div class="file-info">
                                   <span class="file-ext">{extOf(f).toUpperCase().slice(0, 4)}</span>
                                   <div class="file-main">
                                     <div class="file-title">{f.filename || 'Запись'}</div>
-                                    <div class="file-sub">{extOf(f).toUpperCase()}{#if sizeText(f.size)} · {sizeText(f.size)}{/if}</div>
+                                    <div class="file-sub">{fileSub(f)}</div>
+                            {#if docTextOn(f)}<button class="link-btn" on:click={() => toggleDocText(f)}>{openDoc[f.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
+                            {#if docTextOn(f) && openDoc[f.doc_id]}<div class="doc-text">{docWait(f) ? 'Читаю документ…' : (f.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                                   </div>
                                 </div>
                                 <div class="file-acts">
@@ -4524,13 +5203,15 @@
                         </div>
                       {:else}
                         <div class="file-list">
-                          {#each b.files as f}
+                          {#each (b.files || []) as f}
                             <div class="file-row">
                               <div class="file-info">
                                 <span class="file-ext">{extOf(f).toUpperCase().slice(0, 4)}</span>
                                 <div class="file-main">
                                   <div class="file-title">{f.filename || 'Файл'}</div>
-                                  <div class="file-sub">{extOf(f).toUpperCase()}{#if f.ctime} | {stamp(f.ctime)}{/if}{#if sizeText(f.size)} · {sizeText(f.size)}{/if}</div>
+                                  <div class="file-sub">{fileSub(f)}</div>
+                                  {#if docTextOn(f)}<button class="link-btn" on:click={() => toggleDocText(f)}>{openDoc[f.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
+                                  {#if docTextOn(f) && openDoc[f.doc_id]}<div class="doc-text">{docWait(f) ? 'Читаю документ…' : (f.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                                 </div>
                               </div>
                               <div class="file-acts">
@@ -4691,6 +5372,7 @@
     <aside class="pv" class:open={pvOpen} aria-label="Просмотр вложения">
       <div class="pv-bar">
         <span class="pv-name" title={pvName()}>{pvName()}</span>
+        {#if pvCur() && pvCur().pages}<span class="pv-pages">{pvCur().pages} {pvCur().pages === 1 ? 'страница' : 'стр.'}</span>{/if}
         {#if pv.items.length > 1}<span class="pv-count">{pv.index + 1} / {pv.items.length}</span>{/if}
         <span class="pv-tools">
           <button class="icon-btn" title="Скачать" on:click={pvDownload}>
@@ -4749,9 +5431,18 @@
         {:else if pv.kind === 'audio'}
           <audio class="pv-audio" src={pv.link} controls autoplay></audio>
         {:else}
-          <img class="pv-media" src={pv.link} alt={pvName()} on:error={pvMediaError} />
+          <img class="pv-media" src={pvPageSrc()} alt={pvName()} on:error={pvMediaError} />
         {/if}
       </div>
+      {#if pvThumbs().length}
+        <div class="pv-thumbs">
+          {#each pvThumbs() as t, ti}
+            <button class="pv-thumb" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => (pvPage = ti)}>
+              <img src={api.toLocal(t)} alt={'Страница ' + (ti + 1)} loading="lazy" />
+            </button>
+          {/each}
+        </div>
+      {/if}
       {#if pv.items.length > 1}
         <button class="pv-nav left" on:click={() => pvStep(-1)} title="Предыдущий (←)">‹</button>
         <button class="pv-nav right" on:click={() => pvStep(1)} title="Следующий (→)">›</button>

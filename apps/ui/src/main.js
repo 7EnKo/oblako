@@ -1,3 +1,5 @@
+import { wipeSnapshots } from './lib/store.js';
+try { wipeSnapshots(); } catch (e) { /* необязательно */ }
 import './app.css';
 import App from './App.svelte';
 

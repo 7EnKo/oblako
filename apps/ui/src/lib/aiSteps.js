@@ -42,6 +42,22 @@ function str(v) {
   return v === null || v === undefined ? '' : String(v);
 }
 
+/* Склейка кусков текста одного ответа. Служба нередко присылает уже
+   показанный кусок ещё раз (например, перезапустив поток), и такие повторы
+   не должны попадать в текст дважды — правило то же, что у показа текста. */
+export function glueText(shown, chunk) {
+  const a = str(shown);
+  const b = str(chunk);
+  if (!b) return a;
+  if (!a) return b;
+  if (b.length >= 8 && a.indexOf(b) >= 0) return a;
+  const max = Math.min(a.length, b.length, 4000);
+  for (let i = max; i >= 8; i--) {
+    if (a.slice(a.length - i) === b.slice(0, i)) return a + b.slice(i);
+  }
+  return a + b;
+}
+
 function baseName(p) {
   const s = str(p);
   const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
@@ -68,13 +84,13 @@ export function ensureItemD(st) {
   const fix = (it) => {
     if (it && typeof it === 'object' && !it.d) it.d = {};
   };
-  (st.parts || []).forEach((g) => { (g && g.items ? g.items : []).forEach(fix); });
-  (st.items || []).forEach(fix);
+  (Array.isArray(st.parts) ? st.parts : []).forEach((g) => { (g && Array.isArray(g.items) ? g.items : []).forEach(fix); });
+  (Array.isArray(st.items) ? st.items : []).forEach(fix);
   return st;
 }
 
 export function stepsEmpty(st) {
-  return !st || (!st.active && !(st.parts && st.parts.length) && !(st.items && st.items.length));
+  return !st || (!st.active && !(Array.isArray(st.parts) && st.parts.length) && !(Array.isArray(st.items) && st.items.length));
 }
 
 /* ---------- разбор доводов обращения ---------- */
@@ -414,6 +430,15 @@ function ensureGroup(st, len) {
 
 /* ---------- один шаг ---------- */
 
+/* Устойчивый номер шага: он один и тот же при любом разборе (и в переписке,
+   и в живом ответе), поэтому шаги всегда встают на своё место. */
+export function assignKeys(st) {
+  if (!st || !st.parts) return st;
+  let n = 0;
+  st.parts.forEach((g) => { ((g && g.items) || []).forEach((it) => { if (it && typeof it === 'object') it.k = n++; }); });
+  return st;
+}
+
 function applyStep(st, p, ctx) {
   const type = String(p.type || '');
   const object = String(p.object || '');
@@ -625,7 +650,7 @@ export function ingestSteps(state, p, ctx) {
      слипались в одну строку и двоились. */
   if (Array.isArray(st.tq) && st.tq.length) flushNotes(st);
   st.brk = true;
-  return applyStep(st, p, { len: num(c.textLen), now: num(c.now), live: c.live !== false, merge: !!c.merge }) || st;
+  return assignKeys(applyStep(st, p, { len: num(c.textLen), now: num(c.now), live: c.live !== false, merge: !!c.merge, light: !!c.light }) || st);
 }
 
 /* Закрываем текущий шаг, когда пошёл готовый текст ответа:
@@ -710,7 +735,7 @@ function mapOffset(norm, rawAt) {
 
 /* Прогоняем по ленте файла ответа — так шаги восстанавливаются в переписке.
    Учитываем и куски текста: они задают, где именно стоят группы размышления. */
-export function ingestStepsPayloads(state, payloads) {
+export function ingestStepsPayloads(state, payloads, opts) {
   let st = state ? cloneState(state) : newSteps();
   const texts = {};
   const order = [];
@@ -724,8 +749,9 @@ export function ingestStepsPayloads(state, payloads) {
     const t = str(p.text);
     if (!t) return;
     if (texts[id] === undefined) { texts[id] = ''; order.push(id); }
-    if (p.delta === true) texts[id] += t;
-    else if (t.length > texts[id].length) texts[id] = t;
+    /* Повторно присланный кусок не удваиваем — склеиваем по общему месту. */
+    if (p.delta === true) texts[id] = glueText(texts[id], t);
+    else texts[id] = t.length >= texts[id].length ? t : texts[id];
   });
   const kept = keepTextIds(order, texts);
   const has = (id) => kept.indexOf(id) >= 0;
@@ -733,6 +759,7 @@ export function ingestStepsPayloads(state, payloads) {
      как это делал прежний разбор: место блока — это длина текста на тот
      момент, поэтому блоки и встают точно между кусками ответа. */
   const seenLen = {};
+  const seenText = {};
   /* Место в тексте считаем по тем кускам, что действительно показываем, — иначе
      блоки размышлений встали бы не на своё место. */
   const rawLen = () => {
@@ -753,14 +780,19 @@ export function ingestStepsPayloads(state, payloads) {
       const id = textIdOf(p);
       const t = str(p.text);
       if (t) {
-        if (p.delta === true) seenLen[id] = (seenLen[id] || 0) + t.length;
-        else if (t.length > (seenLen[id] || 0)) seenLen[id] = t.length;
+        /* Место блока считаем по тому же склеенному тексту, что и показываем. */
+        seenText[id] = p.delta === true ? glueText(seenText[id], t) : (t.length >= str(seenText[id]).length ? t : seenText[id]);
+        seenLen[id] = str(seenText[id]).length;
       }
       const gl = st.parts && st.parts[st.parts.length - 1];
       if (has(id) && gl && (gl.items || []).length) gl.closed = true;
       return;
     }
-    st = applyStep(st, p, { len: rawLen(), now: 0, live: false });
+    const live = !!(opts && opts.live);
+    /* Живому ответу часы берём не одни на всех, а время прихода каждого
+       события: иначе недолгие шаги выходили бы короче, чем были. */
+    const at = live ? (num(p.live_time) || num(opts && opts.now) || Date.now()) : 0;
+    st = applyStep(st, p, { len: rawLen(), now: at, live: live, light: !!(opts && opts.light) });
   });
   if (st.parts && st.parts.length) {
     const raw = dropRepeats(order.filter(has).map((k) => str(texts[k])).join('\n\n'));
@@ -768,7 +800,118 @@ export function ingestStepsPayloads(state, payloads) {
     st.parts = st.parts.map((g) => Object.assign({}, g, { at: mapOffset(norm, g.at) }));
   }
   st.open = null;
-  return st;
+  return assignKeys(st);
+}
+
+/* ---------- один список событий ответа ----------
+
+   Ответ приходит событиями: и когда он пишется (потоком), и когда его
+   читаешь потом (файлом). Раньше эти два пути вели ленту шагов каждый
+   по-своему — отсюда и повторы, и разные картинки у живого ответа и у того
+   же ответа в переписке.
+
+   Теперь события складываются в один список на сообщение, а лента шагов
+   выводится из него одним и тем же правилом. Событие, пришедшее второй раз
+   (служба перезапускает поток и повторяет уже присланное), узнаётся по
+   своему месту в записи и не добавляется — копий не появляется.   */
+
+/* Приметная черта события: его место в записи. У одного и того же события
+   она всегда одна и та же, у разных — разная. Если места в записи нет,
+   опознаём событие по содержимому. */
+export function eventKey(p) {
+  if (!p || typeof p !== 'object') return '';
+  const type = str(p.type);
+  if (!type) return '';
+  const obj = str(p.object);
+  const m = (p.metadata && typeof p.metadata === 'object') ? p.metadata : {};
+  const id = String(p.id || p.msg_id || '');
+  const call = String(m.call_id || m.msg_id || (p.data && p.data.call_id) || '');
+  const seq = (p.sequence_number === undefined || p.sequence_number === null) ? '' : String(p.sequence_number);
+  if (seq !== '') return [type, obj, seq, id, call].join('|');
+  /* Без места в записи — опознаём по содержимому: вид, адресат и начало
+     текста. Такой приметы достаточно, чтобы отличить одно событие от другого. */
+  return [type, obj, id, call, String(p.delta === true), String(p.status || ''), str(p.text).slice(0, 160)].join('|');
+}
+
+/* Признак содержимого события. Нужен для повторов, которые служба присылает
+   заново: при перезапуске потока место в записи у них новое, а само событие
+   то же самое. Куски, которые служба наращивает по частям, сюда не берём —
+   у них каждый кусочек свой. */
+export function contentKey(p) {
+  if (!p || typeof p !== 'object') return '';
+  const type = str(p.type);
+  if (!type || type === 'text' || p.delta === true) return '';
+  const m = (p.metadata && typeof p.metadata === 'object') ? p.metadata : {};
+  const d = (p.data && typeof p.data === 'object') ? p.data : {};
+  return [type, str(p.object), str(p.status), String(p.id || ''), String(p.msg_id || ''),
+    String(m.call_id || d.call_id || ''), str(m.summary_title || ''), str(m.summary || ''),
+    str(m.summary_content).slice(0, 200), str(p.text).slice(0, 200)].join('\u0001');
+}
+
+/* Что уже разобрано в этом списке. Держим рядом со списком, в слабой памяти:
+   как только список перестаёт быть нужен, память освобождается сама. */
+const EVENT_KEYS = new WeakMap();
+
+/* Дополняем список событий ответа тем, чего в нём ещё нет. Возвращаем число
+   добавленных записей: ноль — значит, всё это мы уже видели. */
+export function addAnswerEvents(list, add) {
+  const arr = Array.isArray(list) ? list : null;
+  if (!arr) return 0;
+  let keys = EVENT_KEYS.get(arr);
+  if (!keys) {
+    /* Список мог прийти уже с событиями (например, его перенесли из старого
+       сообщения) — сначала соберём приметы того, что в нём есть. */
+    keys = new Set();
+    arr.forEach((p) => {
+      const k = eventKey(p); if (k) keys.add(k);
+      const f = contentKey(p); if (f) keys.add('f:' + f);
+    });
+    EVENT_KEYS.set(arr, keys);
+  }
+  let n = 0;
+  (add || []).forEach((p) => {
+    if (!p || typeof p !== 'object' || !p.type) return;
+    const k = eventKey(p);
+    const f = contentKey(p);
+    if (f && keys.has('f:' + f)) return;
+    if (!k || keys.has(k)) return;
+    keys.add(k);
+    if (f) keys.add('f:' + f);
+    /* Время прихода события запоминаем тут же: по нему считается, сколько
+       шёл шаг, — пока ответ пишется, другое времени у ленты нет. */
+    if (p.live_time === undefined) p.live_time = Date.now();
+    arr.push(p);
+    n++;
+  });
+  return n;
+}
+
+/* Текст ответа из того же списка событий — тем же правилом, что в переписке:
+   куски одного сообщения склеиваются, повторы отбрасываются. */
+export function answerText(payloads) {
+  const texts = {};
+  const order = [];
+  (payloads || []).forEach((p) => {
+    if (!p || p.type !== 'text') return;
+    const id = String((p.object === 'message' ? (p.id || p.msg_id) : (p.msg_id || p.id)) || 'text');
+    const t = str(p.text);
+    if (!t) return;
+    if (texts[id] === undefined) { texts[id] = ''; order.push(id); }
+    /* Повторно присланный кусок не удваиваем — склеиваем по общему месту. */
+    if (p.delta === true) texts[id] = glueText(texts[id], t);
+    else texts[id] = t.length >= texts[id].length ? t : texts[id];
+  });
+  const kept = keepTextIds(order, texts);
+  const has = (id) => kept.indexOf(id) >= 0;
+  return dropRepeats(order.filter(has).map((k) => str(texts[k])).join('\n\n')).replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/* Лента шагов и текст из одного списка событий. Живому ответу передаём
+   live: true — тогда длительность шагов считается по часам браузера. */
+export function deriveAnswer(events, opts) {
+  const list = (events || []).filter((p) => p && typeof p === 'object' && p.type);
+  const st = ingestStepsPayloads(null, list, { live: !!(opts && opts.live), now: Date.now() });
+  return { steps: stepsEmpty(st) ? null : st, text: answerText(list) };
 }
 
 /* Частые английские обороты службы → короткое русское название.

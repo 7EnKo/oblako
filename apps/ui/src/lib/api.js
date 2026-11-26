@@ -12,6 +12,25 @@ let demoToggle = false;
 export function setDemo(v) { demoToggle = !!v; }
 export function isDemo() { return demoToggle; }
 
+/* ---------- замеры времени ----------
+   Отметки нужны только чтобы понимать, где уходит время. Список короткий,
+   старые отметки вытесняются: сам замер расти в памяти не должен.
+   Поведение страницы не меняется: пометки только читают время и пишут
+   строку в консоль. Отключить вывод можно пометкой __timingsQuiet. */
+const TM_MAX = 400;
+const tm = [];
+export function mark(name, ms, info) {
+  try {
+    const rec = Object.assign({ этап: name, мс: Math.round(ms) }, info || {});
+    tm.push(rec);
+    if (tm.length > TM_MAX) tm.splice(0, tm.length - TM_MAX);
+    if (typeof window !== 'undefined') {
+      if (!window.__timings) window.__timings = tm;
+      if (!window.__timingsQuiet) console.log('[замер]', JSON.stringify(rec));
+    }
+  } catch (e) { /* замер не должен мешать работе */ }
+}
+
 const enc = (o) => Object.keys(o)
   .filter((k) => o[k] !== undefined && o[k] !== null)
   .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(o[k]))
@@ -354,6 +373,13 @@ export const MSG_PAGE = 20;
 export async function messageList(chatId, pageNo, createTime, pageSize) {
   if (demoToggle) return { name: '', list: [], hasMore: false };
   const size = pageSize || MSG_PAGE;
+  /* Курсор переписки служба читает В СЕКУНДАХ. Мы же передавали миллисекунды:
+     служба принимала их за далёкое будущее и снова отдавала последнюю
+     страницу — из-за этого старые сообщения при прокрутке вверх не
+     подгружались. Здесь приводим значение к секундам, в каком бы виде оно
+     ни пришло. */
+  const rawCur = Number(createTime || 0);
+  const cursor = rawCur > 1e11 ? Math.floor(rawCur / 1000) : rawCur;
   const data = await call('/ai/proxy/agent/messagelist', {
     app_id: 250528, web: 1, channel: 'dubox', clienttype: 0, lang: 'ru',
     client: 'web', pass_version: '2.8', clientfrom: 'h5',
@@ -361,7 +387,7 @@ export async function messageList(chatId, pageNo, createTime, pageSize) {
     chat_id: chatId,
     page_no: pageNo || 1,
     page_size: size,
-    create_time: createTime || Date.now()
+    create_time: cursor || Math.floor(Date.now() / 1000)
   });
   if (data && data.errno && data.errno !== 0) { const e = new Error(aiFriendly(data)); e.errno = data.errno; throw e; }
   const box = (data && data.data) || {};
@@ -466,17 +492,30 @@ function answerAsset(extra) {
    из строк собираем и текст, и вложения (картинки и файлы). */
 export async function answerParts(asset, fresh) {
   if (!asset) return { text: '', groups: [], payloads: [] };
-  let url = asset;
-  if (fresh) {
-    /* Просим именно свежую версию файла, а не ту, что уже осела в копии
-       службы или в браузере: ответ дописывается на глазах. */
-    const sep = url.indexOf('?') >= 0 ? '&' : '?';
-    url = url + sep + '__f=' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  }
-  const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+  const url = asset;
+  /* Готовый ответ читаем обычным запросом — ровно так, как это делает сам
+     клиент (fetch(allURL) без пометок). Тогда браузер держит копию файла
+     ответа, и повторный показ той же беседы идёт из неё, а не из сети: у
+     старых ответов файл весит больше мегабайта, и каждый лишний заход — это
+     лишние секунды ожидания у начала ленты. Пометка свежести остаётся только
+     у ответа, который ещё дописывается: у него копия браузера может быть
+     устаревшей. */
+  const t0 = performance.now();
+  const res = await fetch(url, fresh
+    ? { credentials: 'same-origin', cache: 'no-store' }
+    : { credentials: 'same-origin' });
   if (!res.ok) throw new Error('Ответ не открылся');
   const raw = await res.text();
+  const t1 = performance.now();
   const parsed = parseAnswer(raw);
+  const t2 = performance.now();
+  /* Была ли копия файла у браузера (0 переданных байт = взяли из копии). */
+  let fromCopy = null;
+  try {
+    const e = performance.getEntriesByName(url)[0];
+    if (e && typeof e.transferSize === 'number') fromCopy = e.transferSize === 0;
+  } catch (err) { /* необязательно */ }
+  mark('файл ответа', t2 - t0, { КБ: Math.round(raw.length / 1024), чтение_мс: Math.round(t1 - t0), разбор_мс: Math.round(t2 - t1), из_копии: fromCopy, свежий: !!fresh });
   return {
     text: String(parsed.text || '').replace(/\n{3,}/g, '\n\n').trim(),
     groups: parsed.groups || [],
@@ -492,6 +531,47 @@ export async function answerParts(asset, fresh) {
    чтобы предпросмотр открывался сразу. */
 const detailMemory = new Map();
 const DETAIL_TTL = 10 * 60 * 1000;
+/* Сколько сведений о файлах держим в памяти и насколько «тяжёлую» картинку
+   согласны держать. Раньше карта росла без предела: вместе с ней в памяти
+   оставались картинки-вставки всех файлов за всю сессию — отсюда и тот
+   огромный расход памяти, что виделся на долгой переписке. */
+const DETAIL_MAX = 40;
+const DETAIL_PIC_MAX = 200000;
+
+/* Сколько знаков разобранного текста держим в памяти на один файл: полный
+   текст большого документа в памяти нам не нужен — его всегда можно
+   спросить у службы заново. */
+const DETAIL_TEXT_MAX = 60000;
+
+/* Разобранный текст документа: служба отдаёт его по страницам, а внутри —
+   кусочки текста и правила их оформления. Собираем только сам текст: из него
+   получается читаемая заметка, по нему же ищем по беседе. */
+function textFromDetail(detail) {
+  const pages = (detail && detail.page_detail) || [];
+  const out = [];
+  pages.forEach((p) => {
+    const raw = p && p.detail_content;
+    if (!raw) return;
+    let data = null;
+    try { data = JSON.parse(raw); } catch (e) { data = null; }
+    if (!data) return;
+    const parts = [];
+    /* Оформление и служебные пометки — не текст. */
+    const skip = { baseStyle: 1, r: 1, rpr: 1, ppr: 1, t: 1, style: 1, s: 1 };
+    const walk = (x, depth) => {
+      if (x === null || x === undefined || depth > 14) return;
+      if (typeof x === 'string') { const s = x.trim(); if (s) parts.push(s); return; }
+      if (Array.isArray(x)) { x.forEach((v) => walk(v, depth + 1)); return; }
+      if (typeof x !== 'object') return;
+      if (typeof x.c === 'string') { const s = x.c.trim(); if (s) parts.push(s); return; }
+      Object.keys(x).forEach((k) => { if (!skip[k]) walk(x[k], depth + 1); });
+    };
+    walk(data, 0);
+    const t = parts.join(' ').replace(/\s+/g, ' ').trim();
+    if (t) out.push(t);
+  });
+  return out.join('\n\n').trim();
+}
 
 export async function fileDetails(docIds, fresh) {
   const ids = Array.from(new Set((docIds || []).filter(Boolean)));
@@ -502,14 +582,16 @@ export async function fileDetails(docIds, fresh) {
   ids.forEach((id) => {
     const hit = detailMemory.get(id);
     if (!fresh && hit && now - hit.at < DETAIL_TTL) known[id] = hit.info;
-    else need.push(id);
+    else { if (hit) detailMemory.delete(id); need.push(id); }
   });
   if (!need.length) return known;
   const map = Object.assign({}, known);
+  const tAll = performance.now();
   /* Спрашиваем пачками — если файлов много, один запрос их не вмещает. */
   const CHUNK = 20;
   for (let i = 0; i < need.length; i += CHUNK) {
     const part = need.slice(i, i + CHUNK);
+    const tChunk = performance.now();
     let data = null;
     /* Одного сбоя достаточно, чтобы часть файлов осталась без сведений,
        поэтому повторяем запрос пачки один раз. */
@@ -523,17 +605,42 @@ export async function fileDetails(docIds, fresh) {
     items.forEach((it) => {
       if (!it || !it.show_doc_id) return;
       const first = it.detail && it.detail.page_detail && it.detail.page_detail[0];
+      const pic = (first && (first.data || first.url)) || '';
+      /* Полный «вид» файла в памяти не держим: он тянет за собой самые
+         крупные куски. Для показа хватает размера, даты и картинки. */
+      const txt = textFromDetail(it.detail);
       const info = {
+        /* Вид и имя так, как их пишет служба: по ним и подпись файла. */
+        type: String(it.file_type || it.content_type || ''),
+        title: String(it.title || ''),
         size: it.size,
         ctime: it.ctime,
-        preview: (first && (first.data || first.url)) || '',
-        raw: (first && (first.data || first.url)) || '',
-        detail: it.detail
+        /* Время правки, отметка публикации и владелец файла. */
+        mtime: it.utime,
+        shared: Number(it.share_status || 0),
+        shareTime: it.share_time,
+        owner: it.is_owner !== false,
+        /* Сколько страниц в документе и картинки-превью страниц. */
+        pages: Number((it.detail && it.detail.total_page) || 0),
+        pageImages: (((it.detail && it.detail.page_detail) || [])
+          .map((p) => (p && (p.data || p.url)) || '').filter(Boolean)),
+        /* Разобранный текст документа — для чтения и поиска по беседе. */
+        text: txt.length > DETAIL_TEXT_MAX ? txt.slice(0, DETAIL_TEXT_MAX) : txt,
+        preview: pic,
+        raw: pic
       };
       map[it.show_doc_id] = info;
-      detailMemory.set(it.show_doc_id, { info: info, at: now });
+      detailMemory.delete(it.show_doc_id);
+      /* Очень большие вставки в память не кладём — только отдаём тому, кто
+         спросил сейчас. */
+      if (pic.length <= DETAIL_PIC_MAX) {
+        detailMemory.set(it.show_doc_id, { info: info, at: now });
+        while (detailMemory.size > DETAIL_MAX) detailMemory.delete(detailMemory.keys().next().value);
+      }
     });
+    mark('сведения о файлах', performance.now() - tChunk, { спрошено: part.length, получено: items.length });
   }
+  mark('сведения о файлах (итог)', performance.now() - tAll, { файлов: need.length });
   return map;
 }
 
@@ -566,15 +673,26 @@ export async function enrichFiles(groups) {
 /* Сведения о файлах ответа: спрашиваем только то, чего ещё нет. */
 async function fillDetails(lists, force) {
   const need = [];
-  lists.forEach((fs) => (fs || []).forEach((f) => { if (f.doc_id && (force || !f.preview || f.size == null)) need.push(f.doc_id); }));
+  lists.forEach((fs) => (fs || []).forEach((f) => { if (f.doc_id && (force || !f.preview || f.size == null || f.pages == null)) need.push(f.doc_id); }));
   if (!need.length) return 0;
   let map = {};
   try { map = await fileDetails(need, force); } catch (e) { map = {}; }
   lists.forEach((fs) => (fs || []).forEach((f) => {
     const info = f.doc_id ? map[f.doc_id] : null;
     if (!info) return;
+    if (info.type && !f.file_type && !f.content_type) f.file_type = info.type;
+    if (info.title && (!f.title || f.title === 'Файл')) f.title = info.title;
     if (info.size != null) f.size = info.size;
     if (info.ctime != null) f.ctime = info.ctime;
+    /* Время правки, отметка публикации, число страниц и разобранный текст
+       документа: нужно, чтобы показать подробности прямо в ленте. */
+    if (info.mtime != null) f.mtime = info.mtime;
+    if (info.shared != null) f.shared = info.shared;
+    if (info.shareTime) f.shareTime = info.shareTime;
+    if (info.owner != null) f.owner = info.owner;
+    if (info.pages != null) f.pages = info.pages;
+    if (info.text) f.docText = info.text;
+    if (info.pageImages && info.pageImages.length) f.pageThumbs = info.pageImages;
     if (!f.preview && info.preview) f.preview = info.preview;
     if (info.raw) f.raw = info.raw;
     if (!f.url) f.url = f.preview || '';
@@ -856,6 +974,7 @@ export function agentStream(opts) {
      его номерам — новое сообщение при этом не заводится. */
   if (h.resume) {
     body.is_first = false;
+    body.is_resume = true;
     if (h.queryId) body.query_id = h.queryId;
     if (h.messageId) body.id = h.messageId;
   }
@@ -864,7 +983,13 @@ export function agentStream(opts) {
   const takeText = (t, isDelta) => {
     const s = String(t === null || t === undefined ? '' : t);
     if (!s) return;
-    if (isDelta !== false) { shown += s; if (h.onText) h.onText(s); return; }
+    if (isDelta !== false) {
+      /* Кусок уже показан целиком (служба повторяет присланное) — не двоим. */
+      if (s.length >= 8 && shown.indexOf(s) >= 0) return;
+      shown += s;
+      if (h.onText) h.onText(s);
+      return;
+    }
     /* Целый текст: продолжение показанного дописываем, тот же самый —
        пропускаем, другой — им и заменяем показанное. */
     if (s === shown || shown.indexOf(s) === 0) return;
@@ -874,8 +999,11 @@ export function agentStream(opts) {
       if (h.onText) h.onText(add);
       return;
     }
-    /* Отдельный кусок текста — например, подпись между блоками размышления:
-       дописываем его рядом и ничего уже показанного не затираем. */
+    /* Отдельный кусок текста — например, подпись между блоками размышления.
+       Служба присылает такой кусок дважды: сначала по частям (дельтой), а потом
+       тем же текстом целиком. Целиком он уже показан — второй раз не выводим,
+       иначе фраза встаёт в ответе дважды. */
+    if (s.length >= 8 && shown.indexOf(s) >= 0) return;
     const piece = (shown ? '\n\n' : '') + s;
     shown += piece;
     if (h.onText) h.onText(piece);
@@ -1167,7 +1295,9 @@ function textPiece(x) {
   return '';
 }
 
-/* Остановить ответ. */
+/* Остановить ответ. Как в официальном клиенте: об остановке сообщаем самой
+   службе — тогда обмен закрывается у неё, и после перезагрузки страницы
+   этот ответ уже не числится идущим. */
 export async function aiStop(o) {
   if (demoToggle) return true;
   const ids = o || {};

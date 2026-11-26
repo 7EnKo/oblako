@@ -42,6 +42,26 @@ function esc(s) {
 
 /* Простое, безопасное оформление текста ответа. */
 export function niceText(src) {
+  /* Пока ответ пишется, показ перерисовывается десятки раз в секунду, а текст
+     проходит через несколько проходов по всей длине. Одни и те же куски при
+     этом не меняются — их разбор держим готовым, чтобы не делать одну и ту же
+     работу заново (из-за неё окно подвисало, а страница показывала,
+     что не отвечает). */
+  const key = String(src == null ? '' : src);
+  const hit = NICE_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const html = niceTextCore(key);
+  /* Очень длинные куски не кэшируем: они и так пересобираются лишь раз. */
+  if (key.length <= 40000) {
+    if (NICE_CACHE.size >= 200) NICE_CACHE.delete(NICE_CACHE.keys().next().value);
+    NICE_CACHE.set(key, html);
+  }
+  return html;
+}
+
+const NICE_CACHE = new Map();
+
+function niceTextCore(src) {
   const blocks = [];
   const hold = (html) => { blocks.push(html); return '\u0000B' + (blocks.length - 1) + '\u0000'; };
 
@@ -72,6 +92,27 @@ export function niceText(src) {
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
     '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
 
+  /* Таблицы: строки вида | что | что |, а под первой строкой — разделитель из
+     чёрточек и двоеточий. Так служба присылает таблицы, поэтому показываем их
+     настоящей таблицей, а не палочками и чёрточками. */
+  s = s.replace(/(?:^[ \t]*\|.*\|[ \t]*$(?:\n|$)){2,}/gm, (block) => {
+    const rows = block.replace(/\n+$/, '').split('\n').filter((r) => r.trim());
+    if (rows.length < 2) return block;
+    const cells = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+    /* Вторая строка — разделитель: в ней только чёрточки и двоеточия. */
+    const isSep = cells(rows[1]).every((c) => /^:?-{1,}:?$/.test(c));
+    if (!isSep) return block;
+    const head = cells(rows[0]);
+    const body = rows.slice(2).map(cells);
+    let html = '<table class="ai-table"><thead><tr>'
+      + head.map((c) => '<th>' + c + '</th>').join('') + '</tr></thead>';
+    if (body.length) {
+      html += '<tbody>' + body.map((r) => '<tr>' + r.map((c) => '<td>' + c + '</td>').join('') + '</tr>').join('') + '</tbody>';
+    }
+    html += '</table>';
+    return hold(html);
+  });
+
   // абзацы
   s = s.replace(/\n{2,}/g, '</p><p>');
   s = s.replace(/\n/g, '<br>');
@@ -79,6 +120,10 @@ export function niceText(src) {
 
   // вернуть блоки на место
   s = s.replace(/\u0000B(\d+)\u0000/g, (m, i) => blocks[Number(i)] || '');
+  /* Таблица — отдельный кусок: держать её внутри абзаца нельзя, иначе
+     браузер сам рвёт абзац и оставляет пустое место. */
+  s = s.replace(/<p>\s*(<table[\s\S]*?<\/table>)\s*<\/p>/g, '$1');
+  s = s.replace(/<p>\s*<\/p>/g, '');
   return s;
 }
 
