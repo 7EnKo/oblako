@@ -7,6 +7,7 @@
   import { onMount, onDestroy, tick, createEventDispatcher } from 'svelte';
   import * as api from '../lib/api.js';
   import { extOfName, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
+    docxTablePlan, decorateDocx, docxWarn,
     quickDocText, renderPlain } from '../lib/docview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
@@ -150,9 +151,11 @@
      её не удалось, показываем хотя бы текст — окно не должно остаться пустым. */
   async function buildSimple() {
     let out = '';
+    let warn = '';
     try {
       const r = await mammoth.convertToHtml({ arrayBuffer: buf }, { styleMap: DOCX_STYLE_MAP });
       out = tidy(r.value || '');
+      warn = docxWarn(r.messages);
     } catch (e) { out = ''; }
     if (!out) { try { out = tidy(await renderDocx(buf)); } catch (e) { out = ''; } }
     if (!out) {
@@ -161,8 +164,14 @@
         if (q && q.text) { out = renderPlain(q.text); text = q.text; }
       } catch (e) { out = ''; }
     }
+    if (out) {
+      /* Таблицы: границы, шапку и ширины столбцов берём из самого файла. */
+      let plan = null;
+      try { plan = await docxTablePlan(buf); } catch (e) { plan = null; }
+      out = decorateDocx(out, plan);
+    }
     html = out;
-    note = html ? '' : 'Разметку документа собрать не удалось — попробуйте вид «как в Word».';
+    note = html ? warn : 'Разметку документа собрать не удалось — попробуйте вид «как в Word».';
   }
 
   /* «Как в Word»: тот же документ, но разбитый на страницы. */

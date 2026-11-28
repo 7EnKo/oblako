@@ -29,7 +29,9 @@ self.onmessage = async (ev) => {
     const r = await mammoth.convertToHtml({ arrayBuffer: buf }, { styleMap: DOCX_STYLE_MAP, convertImage });
     const parts = images.map((im) => ({ type: im.type, buf: im.buf }));
     const move = parts.map((im) => im.buf).filter(Boolean);
-    self.postMessage({ ok: true, html: r.value || '', images: parts }, move);
+    /* Замечания разбора отдаём наружу: по ним видно, что именно не удалось
+       показать, — иначе формулы и фигуры пропадали бы молча. */
+    self.postMessage({ ok: true, html: r.value || '', images: parts, messages: r.messages || [] }, move);
   } catch (err) {
     self.postMessage({ ok: false, error: String((err && err.message) || err).slice(0, 200) });
   }

@@ -6,6 +6,7 @@
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
   import { esc, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
+    docxTablePlan, decorateDocx, docxWarn,
     parseDocxOffThread, mountDocImages, releaseDocImages,
     quickDocText, renderPlain } from '../lib/docview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
@@ -4166,16 +4167,18 @@
   async function buildDocxMarkup(buf, token) {
     let html = '';
     let imgs = [];
+    let warn = '';
     if (buf.byteLength > DOCX_BIG) {
       let res = null;
       try { res = await parseDocxOffThread(buf.slice(0)); } catch (e) { res = null; }
       if (pv !== token) return { ok: false, token: pv };
-      if (res && res.html) { html = tidy(res.html); imgs = res.images || []; }
+      if (res && res.html) { html = tidy(res.html); imgs = res.images || []; warn = docxWarn(res.messages); }
     }
     if (!html) {
       try {
         const r = await mammoth.convertToHtml({ arrayBuffer: buf }, { styleMap: DOCX_STYLE_MAP });
         html = tidy(r.value || '');
+        warn = docxWarn(r.messages);
       }
       catch (e) { html = ''; }
       if (!html) { try { html = await renderDocx(buf); } catch (e) { html = ''; } }
@@ -4190,8 +4193,13 @@
     }
     if (pv !== token) return { ok: false, token: pv };
     if (!html) return { ok: false, token: pv };
+    /* Таблицы: границы, шапку и ширины столбцов берём из самого файла. */
+    let plan = null;
+    try { plan = await docxTablePlan(buf); } catch (e) { plan = null; }
+    if (pv !== token) return { ok: false, token: pv };
+    html = decorateDocx(html, plan);
     if (pv.busy) { pv = Object.assign({}, pv, { busy: false }); token = pv; }
-    return { ok: true, html, imgs, token: pv };
+    return { ok: true, html, imgs, warn, token: pv };
   }
 
   /* Переключаем вид документа Word: разметка из самого документа (так он и
@@ -4276,7 +4284,7 @@
          другим путём (сам файл из облака), а не оставят пустое окно. */
       if (!simple.ok) return false;
       pvText = ''; pvHtml = simple.html; pvMode = 'docx'; pvFull = false;
-      pvNote = ''; pvMore = null; pvSize = buf.byteLength; pvPage = 0;
+      pvNote = simple.warn || ''; pvMore = null; pvSize = buf.byteLength; pvPage = 0;
       pvPageOn = false;
       docImgs = simple.imgs || [];
       await tick();

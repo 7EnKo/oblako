@@ -264,6 +264,164 @@ export async function renderDocx(bytes) {
   return tidy(out.join('\n'));
 }
 
+/* ---------- оформление таблиц в упрощённом виде ----------
+   Готовый преобразователь отдаёт таблицы «голыми»: ни границ, ни шапки, ни
+   ширин столбцов. Поэтому смотрим сам файл: есть ли у таблицы границы,
+   помечена ли первая строка шапкой, какие ширины у столбцов. Своё оформление
+   добавляем пометками (классами): готовые стили файла до окна не доходят —
+   их снимает уборка разметки, а классы она пропускает. */
+
+function wAttr(el, name) {
+  if (!el) return '';
+  return el.getAttributeNS(WNS, name) || el.getAttribute('w:' + name) || '';
+}
+
+/* Видна ли хоть одна граница в наборе границ Word. */
+function borderVisible(el) {
+  if (!el) return false;
+  return Array.prototype.slice.call(el.children || []).some((k) => {
+    const v = String(wAttr(k, 'val') || '').toLowerCase();
+    return !!v && v !== 'none' && v !== 'nil';
+  });
+}
+
+/* Ширина столбцов в процентах от ширины листа. */
+function colsOf(tbl) {
+  const grid = tbl.getElementsByTagNameNS(WNS, 'tblGrid')[0];
+  if (!grid) return null;
+  const ws = Array.prototype.slice.call(grid.getElementsByTagNameNS(WNS, 'gridCol'))
+    .map((g) => Number(wAttr(g, 'w')) || 0);
+  const total = ws.reduce((a, b) => a + b, 0);
+  if (!ws.length || total <= 0) return null;
+  return ws.map((w) => Math.round((w / total) * 1000) / 10);
+}
+
+/* Стили таблиц из styles.xml: имя стиля → есть ли границы и шапка. */
+function tableStyles(xml) {
+  const map = new Map();
+  if (!xml) return map;
+  let doc = null;
+  try { doc = new DOMParser().parseFromString(xml, 'application/xml'); } catch (e) { return map; }
+  Array.prototype.slice.call(doc.getElementsByTagNameNS(WNS, 'style')).forEach((st) => {
+    if (wAttr(st, 'type') !== 'table') return;
+    const id = wAttr(st, 'styleId');
+    if (!id) return;
+    const based = st.getElementsByTagNameNS(WNS, 'basedOn')[0];
+    const rec = { based: wAttr(based, 'val'), borders: borderVisible(st.getElementsByTagNameNS(WNS, 'tblBorders')[0]), head: false };
+    Array.prototype.slice.call(st.getElementsByTagNameNS(WNS, 'tblStylePr')).forEach((sp) => {
+      if (wAttr(sp, 'type') !== 'firstRow') return;
+      const fill = String(wAttr(sp.getElementsByTagNameNS(WNS, 'shd')[0], 'fill') || '').toLowerCase();
+      if (fill && fill !== 'auto' && fill !== 'ffffff') rec.head = true;
+      if (borderVisible(sp.getElementsByTagNameNS(WNS, 'tcBorders')[0])) rec.borders = true;
+    });
+    map.set(id, rec);
+  });
+  return map;
+}
+
+/* Стиль таблицы вместе с тем, от чего он унаследован. */
+function styleOf(map, id) {
+  let out = null;
+  let cur = id;
+  for (let n = 0; cur && n < 6; n++) {
+    const r = map.get(cur);
+    if (!r) break;
+    out = { borders: !!(out && out.borders) || r.borders, head: !!(out && out.head) || r.head };
+    cur = r.based;
+  }
+  return out;
+}
+
+/* Что за оформление у таблиц файла — по порядку следования в документе. */
+export async function docxTablePlan(bytes) {
+  let doc = null;
+  let styles = new Map();
+  try {
+    const zip = await JSZip.loadAsync(bytes);
+    const f = zip.file('word/document.xml') || zip.file('word/document2.xml');
+    if (!f) return null;
+    const xml = await f.async('string');
+    const sf = zip.file('word/styles.xml');
+    styles = tableStyles(sf ? await sf.async('string') : '');
+    doc = new DOMParser().parseFromString(xml, 'application/xml');
+  } catch (e) { return null; }
+  if (!doc || doc.getElementsByTagName('parsererror').length) return null;
+  const body = doc.getElementsByTagNameNS(WNS, 'body')[0];
+  if (!body) return null;
+  return Array.prototype.slice.call(body.getElementsByTagNameNS(WNS, 'tbl')).map((tbl) => {
+    const pr = tbl.getElementsByTagNameNS(WNS, 'tblPr')[0];
+    const st = styleOf(styles, wAttr(pr && pr.getElementsByTagNameNS(WNS, 'tblStyle')[0], 'val'));
+    let borders = !!(st && st.borders) || borderVisible(pr && pr.getElementsByTagNameNS(WNS, 'tblBorders')[0]);
+    let head = !!(st && st.head);
+    const first = Array.prototype.slice.call(tbl.children).filter((x) => x.localName === 'tr')[0];
+    if (first) {
+      const trPr = first.getElementsByTagNameNS(WNS, 'trPr')[0];
+      if (trPr && trPr.getElementsByTagNameNS(WNS, 'tblHeader').length) head = true;
+      if (!head) {
+        head = Array.prototype.slice.call(first.getElementsByTagNameNS(WNS, 'shd')).some((sh) => {
+          const v = String(wAttr(sh, 'fill') || '').toLowerCase();
+          return !!v && v !== 'auto' && v !== 'ffffff';
+        });
+      }
+    }
+    return { b: borders, h: head, cols: colsOf(tbl) };
+  });
+}
+
+/* Кладём на разметку документа наши пометки: таблицам — границы, шапку и
+   ширины столбцов, подписям и цитатам — свой вид. */
+export function decorateDocx(html, plan) {
+  const src = String(html || '');
+  if (!src) return src;
+  let doc = null;
+  try { doc = new DOMParser().parseFromString('<div>' + src + '</div>', 'text/html'); } catch (e) { return src; }
+  const root = doc.body.firstChild;
+  if (!root) return src;
+  /* Ссылка на сноску выходит двойным верхним индексом — внешний слой лишний.
+     Разворачиваем вложенные «индекс в индексе» снаружи внутрь. */
+  Array.prototype.slice.call(root.querySelectorAll('sup')).reverse().forEach((s) => {
+    const only = s.children.length === 1 ? s.children[0] : null;
+    if (only && only.tagName === 'SUP' && s.firstChild === only && s.lastChild === only) {
+      s.parentNode.replaceChild(only, s);
+    }
+  });
+  Array.prototype.slice.call(root.querySelectorAll('table')).forEach((t, i) => {
+    const p = (plan && plan[i]) || null;
+    t.classList.add('doc-tbl');
+    /* В упрощённом виде таблицу нужно видеть даже тогда, когда в самом файле
+       линий нет: иначе столбцы сливаются в сплошной текст. Поэтому светлые
+       разделители ставим всегда, а настоящие границы из файла — темнее. */
+    t.classList.add('doc-tbl-b');
+    if (p && p.b) t.classList.add('doc-tbl-strong');
+    if (p && p.h) t.classList.add('doc-tbl-head');
+    else if (!p) {
+      const fr = Array.prototype.slice.call(t.querySelectorAll('tr'))[0];
+      const cells = fr ? Array.prototype.slice.call(fr.children) : [];
+      if (cells.length && cells.every((c) => c.querySelector('strong, b'))) {
+        t.classList.add('doc-tbl-head');
+      }
+    }
+    if (p && p.cols && p.cols.length && !t.querySelector('colgroup')) {
+      const cg = doc.createElement('colgroup');
+      p.cols.forEach((w) => {
+        const c = doc.createElement('col');
+        c.setAttribute('width', String(w) + '%');
+        cg.appendChild(c);
+      });
+      t.insertBefore(cg, t.firstChild);
+    }
+  });
+  return root.innerHTML;
+}
+
+/* О том, что преобразователь не разобрал, честнее сказать прямо: формулы и
+   фигуры иначе пропадают молча. */
+export function docxWarn(messages) {
+  const list = (messages || []).map((m) => String((m && m.message) || ''));
+  const bad = list.some((m) => /unrecognised element|unsupported|not supported/i.test(m));
+  return bad ? 'Часть оформления в упрощённом виде не показывается (формулы, фигуры, диаграммы) — откройте вид «как в Word».' : '';
+}
+
 /* Как читать стили документа Word — в отдельном файле: он же нужен
    фоновому разбору, которому вся библиотека показа ни к чему. */
 export { DOCX_STYLE_MAP } from './docxmap.js';
