@@ -148,7 +148,12 @@ function clean(raw) {
   let end = out.length;
   while (end > 0 && out[end - 1] === ' ') end--;
   for (let k = 0; k <= s.length; k++) if (map[k] > end) map[k] = end;
-  return { text: out.slice(0, end), map: map };
+  /* Обратный переход: по месту в очищенном тексте — место в исходном.
+     Нужен потому, что разметка и сам файл могут отличаться числом пробелов. */
+  const back = new Array(end + 1);
+  for (let k = 0; k <= s.length; k++) { const o = map[k]; if (o <= end) back[o] = k; }
+  for (let o = 0; o <= end; o++) if (back[o] === undefined) back[o] = s.length;
+  return { text: out.slice(0, end), map: map, back: back };
 }
 
 /* Тот же текст, но без знаков препинания — по нему сверяем абзацы,
@@ -496,8 +501,10 @@ function paintRuns(el, u) {
   u.segs.slice().sort((a, b) => b.a - a.a).forEach((s) => {
     const css = runStyle(s.p);
     if (!css && !s.p.ins) return;
-    const a = cl.map[s.a];
-    const b = cl.map[s.b];
+    /* Места отрезков — в очищенном тексте; в узлах страницы — знаки
+       исходной строки, поэтому переводим их обратно. */
+    const a = cl.back[s.a];
+    const b = cl.back[s.b];
     if (!(b > a)) return;
     const p1 = posOf(flat.spans, a);
     const p2 = posOf(flat.spans, b);
@@ -526,7 +533,7 @@ function paintMarks(el, u) {
   const cl = clean(flat.raw);
   if (cl.text !== u.text) return;
   u.marks.slice().sort((a, b) => b.at - a.at).forEach((m) => {
-    const pos = posOf(flat.spans, cl.map[m.at]);
+    const pos = posOf(flat.spans, cl.back[m.at]);
     if (!pos) return;
     const chip = document.createElement('span');
     const del = m.kind === 'del';

@@ -167,6 +167,12 @@ function paginateOne(sec) {
   const foot = artKids.filter((k) => k.classList.contains('docx_footer'))[0] || sec.querySelector('.docx_footer');
   const blocks = artKids.filter((k) => k !== head && k !== foot);
   if (blocks.length < 2) return 1;
+  /* Сноски: сборщик кладёт их отдельным списком в конец листа. Наши страницы —
+     части одного листа, поэтому примечания разносим сами: каждое — на ту
+     страницу, где стоит его знак, как это делает Word. */
+  const noteLists = Array.prototype.slice.call(sec.children).filter((k) => k.tagName === 'OL');
+  const noteItems = [];
+  noteLists.forEach((ol) => Array.prototype.slice.call(ol.children).forEach((li) => noteItems.push(li)));
   const hHead = head && getComputedStyle(head).position !== 'absolute' ? head.offsetHeight : 0;
   const hFoot = foot && getComputedStyle(foot).position !== 'absolute' ? foot.offsetHeight : 0;
   const cap = Math.max(160, Math.round(pageH - padT - padB - hHead - hFoot));
@@ -235,6 +241,30 @@ function paginateOne(sec) {
     p.s.setAttribute('data-pg', String(i + 1));
     if (p.foot) putPageNumber(p.foot, i + 1);
   });
+  /* Примечания ставим в низ своей страницы: знак сноски берём по её номеру. */
+  if (noteItems.length) {
+    const taken = {};
+    const place = (p, list) => {
+      list.sort((x, y) => x - y);
+      const ol = document.createElement('ol');
+      ol.className = 'docx-notes';
+      ol.setAttribute('start', String(list[0]));
+      list.forEach((k) => ol.appendChild(noteItems[k - 1]));
+      if (p.foot && p.foot.parentNode === p.a) p.a.insertBefore(ol, p.foot);
+      else p.a.appendChild(ol);
+    };
+    pages.forEach((p) => {
+      const mine = [];
+      Array.prototype.slice.call(p.a.querySelectorAll('sup')).forEach((s) => {
+        const k = parseInt(String(s.textContent || '').trim(), 10);
+        if (k >= 1 && k <= noteItems.length && !taken[k]) { taken[k] = 1; mine.push(k); }
+      });
+      if (mine.length) place(p, mine);
+    });
+    const left = [];
+    for (let k = 1; k <= noteItems.length; k++) if (!taken[k]) left.push(k);
+    if (left.length) place(pages[pages.length - 1], left);
+  }
   /* Собранные страницы уже на местах — убираем только длинный лист. */
   if (sec.parentNode) sec.parentNode.removeChild(sec);
   return pages.length;
@@ -261,7 +291,9 @@ function calmStyles(h) {
     'ins{text-decoration:none;background:rgba(61,220,132,.12);border-bottom:1px solid rgba(61,220,132,.55);border-radius:3px}' +
     'del{color:#e08a84;text-decoration:line-through;opacity:.85}' +
     '.docx-norev ins{background:none;border-bottom:0}' +
-    '.docx-norev del{display:none}';
+    '.docx-norev del{display:none}' +
+    '.docx-notes{margin:10px 0 0;padding:8px 0 0 0;border-top:1px solid #cfcfcf;font-size:11px;line-height:1.35;color:#333;list-style:none}' +
+    '.docx-notes li{margin:2px 0}';
   h.sh.appendChild(st);
 }
 
