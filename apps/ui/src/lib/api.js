@@ -518,7 +518,9 @@ export async function answerParts(asset, fresh) {
      устаревшей. */
   const t0 = performance.now();
   const res = await fetch(url, fresh
-    ? { credentials: 'same-origin', cache: 'no-store' }
+    /* Ответ, который ещё дописывается, спрашиваем заново и помечаем отдельной
+       отметкой: по ней наш сервер не отдаёт его из своей копии. */
+    ? { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Fresh': '1' } }
     : { credentials: 'same-origin' });
   if (!res.ok) throw new Error('Ответ не открылся');
   const raw = await res.text();
