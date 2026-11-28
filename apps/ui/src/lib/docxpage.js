@@ -148,6 +148,32 @@ function putPageNumber(foot, n) {
   line.appendChild(s);
 }
 
+/* Сборщик показывает знак сноски надстрочной строкой и ещё раз оборачивает
+   её в такую же — знак выходит вложенным, и каждая сноска попадает в список
+   дважды. Приводим знаки к одному и убираем повторы в списке примечаний,
+   иначе в тексте стоят чётные номера, а примечания ссыпаются в кучу. */
+function stripNotes(box) {
+  const marks = [];
+  Array.prototype.slice.call(box.querySelectorAll('sup > sup')).forEach((inner) => {
+    const outer = inner.parentNode;
+    if (outer && outer.parentNode) {
+      /* Помечаем именно знаки сносок: обычные надстрочные (м², 10⁸) не трогаем. */
+      inner.setAttribute('data-note', '1');
+      marks.push(inner);
+      outer.parentNode.replaceChild(inner, outer);
+    }
+  });
+  const lists = [];
+  Array.prototype.slice.call(box.querySelectorAll('section.docx')).forEach((sec) => {
+    Array.prototype.slice.call(sec.children).filter((k) => k.tagName === 'OL').forEach((ol) => lists.push(ol));
+  });
+  const total = lists.reduce((s, o) => s + o.children.length, 0);
+  if (!marks.length || total !== marks.length * 2) return;
+  lists.forEach((ol) => {
+    Array.prototype.slice.call(ol.children).forEach((li, i) => { if (i % 2) ol.removeChild(li); });
+  });
+}
+
 function newPage(sec, art, head, foot) {
   const s = sec.cloneNode(false);
   s.classList.add('docx-pg');
@@ -165,7 +191,7 @@ function newPage(sec, art, head, foot) {
 }
 
 /* Раскладываем содержимое одного листа по страницам высоты самого файла. */
-function paginateOne(sec) {
+function paginateOne(sec, docNotes, noteTaken) {
   const art = sec.querySelector('article') || sec;
   const cs = getComputedStyle(sec);
   const padT = parseFloat(cs.paddingTop) || 0;
@@ -185,9 +211,7 @@ function paginateOne(sec) {
   /* Сноски: сборщик кладёт их отдельным списком в конец листа. Наши страницы —
      части одного листа, поэтому примечания разносим сами: каждое — на ту
      страницу, где стоит его знак, как это делает Word. */
-  const noteLists = Array.prototype.slice.call(sec.children).filter((k) => k.tagName === 'OL');
-  const noteItems = [];
-  noteLists.forEach((ol) => Array.prototype.slice.call(ol.children).forEach((li) => noteItems.push(li)));
+  const noteItems = docNotes || [];
   /* Высота каждого примечания видна уже сейчас (ширина та же), а в Word
      примечания отнимают место у текста на своей странице — иначе текст
      налезал бы на них. Поэтому их высоту знаем заранее. */
@@ -276,7 +300,9 @@ function paginateOne(sec) {
   });
   /* Примечания ставим в низ своей страницы: знак сноски берём по её номеру. */
   if (noteItems.length) {
-    const taken = {};
+    /* Какое примечание уже поставлено — помним по всему документу, иначе
+       соседний лист забрал бы к себе примечания предыдущего. */
+    const taken = noteTaken || {};
     const place = (p, list) => {
       list.sort((x, y) => x - y);
       const ol = document.createElement('ol');
@@ -293,7 +319,7 @@ function paginateOne(sec) {
     };
     pages.forEach((p) => {
       const mine = [];
-      Array.prototype.slice.call(p.a.querySelectorAll('sup')).forEach((s) => {
+      Array.prototype.slice.call(p.a.querySelectorAll('sup[data-note]')).forEach((s) => {
         const k = parseInt(String(s.textContent || '').trim(), 10);
         if (k >= 1 && k <= noteItems.length && !taken[k]) { taken[k] = 1; mine.push(k); }
       });
@@ -313,8 +339,19 @@ function paginateOne(sec) {
 function paginate(box) {
   const list = Array.prototype.slice.call(box.querySelectorAll('section.docx'));
   if (!list.length) return 0;
+  stripNotes(box);
+  /* Примечания собираем по всему документу и нумеруем знаки по порядку от
+     начала документа — так же, как это делает Word: номера идут подряд,
+     а не начинаются заново на каждой странице. */
+  const notes = [];
+  list.forEach((sec) => {
+    Array.prototype.slice.call(sec.children).filter((k) => k.tagName === 'OL')
+      .forEach((ol) => Array.prototype.slice.call(ol.children).forEach((li) => notes.push(li)));
+  });
+  Array.prototype.slice.call(box.querySelectorAll('article sup[data-note]')).forEach((s, i) => { s.textContent = String(i + 1); });
   let total = 0;
-  list.forEach((sec) => { total += paginateOne(sec) || 1; });
+  const takenAll = {};
+  list.forEach((sec) => { total += paginateOne(sec, notes, takenAll) || 1; });
   return total;
 }
 
