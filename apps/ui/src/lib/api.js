@@ -506,33 +506,69 @@ function answerAsset(extra) {
 
 /* Сохранённый ответ. Он лежит файлом, где каждая строка — кусочек ответа;
    из строк собираем и текст, и вложения (картинки и файлы). */
+/* Копия файлов ответов: на устройстве лежат сами файлы, а не разобранные
+   ответы. Из строк файла текст и вложения собираются заново при каждом
+   открытии беседы и при каждой подгрузке — значит, любые правки разбора
+   видно сразу, а сеть для повторного показа уже не нужна.
+   Ключ — путь файла без подписи: подпись меняется на каждом заходе, и по ней
+   копия никогда бы не нашлась. У ответа, который ещё дописывается, копию не
+   держим: он может быть неполным. */
+const ANSWER_CACHE = 'oblako-answers-v1';
+const ANSWER_CACHE_MAX = 120;      /* сколько файлов ответов держим в копии */
+
+function cacheKey(url) {
+  try {
+    const u = new URL(url, location.origin);
+    return location.origin + u.pathname;
+  } catch (e) { return url; }
+}
+
+async function fromFileCopy(url) {
+  try {
+    if (typeof caches === 'undefined' || !caches.open) return '';
+    const box = await caches.open(ANSWER_CACHE);
+    const hit = await box.match(cacheKey(url));
+    return hit ? (await hit.text()) : '';
+  } catch (e) { return ''; }
+}
+
+async function toFileCopy(url, raw) {
+  try {
+    if (typeof caches === 'undefined' || !caches.open) return;
+    const box = await caches.open(ANSWER_CACHE);
+    await box.put(cacheKey(url), new Response(raw, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } }));
+    /* Старые файлы убираем: копия не должна расти без предела. */
+    const keys = await box.keys();
+    for (let i = 0; i + ANSWER_CACHE_MAX < keys.length; i++) await box.delete(keys[i]);
+  } catch (e) { /* копия — дело необязательное */ }
+}
+
 export async function answerParts(asset, fresh) {
   if (!asset) return { text: '', groups: [], payloads: [] };
   const url = asset;
-  /* Готовый ответ читаем обычным запросом — ровно так, как это делает сам
-     клиент (fetch(allURL) без пометок). Тогда браузер держит копию файла
-     ответа, и повторный показ той же беседы идёт из неё, а не из сети: у
-     старых ответов файл весит больше мегабайта, и каждый лишний заход — это
-     лишние секунды ожидания у начала ленты. Пометка свежести остаётся только
-     у ответа, который ещё дописывается: у него копия браузера может быть
-     устаревшей. */
   const t0 = performance.now();
-  const res = await fetch(url, fresh
-    /* Ответ, который ещё дописывается, спрашиваем заново и помечаем отдельной
-       отметкой: по ней наш сервер не отдаёт его из своей копии. */
-    ? { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Fresh': '1' } }
-    : { credentials: 'same-origin' });
-  if (!res.ok) throw new Error('Ответ не открылся');
-  const raw = await res.text();
+  let raw = '';
+  let fromCopy = false;
+  if (!fresh) {
+    raw = await fromFileCopy(url);
+    fromCopy = !!raw;
+  }
+  if (!raw) {
+    const res = await fetch(url, fresh
+      /* Ответ, который ещё дописывается, спрашиваем заново и помечаем отдельной
+         отметкой: по ней наш сервер не отдаёт его из своей копии. */
+      ? { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Fresh': '1' } }
+      : { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('Ответ не открылся');
+    raw = await res.text();
+    /* Готовый файл кладём в копию: следующий показ этой беседы соберётся
+       из неё, без похода в сеть. */
+    if (!fresh && raw) toFileCopy(url, raw).catch(() => {});
+  }
   const t1 = performance.now();
+  /* Разбор делаем каждый раз заново — из строк файла. */
   const parsed = parseAnswer(raw);
   const t2 = performance.now();
-  /* Была ли копия файла у браузера (0 переданных байт = взяли из копии). */
-  let fromCopy = null;
-  try {
-    const e = performance.getEntriesByName(url)[0];
-    if (e && typeof e.transferSize === 'number') fromCopy = e.transferSize === 0;
-  } catch (err) { /* необязательно */ }
   mark('файл ответа', t2 - t0, { КБ: Math.round(raw.length / 1024), чтение_мс: Math.round(t1 - t0), разбор_мс: Math.round(t2 - t1), из_копии: fromCopy, свежий: !!fresh });
   return {
     text: String(parsed.text || '').replace(/\n{3,}/g, '\n\n').trim(),

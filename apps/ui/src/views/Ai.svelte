@@ -739,7 +739,7 @@
     /* Как и в prefill: во время ответа старые файлы не разбираем — иначе
        страница не отвечает, пока набираешь текст. */
     if (busy) { laterFill = true; laterRelease(); answersLeft--; return; }
-    const order = list.filter((m) => m.role === 'ai' && m.asset && !reads.has(m.id) && !readDone.has(m.asset));
+    const order = list.filter((m) => m.role === 'ai' && m.asset && !m.enriched && !reads.has(m.id) && !readDone.has(m.asset));
     await Promise.all([
       fillAttachments(list),
       inBatches(order, 2, async (m) => {
@@ -915,7 +915,7 @@
        файл ответа. Раньше здесь стояла оговорка «только у ответов, которые
        выглядят пишущимися», и у ответа с вложениями текст не открывался
        вовсе: на экране оставались одни файлы. */
-    const order = list.filter((m) => m.role === 'ai' && m.asset && !m.enriched && !reads.has(m.id) && !readDone.has(m.asset));
+    const order = list.filter((m) => m.role === 'ai' && m.asset && !reads.has(m.id) && !readDone.has(m.asset));
     await Promise.all([
       fillAttachments(list),
       inBatches(order, 2, async (m) => {
@@ -1063,7 +1063,8 @@
     }
     if (r.name) d.title = r.name;
     const list = toUi(r.list);
-    /* Ответы порции — все сразу и параллельно. */
+    /* Ответы всей порции читаем до показа: сообщение появляется на экране
+       целым — текст, шаги и файлы вместе, без промежуточных видов. */
     await fillListWhole(list);
     if (currentId !== token) return;
     histCreate = Date.now();
