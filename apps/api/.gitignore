@@ -1,5 +1,7 @@
 # секреты и рабочие данные — только на сервере, в репозиторий не попадают
 tb-accounts.json
+tb-accounts.conf
+tb-upstream.conf
 *.htpasswd*
 *.cookies
 cookies*.txt
