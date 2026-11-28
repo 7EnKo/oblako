@@ -406,6 +406,20 @@ export async function docxLayoutPlan(bytes) {
   return { units: units, dropped: ctx, header: header, footer: footer };
 }
 
+/* Есть ли в документе правки рецензента: вставки, удаления, перемещения.
+   Нужно, чтобы переключатель «с правками / без правок» показывать только
+   там, где правки действительно есть. */
+export function docHasRevisions(layout) {
+  const units = layout && layout.units;
+  if (!units) return false;
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (u.marks) { for (let j = 0; j < u.marks.length; j++) if (u.marks[j].kind === 'del') return true; }
+    if (u.segs) { for (let j = 0; j < u.segs.length; j++) if (u.segs[j].p && u.segs[j].p.ins) return true; }
+  }
+  return false;
+}
+
 /* ============================================================
    2. Наложение на готовую разметку.
    ============================================================ */
@@ -518,6 +532,17 @@ function paintMarks(el, u) {
     const del = m.kind === 'del';
     chip.className = del ? 'doc-del' : 'doc-mark';
     chip.textContent = m.text;
+    /* Пометка перед вставкой не должна попадать внутрь её подсветки:
+       ставим её рядом с вставленным отрезком, а не в самое его начало. */
+    if (pos.off === 0) {
+      const host = pos.node.parentNode;
+      if (host && host.classList && host.classList.contains('doc-ins')) {
+        let outer = host;
+        while (outer.parentNode && outer.parentNode.classList && outer.parentNode.classList.contains('doc-ins')) outer = outer.parentNode;
+        const before = document.createRange();
+        try { before.setStartBefore(outer); before.collapse(true); before.insertNode(chip); return; } catch (e) { /* ниже поставим как обычно */ }
+      }
+    }
     const r = document.createRange();
     try { r.setStart(pos.node, pos.off); r.setEnd(pos.node, pos.off); } catch (e) { return; }
     try { r.insertNode(chip); } catch (e) { /* место занято — пропускаем */ }

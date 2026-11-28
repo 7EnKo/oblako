@@ -469,7 +469,7 @@ export { DOCX_STYLE_MAP } from './docxmap.js';
 
 /* Вид абзацев и знаков из самого файла — в своём файле: он крупный и
    самостоятельный, а таблицы и разметка остаются здесь. */
-export { docxLayoutPlan } from './docxlayout.js';
+export { docxLayoutPlan, docHasRevisions } from './docxlayout.js';
 
 export function renderPlain(text) {
   return '<pre class="hljs-block plain"><code>' + esc(text) + '</code></pre>';

@@ -6,7 +6,7 @@
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
   import { esc, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
-    docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn,
+    docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     parseDocxOffThread, mountDocImages, releaseDocImages,
     quickDocText, renderPlain } from '../lib/docview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
@@ -3852,6 +3852,8 @@
   let pvDocEl = null;   // место, куда встал размеченный документ Word
   let pvBytes = null;   // сам файл Word: вид переключаем без новой загрузки
   let pvPageOn = false; // показываем документ страницами — как он свёрстан в файле
+  let pvRevOn = true;   // документ Word: показывать ли правки рецензента
+  let pvRev = false;    // есть ли в документе правки рецензента
   let pvPageEl = null;  // место, куда встали страницы документа
   let pvPageBox = null; // та сборка документа, что сейчас показана страницами
   let pvFitObs = null;  // следит за шириной окна: постраничный вид не должен уезжать вбок
@@ -4227,8 +4229,9 @@
     if (pv !== token) return { ok: false, token: pv };
     html = decorateDocx(html, { tables: plan, layout: layout });
     warn = docxWarn(msgs, layout);
+    const rev = docHasRevisions(layout);
     if (pv.busy) { pv = Object.assign({}, pv, { busy: false }); token = pv; }
-    return { ok: true, html, imgs, warn, token: pv };
+    return { ok: true, html, imgs, warn, token: pv, rev: rev };
   }
 
   /* Переключаем вид документа Word: разметка из самого документа (так он и
@@ -4315,6 +4318,7 @@
       pvText = ''; pvHtml = simple.html; pvMode = 'docx'; pvFull = false;
       pvNote = simple.warn || ''; pvMore = null; pvSize = buf.byteLength; pvPage = 0;
       pvPageOn = false;
+      pvRev = !!simple.rev; pvRevOn = true;
       docImgs = simple.imgs || [];
       await tick();
       if (pv !== simple.token || !pvDocEl) return true;
@@ -6290,6 +6294,10 @@
             <button class="chip small" title="Показать документ разметкой или страницами — как он свёрстан в файле"
                     on:click={switchDocxView}>{pvPageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
           {/if}
+          {#if pvBytes && pvMode === 'docx' && !pvPageOn && pvRev}
+            <button class="chip small" title="Показать документ с правками рецензента или уже без них"
+                    on:click={() => (pvRevOn = !pvRevOn)}>{pvRevOn ? 'Без правок' : 'С правками'}</button>
+          {/if}
           <button class="icon-btn" title="Скачать" on:click={pvDownload}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </button>
@@ -6323,7 +6331,7 @@
               {#if pvPageOn}
                 <div class="docx-page" bind:this={pvPageEl}></div>
               {:else if pvHtml}
-                <div class="doc-view" class:docx bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
+                <div class="doc-view" class:docx class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {/if}
             {:else if pvText || pvHtml}
               {#if pvHtml && !pvFull}
@@ -6336,7 +6344,7 @@
             {#if pvPageOn}
               <div class="docx-page" bind:this={pvPageEl}></div>
             {:else}
-              <div class="doc-view" class:docx={pvMode === 'docx'} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
+              <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {#if pvNote}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
               {#if pvPageReady && pvPageCount}
                 <div class="mini" style="margin:0 10px 10px">Страницы готовы: открыть их можно кнопкой «Как в Word» вверху.</div>
@@ -6346,7 +6354,7 @@
             {#if pvMode === 'html' && !pvFull}
               <iframe class="doc-frame" sandbox="" srcdoc={pvHtml} title={pvName()}></iframe>
             {:else if pvHtml && !pvFull}
-              <div class="doc-view" class:docx={pvMode === 'docx'} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
+              <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
             {:else}
               <pre class="code-view">{pvText || pvHtml}</pre>
             {/if}

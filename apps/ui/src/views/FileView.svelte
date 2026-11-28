@@ -7,7 +7,7 @@
   import { onMount, onDestroy, tick, createEventDispatcher } from 'svelte';
   import * as api from '../lib/api.js';
   import { extOfName, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
-    docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn,
+    docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     quickDocText, renderPlain } from '../lib/docview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
@@ -36,6 +36,8 @@
   let showSrc = false;      /* в разметке: показывать исходный текст */
   let small = false;        /* картинка показана уменьшенной копией */
   let pageOn = false;       /* документ Word: страницы «как в Word» */
+  let revOn = true;         /* документ Word: показывать ли правки рецензента */
+  let hasRev = false;       /* есть ли в документе правки */
   let pageEl = null;
   let pageReady = false;
   let pagesN = 0;
@@ -197,6 +199,8 @@
       try { layout = await docxLayoutPlan(buf); } catch (e) { layout = null; }
       out = decorateDocx(out, { tables: plan, layout: layout });
       warn = docxWarn(msgs, layout);
+      hasRev = docHasRevisions(layout);
+      revOn = true;
     }
     html = out;
     note = html ? warn : 'Разметку документа собрать не удалось — попробуйте вид «как в Word».';
@@ -270,6 +274,10 @@
         <button class="chip small" title="Упрощённый вид из стилей документа или страницы — как в Word"
                 on:click={toWord}>{pageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
       {/if}
+      {#if mode === 'docx' && buf && !pageOn && hasRev}
+        <button class="chip small" title="Показать документ с правками рецензента или уже без них"
+                on:click={() => (revOn = !revOn)}>{revOn ? 'Без правок' : 'С правками'}</button>
+      {/if}
       {#if mode === 'md' && html}
         <button class="chip small" title="Показать разметку или исходный текст"
                 on:click={() => (showSrc = !showSrc)}>{showSrc ? 'С разметкой' : 'Исходник'}</button>
@@ -299,7 +307,7 @@
       {#if pageOn}
         <div class="docx-page" bind:this={pageEl}></div>
       {:else if html}
-        <div class="doc-view docx" on:click={docLink}>{@html html}</div>
+        <div class="doc-view docx" class:norev={!revOn} on:click={docLink}>{@html html}</div>
       {:else}
         <div class="pv-note">{note}</div>
       {/if}
