@@ -4168,17 +4168,18 @@
     let html = '';
     let imgs = [];
     let warn = '';
+    let msgs = null;
     if (buf.byteLength > DOCX_BIG) {
       let res = null;
       try { res = await parseDocxOffThread(buf.slice(0)); } catch (e) { res = null; }
       if (pv !== token) return { ok: false, token: pv };
-      if (res && res.html) { html = tidy(res.html); imgs = res.images || []; warn = docxWarn(res.messages); }
+      if (res && res.html) { html = tidy(res.html); imgs = res.images || []; msgs = res.messages || []; }
     }
     if (!html) {
       try {
         const r = await mammoth.convertToHtml({ arrayBuffer: buf }, { styleMap: DOCX_STYLE_MAP });
         html = tidy(r.value || '');
-        warn = docxWarn(r.messages);
+        msgs = r.messages || [];
       }
       catch (e) { html = ''; }
       if (!html) { try { html = await renderDocx(buf); } catch (e) { html = ''; } }
@@ -4202,6 +4203,7 @@
     try { layout = await docxLayoutPlan(buf); } catch (e) { layout = null; }
     if (pv !== token) return { ok: false, token: pv };
     html = decorateDocx(html, { tables: plan, layout: layout });
+    warn = docxWarn(msgs, layout);
     if (pv.busy) { pv = Object.assign({}, pv, { busy: false }); token = pv; }
     return { ok: true, html, imgs, warn, token: pv };
   }

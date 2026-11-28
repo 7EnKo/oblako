@@ -152,10 +152,11 @@
   async function buildSimple() {
     let out = '';
     let warn = '';
+    let msgs = null;
     try {
       const r = await mammoth.convertToHtml({ arrayBuffer: buf }, { styleMap: DOCX_STYLE_MAP });
       out = tidy(r.value || '');
-      warn = docxWarn(r.messages);
+      msgs = r.messages || [];
     } catch (e) { out = ''; }
     if (!out) { try { out = tidy(await renderDocx(buf)); } catch (e) { out = ''; } }
     if (!out) {
@@ -173,6 +174,7 @@
       let layout = null;
       try { layout = await docxLayoutPlan(buf); } catch (e) { layout = null; }
       out = decorateDocx(out, { tables: plan, layout: layout });
+      warn = docxWarn(msgs, layout);
     }
     html = out;
     note = html ? warn : 'Разметку документа собрать не удалось — попробуйте вид «как в Word».';

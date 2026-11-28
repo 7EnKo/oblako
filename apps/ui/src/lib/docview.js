@@ -424,8 +424,19 @@ export function decorateDocx(html, plan) {
 }
 
 /* О том, что преобразователь не разобрал, честнее сказать прямо: формулы и
-   фигуры иначе пропадают молча. */
-export function docxWarn(messages) {
+   фигуры иначе пропадают молча. Если мы сами посчитали, чего не хватает,
+   называем и число. */
+export function docxWarn(messages, layout) {
+  const d = (layout && layout.dropped) || null;
+  const parts = [];
+  if (d) {
+    if (d.math) parts.push('формулы: ' + d.math);
+    if (d.chart) parts.push('диаграммы: ' + d.chart);
+    if (d.shape) parts.push('фигуры: ' + d.shape);
+  }
+  if (parts.length) {
+    return 'Часть содержимого в упрощённом виде не показывается (' + parts.join(', ') + ') — откройте вид «как в Word».';
+  }
   const list = (messages || []).map((m) => String((m && m.message) || ''));
   const bad = list.some((m) => /unrecognised element|unsupported|not supported/i.test(m));
   return bad ? 'Часть оформления в упрощённом виде не показывается (формулы, фигуры, диаграммы) — откройте вид «как в Word».' : '';

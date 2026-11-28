@@ -4,9 +4,13 @@
    Упрощённый преобразователь отдаёт смысловую разметку (заголовки, списки,
    жирный и курсив), но всё, что касается вида, теряет. Поэтому читаем из
    самого файла выравнивание, отступы и интервалы абзацев, цвет, размер и
-   шрифт текста, разрывы страниц и размеры картинок — и накладываем это на
+   шрифт текста, размеры картинок, разрывы страниц — и накладываем это на
    готовую разметку: идём по абзацам документа и по абзацам разметки
    параллельно, сверяя тексты.
+
+   Отдельно помечаем то, что преобразователь отбрасывает целиком: формулы,
+   диаграммы и фигуры. Молча пропадать они не должны — и о них, и о каждом
+   пропущенном месте говорим на экране.
 
    Работает на главном потоке: нужны распаковка архива и разбор XML
    (в фоновом потоке нет разбора XML, только сам преобразователь).
@@ -15,10 +19,25 @@ import JSZip from 'jszip';
 
 const WNS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 
-/* Твипы Word (1/1440 дюйма) → пиксели на экране. */
+/* Текст формулы: он записан знаками самой формулы, и его можно показать
+   вместо пропавшей картинки. */
+function mathText(el) {
+  const s = Array.prototype.slice.call(any(el, 't')).map((t) => t.textContent || '').join('').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  return s.length > 40 ? s.slice(0, 40) + '…' : s;
+}
+
+/* Твипы Word (1/1440 дюйма) → пиксели на экране; точка → пиксель. */
 function px(tw) {
   const n = Number(tw);
   return n > 0 ? Math.round(n * 96 / 1440) : 0;
+}
+function pt2px(v) {
+  const n = Number(v);
+  return n > 0 ? Math.round(n * 96 / 72) : 0;
+}
+function any(el, name) {
+  return el ? el.getElementsByTagNameNS('*', name) : [];
 }
 function num(v) {
   const n = Number(String(v == null ? '' : v).trim());
@@ -50,11 +69,12 @@ function fillColor(v) {
 }
 
 /* Шрифт переносим только там, где он несёт смысл — моноширинный
-   (код, таблицы значений). Остальные оставляем нашим. */
+   (код, таблицы значений). Остальные оставляем нашими. */
 const MONO = /mono|consol|courier|menlo|lucida console|cascadia/i;
 
 /* ============================================================
-   1. Разбор абзацев: вид, отступы, интервалы и отрезки текста.
+   1. Разбор абзацев: вид, отступы, интервалы, отрезки текста,
+      размеры картинок и пометки о пропущенном.
    ============================================================ */
 
 function runProps(r) {
@@ -73,6 +93,33 @@ function runProps(r) {
   const sh = first(pr, 'shd');
   if (sh) { const v = fillColor(attr(sh, 'fill')); if (v) o.bg = v; }
   return Object.keys(o).length ? o : null;
+}
+
+/* Картинка в новом формате: размеры лежат в «extent», в 1/9525 пикселя. */
+function drawingInfo(el) {
+  const ext = any(el, 'extent')[0];
+  return {
+    w: ext ? Math.round(num(ext.getAttribute('cx')) / 9525) : 0,
+    h: ext ? Math.round(num(ext.getAttribute('cy')) / 9525) : 0,
+    pic: any(el, 'pic').length > 0,
+    chart: any(el, 'chart').length > 0,
+    text: any(el, 'txbxContent').length > 0
+  };
+}
+
+/* Картинка в старом формате: размеры записаны в оформлении фигуры, в точках. */
+function pictInfo(el) {
+  const sh = any(el, 'shape')[0] || any(el, 'rect')[0] || any(el, 'group')[0];
+  const style = sh ? String(sh.getAttribute('style') || '') : '';
+  const mw = /width:([\d.]+)pt/.exec(style);
+  const mh = /height:([\d.]+)pt/.exec(style);
+  return {
+    w: mw ? pt2px(mw[1]) : 0,
+    h: mh ? pt2px(mh[1]) : 0,
+    pic: any(el, 'imagedata').length > 0,
+    chart: false,
+    text: any(el, 'txbxContent').length > 0
+  };
 }
 
 /* Убираем лишние пробелы и запоминаем, где оказался каждый знак:
@@ -107,9 +154,9 @@ export function loose(s) {
 
 export { clean };
 
-function paraUnit(p, units) {
+function paraUnit(p, units, ctx) {
   const pr = Array.prototype.slice.call(p.children).find((x) => x.localName === 'pPr');
-  const u = { t: 'p', text: '', loose: '', jc: '', left: 0, first: 0, before: 0, after: 0, line: 0, br: false, segs: [] };
+  const u = { t: 'p', text: '', loose: '', jc: '', left: 0, first: 0, before: 0, after: 0, line: 0, br: false, segs: [], marks: [], imgs: [] };
   if (pr) {
     const jc = first(pr, 'jc');
     if (jc) u.jc = attr(jc, 'val');
@@ -129,8 +176,28 @@ function paraUnit(p, units) {
   }
   const raw = [];
   const segs = [];
+  const marks = [];
+  const imgs = [];
   const boxes = [];
   const text = () => raw.join('');
+  const skipped = (kind, label, el) => {
+    ctx[kind] = (ctx[kind] || 0) + 1;
+    const extra = el && kind === 'math' ? mathText(el) : '';
+    marks.push({ at: text().length, mark: extra ? label + ': ' + extra : label });
+  };
+  /* Картинку показываем своим размером; формулы, диаграммы и фигуры
+     преобразователь отбрасывает — отмечаем их место. */
+  const object = (el, old) => {
+    const info = old ? pictInfo(el) : drawingInfo(el);
+    if (info.pic) {
+      if (info.w && info.h) imgs.push({ w: info.w, h: info.h });
+      return;
+    }
+    if (info.chart) { skipped('chart', 'диаграмма'); return; }
+    /* Рамка с текстом: сам текст на месте, теряется только рамка. */
+    if (info.text) return;
+    skipped('shape', 'фигура');
+  };
   const walk = (el) => {
     Array.prototype.slice.call(el.children).forEach((c) => {
       const n = c.localName;
@@ -145,12 +212,22 @@ function paraUnit(p, units) {
             if (attr(rc, 'type') === 'page') u.br = true;
             else raw.push(' ');
           } else if (rn === 'txbxContent') boxes.push(rc);
+          else if (rn === 'drawing') object(rc, false);
+          else if (rn === 'pict') object(rc, true);
+          else if (rn === 'object') skipped('shape', 'фигура');
+          else if (rn === 'oMath' || rn === 'oMathPara') skipped('math', 'формула', rc);
         });
         if (text().length > start && props) segs.push({ a: start, b: text().length, p: props });
       } else if (n === 'hyperlink' || n === 'smartTag' || n === 'ins') {
         walk(c);
       } else if (n === 'txbxContent') {
         boxes.push(c);
+      } else if (n === 'drawing') {
+        object(c, false);
+      } else if (n === 'pict') {
+        object(c, true);
+      } else if (n === 'oMath' || n === 'oMathPara') {
+        skipped('math', 'формула', c);
       }
     });
   };
@@ -159,27 +236,33 @@ function paraUnit(p, units) {
   u.text = cl.text;
   u.loose = loose(cl.text);
   u.segs = segs.map((s) => ({ a: cl.map[s.a], b: cl.map[s.b], p: s.p })).filter((s) => s.b > s.a);
+  u.marks = marks.map((m) => ({ at: cl.map[m.at], mark: m.mark }));
+  u.imgs = imgs;
   if (u.text) units.push(u);
+  /* Отдельная строка с формулой или фигурой: текста нет, но сказать о ней
+     надо — отдаём её как пометку. */
+  else if (marks.length) { u.t = 'mark'; units.push(u); }
   else if (u.br) { u.t = 'br'; units.push(u); }
   /* Абзац без текста, но с картинкой: у него тоже бывает вид —
      например, картинку поставили по центру. */
-  else if (p.getElementsByTagNameNS('*', 'drawing').length ||
+  else if (imgs.length || p.getElementsByTagNameNS('*', 'drawing').length ||
            p.getElementsByTagNameNS('*', 'pict').length ||
            p.getElementsByTagNameNS('*', 'object').length) { u.t = 'img'; units.push(u); }
-  boxes.forEach((b) => walkBlocks(b, units));
+  boxes.forEach((b) => walkBlocks(b, units, ctx));
 }
 
-function walkBlocks(node, units) {
+function walkBlocks(node, units, ctx) {
   Array.prototype.slice.call(node.children).forEach((c) => {
     const n = c.localName;
-    if (n === 'p') paraUnit(c, units);
+    if (n === 'p') paraUnit(c, units, ctx);
     else if (n === 'tbl') units.push({ t: 'tbl' });
-    else if (n === 'sdt') { const sc = first(c, 'sdtContent'); if (sc) walkBlocks(sc, units); }
-    else if (n === 'body' || n === 'sdtContent') walkBlocks(c, units);
+    else if (n === 'sdt') { const sc = first(c, 'sdtContent'); if (sc) walkBlocks(sc, units, ctx); }
+    else if (n === 'body' || n === 'sdtContent') walkBlocks(c, units, ctx);
   });
 }
 
-/* Абзацы документа по порядку: что за вид у каждого и что за текст. */
+/* Абзацы документа по порядку: что за вид у каждого, что за текст и что
+   из содержимого преобразователь не умеет показать. */
 export async function docxLayoutPlan(bytes) {
   let doc = null;
   try {
@@ -192,8 +275,10 @@ export async function docxLayoutPlan(bytes) {
   const body = doc.getElementsByTagNameNS(WNS, 'body')[0];
   if (!body) return null;
   const units = [];
-  walkBlocks(body, units);
-  return units.length ? { units: units } : null;
+  const ctx = {};
+  walkBlocks(body, units, ctx);
+  if (!units.length && !ctx.math && !ctx.shape && !ctx.chart) return null;
+  return { units: units, dropped: ctx };
 }
 
 /* ============================================================
@@ -221,6 +306,16 @@ function runStyle(p) {
   if (p.pt) st.push('font-size:' + p.pt + 'pt');
   if (p.font) st.push("font-family:'" + p.font + "',ui-monospace,Menlo,Consolas,monospace");
   return st.join(';');
+}
+
+/* Картинка показывается тем размером, которым её поставили в документе
+   (в ширину окна не раздувается — ограничение в оформлении). */
+function sizeImg(el, ext) {
+  if (!ext || !ext.w || !ext.h) return;
+  if (ext.w < 16 || ext.w > 4000 || ext.h < 16 || ext.h > 4000) return;
+  el.setAttribute('width', String(ext.w));
+  el.setAttribute('height', String(ext.h));
+  el.setAttribute('style', 'width:' + ext.w + 'px;height:auto;max-width:100%');
 }
 
 /* Текстовые узлы абзаца и их места в общей строке. */
@@ -280,6 +375,27 @@ function paintRuns(el, u) {
   });
 }
 
+/* Пометки о том, чего в упрощённом виде нет, ставим на то же место, где
+   это было в документе. Узлы берём заново: наложение оформления выше их
+   могло разделить. */
+function paintMarks(el, u) {
+  if (!u.marks || !u.marks.length) return;
+  const flat = flatNodes(el);
+  if (!flat.spans.length) return;
+  const cl = clean(flat.raw);
+  if (cl.text !== u.text) return;
+  u.marks.slice().sort((a, b) => b.at - a.at).forEach((m) => {
+    const pos = posOf(flat.spans, cl.map[m.at]);
+    if (!pos) return;
+    const chip = document.createElement('span');
+    chip.className = 'doc-mark';
+    chip.textContent = m.mark;
+    const r = document.createRange();
+    try { r.setStart(pos.node, pos.off); r.setEnd(pos.node, pos.off); } catch (e) { return; }
+    try { r.insertNode(chip); } catch (e) { /* место занято — пропускаем */ }
+  });
+}
+
 /* Разрыв страницы в сплошной ленте не виден — отмечаем его тонкой линией.
    Надпись рисуем оформлением, а не текстом: в самом документе её нет,
    она не должна попадать в копируемый текст. */
@@ -298,28 +414,65 @@ export function applyLayout(root, layout) {
     .filter((el) => !(el.parentElement && el.parentElement.closest('p,h1,h2,h3,h4,h5,h6')));
   let xi = 0;
   let brk = false;
+  let pend = [];
+  /* Разрыв страницы и пометки о том, что целиком не показывается, стоят в
+     документе между абзацами: запоминаем их и выводим перед ближайшим
+     абзацем, который нашли в разметке. */
+  const show = (el) => {
+    if (brk) { pageBreak(el); brk = false; }
+    if (!pend.length) return;
+    const box = document.createElement('div');
+    box.className = 'doc-bits';
+    pend.forEach((t) => {
+      const chip = document.createElement('span');
+      chip.className = 'doc-mark';
+      chip.textContent = t;
+      box.appendChild(chip);
+    });
+    if (el.parentNode) el.parentNode.insertBefore(box, el);
+    pend = [];
+  };
   blocks.forEach((el) => {
     const tbl = el.tagName === 'TABLE';
-    const pic = !tbl && !loose(el.textContent || '') && !!el.querySelector('img');
+    const picBlock = !tbl && !loose(el.textContent || '') && !!el.querySelector('img');
+    while (xi < units.length) {
+      const u0 = units[xi];
+      if (u0.t === 'mark' || (!u0.text && (u0.t === 'br' || u0.br))) {
+        if (u0.br) brk = true;
+        if (u0.marks) u0.marks.forEach((m) => pend.push(m.mark));
+        xi++;
+        continue;
+      }
+      /* Рамка с текстом без картинки: сам текст на месте отдельным абзацем. */
+      if (u0.t === 'img' && !picBlock && !(u0.imgs && u0.imgs.length)) { xi++; continue; }
+      break;
+    }
     let hit = null;
     const stop = Math.min(units.length, xi + 8);
     for (let k = xi; k < stop; k++) {
       const u = units[k];
       if (u.t === 'tbl') { if (tbl) { hit = k; break; } continue; }
-      if (u.t === 'img') { if (pic) { hit = k; break; } continue; }
+      if (u.t === 'img') { if (picBlock) { hit = k; break; } continue; }
       if (!u.text) { if (u.br) brk = true; continue; }
-      if (tbl || pic) continue;
+      if (tbl || picBlock) continue;
       const lt = loose(el.textContent || '');
       if (lt && (lt.indexOf(u.loose) === 0 || u.loose.indexOf(lt) === 0)) { hit = k; break; }
     }
-    if (brk && !tbl) { pageBreak(el); brk = false; }
     if (hit === null) return;
     const u = units[hit];
     xi = hit + 1;
+    show(el);
     if (u.br) pageBreak(el);
     if (tbl) return;
     const st = blockStyle(u);
     if (st) el.setAttribute('style', (el.getAttribute('style') ? el.getAttribute('style') + ';' : '') + st);
+    if (u.imgs && u.imgs.length) {
+      const els = Array.prototype.slice.call(el.querySelectorAll('img'));
+      /* Размеры берём, только если картинок ровно столько же, сколько
+         описано в файле: иначе лучше натуральный размер, чем чужой. */
+      if (els.length === u.imgs.length) els.forEach((im, k) => sizeImg(im, u.imgs[k]));
+    }
     if (u.segs && u.segs.length) paintRuns(el, u);
+    if (u.marks && u.marks.length) paintMarks(el, u);
   });
 }
