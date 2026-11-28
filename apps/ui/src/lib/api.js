@@ -169,7 +169,6 @@ async function postForm(path, data) {
 /* Файл кладём в ту же папку, куда его кладёт сам сайт. Шлём частями по 4 МБ —
    так же, как это делает облако при обычной загрузке. */
 const UP_DIR = '/Upload';
-const UP_PART = 4 * 1024 * 1024;
 const UP_MAX = 2 * 1024 * 1024 * 1024;
 const UP_PLACEHOLDER = '5910a591dd8fc18c32a8f3df4fdc1761';
 
@@ -283,7 +282,25 @@ function format(v) {
   return typeof v === 'object' ? JSON.stringify(v) : String(v);
 }
 
-/* Загрузка одного файла: место под файл -> передача частей -> закрепление в облаке. */
+/* Отправка файла в облако. Часть шлём через XHR, а не fetch: только так
+   видно, сколько байт уже ушло, и полоска загрузки не висит на месте. */
+function sendBody(url, blob, name, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', url, true);
+    x.withCredentials = true;
+    x.upload.onprogress = (e) => {
+      if (onProgress && e.lengthComputable && e.total) onProgress(e.loaded / e.total);
+    };
+    x.onerror = () => reject(new Error('Связь с облаком оборвалась — попробуйте ещё раз'));
+    x.onload = () => resolve(x.responseText);
+    const form = new FormData();
+    form.append('file', blob, name);
+    x.send(form);
+  });
+}
+
+/* Загрузка одного файла: место под файл -> передача -> закрепление в облаке. */
 export async function uploadFile(file, onProgress) {
   const name = upName(file && file.name);
   const size = (file && file.size) || 0;
@@ -309,29 +326,28 @@ export async function uploadFile(file, onProgress) {
     return { fs_id: String(pre.fs_id || pre.file_id), server_filename: name, size: size, md5: pre.md5 || '' };
   }
 
-  const parts = Math.max(1, Math.ceil(size / UP_PART));
-  const md5s = [];
-  for (let i = 0; i < parts; i++) {
-    const chunk = file.slice(i * UP_PART, Math.min(size, (i + 1) * UP_PART));
-    const q = enc(Object.assign({}, sig, {
-      method: 'upload', path: path, uploadid: String(uploadid), uploadsign: String(upSign), partseq: i
-    }));
-    const form = new FormData();
-    form.append('file', chunk, name);
-    let part = null;
-    try {
-      const res = await fetch('/rest/2.0/pcs/superfile2?' + q, { method: 'POST', credentials: 'same-origin', body: form });
-      part = JSON.parse(await res.text());
-    } catch (e) { part = null; }
-    if (!part) throw new Error('Часть файла не дошла — попробуйте ещё раз');
-    if (part.error_code || (part.errno && part.errno !== 0)) throw upFail(part);
-    md5s.push(part.md5 || '');
-    if (onProgress) onProgress(Math.round(((i + 1) / parts) * 90));
+  /* Файл уходит одной частью, целиком. Так служба принимает файлы до 2 ГБ, и
+     только в этом виде закрепление сходится с тем, что записано при подготовке:
+     прежняя разбивка по 4 МБ ломала закрепление, и служба отвечала «param err»
+     у каждого файла крупнее 4 МБ. */
+  const q = enc(Object.assign({}, sig, {
+    method: 'upload', path: path, uploadid: String(uploadid), uploadsign: String(upSign), partseq: 0
+  }));
+  let part = null;
+  try {
+    const text = await sendBody('/rest/2.0/pcs/superfile2?' + q, file, name, (f) => {
+      if (onProgress) onProgress(Math.round(f * 90));
+    });
+    part = JSON.parse(text);
+  } catch (e) {
+    if (e && (e.needVerify || /Связь с облаком/.test(e.message || ''))) throw e;
+    throw new Error('Файл не дошёл — попробуйте ещё раз');
   }
+  if (part.error_code || (part.errno && part.errno !== 0)) throw upFail(part);
 
   const done = await postApi('/api/create?' + enc(sig), {
     path: path, size: size, isdir: 0, uploadid: uploadid, target_path: dir,
-    block_list: JSON.stringify(md5s)
+    block_list: JSON.stringify([part.md5 || ''])
   });
   if (done && done.errno) throw upFail(done);
   if (onProgress) onProgress(100);

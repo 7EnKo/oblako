@@ -277,15 +277,24 @@ const CT_EXT = {
 };
 
 /* Вид файла: сначала короткое имя вида, потом тип содержимого, потом имя файла. */
+/* Расширение берём из имени файла: его и видит человек в карточке. Служебная
+   подпись вида нередко расходится с именем — у обычного .tar служба писала «gz»,
+   и карточка показывала «GZ» у файла с именем .tar. Подпись вида и вид
+   содержимого — запасной путь, когда в имени расширения нет. */
 export function extOf(f) {
+  const name = String((f && (f.filename || f.title || f.doc_name)) || '');
+  const d = name.lastIndexOf('.');
+  if (d > 0) {
+    const e = name.slice(d + 1).toLowerCase().replace(/[^a-z0-9]/g, '');
+    /* Только буквенное расширение: у снимков экрана в имени есть время
+       («… 15.55.02»), и его хвост нельзя выдавать за расширение. */
+    if (e && e.length <= 5 && /[a-z]/.test(e)) return e;
+  }
   const t = String((f && (f.file_type || f.ext)) || '').replace(/^\./, '').toLowerCase();
   if (t && t.indexOf('/') < 0) return t;
   const ct = String((f && f.content_type) || '').toLowerCase();
   if (CT_EXT[ct]) return CT_EXT[ct];
   if (ct && ct.indexOf('/') < 0 && ct.length <= 5) return ct;
-  const name = String((f && (f.filename || f.title || f.doc_name)) || '');
-  const i = name.lastIndexOf('.');
-  if (i >= 0) return name.slice(i + 1).toLowerCase();
   const m = ct.match(/\/([a-z0-9.+-]+)$/);
   return m ? m[1].replace('x-', '') : '';
 }
