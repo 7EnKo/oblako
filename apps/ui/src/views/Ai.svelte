@@ -4057,7 +4057,9 @@
   }
 
   /* Готовый постраничный документ должен оставаться на своём месте, даже
-     если окно перерисуется во время сборки. */
+     если окно перерисуется во время сборки.
+     ВРЕМЕННО: это подстраховка на время перерисовок; при следующем заходе в
+     показ документа заменить на штатное место страниц без повторных попыток. */
   function keepDocxHost(n) {
     const h = pvPageBox;
     if (!h || !pvMode || pvMode !== 'docx') return;
@@ -5438,6 +5440,12 @@
      страниц и как они выглядят. */
   function pvCur() { return pv ? (pv.cur || pv.items[pv.index]) : null; }
   function pvThumbs() { const f = pvCur(); return (f && f.pageThumbs) || []; }
+  /* Миниатюры страниц — только для документов Word: .docx и .doc.
+     Для остальных типов их не показываем. */
+  function pvIsWord() {
+    const ext = String(docNameFor(pvCur() || {})).toLowerCase().split('.').pop();
+    return ext === 'docx' || ext === 'doc';
+  }
   /* Список страниц нашей сборки: по ним и листаем документ. Много не
      показываем — длинную ленту листать бессмысленно. */
   function docxThumbs() {
@@ -6237,30 +6245,32 @@
           <img class="pv-media" src={pvPageSrc()} alt={pvName()} on:error={pvMediaError} />
         {/if}
       </div>
-      {#if pvMode === 'docx'}
-        {#if pvPageOn && pvPageReady && pvPageCount > 1}
+      {#if pvIsWord()}
+        {#if pvMode === 'docx'}
+          {#if pvPageOn && pvPageReady && pvPageCount > 1}
+            <div class="pv-thumbs">
+              {#each docxThumbs() as ti}
+                <button class="pv-thumb page" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => gotoDocxPage(ti)}>
+                  <span class="pv-thumb-mini" data-pg={ti}></span>
+                  <span class="pv-pg-num">{ti + 1}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        {:else if pvThumbs().length}
           <div class="pv-thumbs">
-            {#each docxThumbs() as ti}
-              <button class="pv-thumb page" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => gotoDocxPage(ti)}>
-                <span class="pv-thumb-mini" data-pg={ti}></span>
-                <span class="pv-pg-num">{ti + 1}</span>
+            {#each pvThumbs() as t, ti}
+              <button class="pv-thumb" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => (pvPage = ti)}>
+                {#if badThumb[ti]}
+                  <span class="pv-thumb-pg">{ti + 1}</span>
+                {:else}
+                  <img src={api.toLocal(t)} alt={'Страница ' + (ti + 1)} loading="lazy"
+                       on:error={() => (badThumb = Object.assign({}, badThumb, { [ti]: 1 }))} />
+                {/if}
               </button>
             {/each}
           </div>
         {/if}
-      {:else if pvThumbs().length}
-        <div class="pv-thumbs">
-          {#each pvThumbs() as t, ti}
-            <button class="pv-thumb" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => (pvPage = ti)}>
-              {#if badThumb[ti]}
-                <span class="pv-thumb-pg">{ti + 1}</span>
-              {:else}
-                <img src={api.toLocal(t)} alt={'Страница ' + (ti + 1)} loading="lazy"
-                     on:error={() => (badThumb = Object.assign({}, badThumb, { [ti]: 1 }))} />
-              {/if}
-            </button>
-          {/each}
-        </div>
       {/if}
       {#if pv.items.length > 1}
         <button class="pv-nav left" on:click={() => pvStep(-1)} title="Предыдущий (←)">‹</button>
