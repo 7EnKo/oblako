@@ -8,6 +8,7 @@ import { marked } from 'marked';
 import hljs from 'highlight.js/lib/common';
 import 'highlight.js/styles/github-dark.css';
 import JSZip from 'jszip';
+import { applyLayout } from './docxlayout.js';
 
 /* Очень большой текст не подсвечиваем: разбор занял бы больше времени,
    чем человек потратит на чтение. */
@@ -370,9 +371,14 @@ export async function docxTablePlan(bytes) {
 
 /* Кладём на разметку документа наши пометки: таблицам — границы, шапку и
    ширины столбцов, подписям и цитатам — свой вид. */
+/* Пометки в разметке: ширины и шапки таблиц, выравнивание, отступы, цвет и
+   размер текста, разрывы страниц. Сведения о файле приходят либо списком
+   таблиц (старый вызов), либо одним сводом. */
 export function decorateDocx(html, plan) {
   const src = String(html || '');
   if (!src) return src;
+  const tables = Array.isArray(plan) ? plan : ((plan && plan.tables) || null);
+  const layout = (!Array.isArray(plan) && plan && plan.layout) || null;
   let doc = null;
   try { doc = new DOMParser().parseFromString('<div>' + src + '</div>', 'text/html'); } catch (e) { return src; }
   const root = doc.body.firstChild;
@@ -386,7 +392,7 @@ export function decorateDocx(html, plan) {
     }
   });
   Array.prototype.slice.call(root.querySelectorAll('table')).forEach((t, i) => {
-    const p = (plan && plan[i]) || null;
+    const p = (tables && tables[i]) || null;
     t.classList.add('doc-tbl');
     /* В упрощённом виде таблицу нужно видеть даже тогда, когда в самом файле
        линий нет: иначе столбцы сливаются в сплошной текст. Поэтому светлые
@@ -411,6 +417,9 @@ export function decorateDocx(html, plan) {
       t.insertBefore(cg, t.firstChild);
     }
   });
+  /* Вид абзацев и знаков накладываем после таблиц: внутри таблиц абзацев не
+     размечаем, у них своя раскладка по столбцам. */
+  if (layout) { try { applyLayout(root, layout); } catch (e) {} }
   return root.innerHTML;
 }
 
@@ -425,6 +434,10 @@ export function docxWarn(messages) {
 /* Как читать стили документа Word — в отдельном файле: он же нужен
    фоновому разбору, которому вся библиотека показа ни к чему. */
 export { DOCX_STYLE_MAP } from './docxmap.js';
+
+/* Вид абзацев и знаков из самого файла — в своём файле: он крупный и
+   самостоятельный, а таблицы и разметка остаются здесь. */
+export { docxLayoutPlan } from './docxlayout.js';
 
 export function renderPlain(text) {
   return '<pre class="hljs-block plain"><code>' + esc(text) + '</code></pre>';

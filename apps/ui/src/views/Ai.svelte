@@ -6,7 +6,7 @@
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
   import { esc, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
-    docxTablePlan, decorateDocx, docxWarn,
+    docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn,
     parseDocxOffThread, mountDocImages, releaseDocImages,
     quickDocText, renderPlain } from '../lib/docview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
@@ -4193,11 +4193,15 @@
     }
     if (pv !== token) return { ok: false, token: pv };
     if (!html) return { ok: false, token: pv };
-    /* Таблицы: границы, шапку и ширины столбцов берём из самого файла. */
+    /* Таблицы и вид абзацев берём из самого файла: границы, шапку и ширины
+       столбцов, выравнивание, отступы, цвет, размер и шрифт текста,
+       разрывы страниц. */
     let plan = null;
     try { plan = await docxTablePlan(buf); } catch (e) { plan = null; }
+    let layout = null;
+    try { layout = await docxLayoutPlan(buf); } catch (e) { layout = null; }
     if (pv !== token) return { ok: false, token: pv };
-    html = decorateDocx(html, plan);
+    html = decorateDocx(html, { tables: plan, layout: layout });
     if (pv.busy) { pv = Object.assign({}, pv, { busy: false }); token = pv; }
     return { ok: true, html, imgs, warn, token: pv };
   }

@@ -7,7 +7,7 @@
   import { onMount, onDestroy, tick, createEventDispatcher } from 'svelte';
   import * as api from '../lib/api.js';
   import { extOfName, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
-    docxTablePlan, decorateDocx, docxWarn,
+    docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn,
     quickDocText, renderPlain } from '../lib/docview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
@@ -165,10 +165,14 @@
       } catch (e) { out = ''; }
     }
     if (out) {
-      /* Таблицы: границы, шапку и ширины столбцов берём из самого файла. */
+      /* Таблицы и вид абзацев берём из самого файла: границы, шапку и ширины
+         столбцов, выравнивание, отступы, цвет, размер и шрифт текста,
+         разрывы страниц. */
       let plan = null;
       try { plan = await docxTablePlan(buf); } catch (e) { plan = null; }
-      out = decorateDocx(out, plan);
+      let layout = null;
+      try { layout = await docxLayoutPlan(buf); } catch (e) { layout = null; }
+      out = decorateDocx(out, { tables: plan, layout: layout });
     }
     html = out;
     note = html ? warn : 'Разметку документа собрать не удалось — попробуйте вид «как в Word».';
