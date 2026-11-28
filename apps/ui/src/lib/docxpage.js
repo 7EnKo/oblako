@@ -251,13 +251,26 @@ function paginate(box) {
 }
 
 /* Оформление, которое правим у себя: сборщик оставляет вокруг листа серую
-   подложку, а нам нужен чистый лист на фоне окна. */
+   подложку, а нам нужен чистый лист на фоне окна. Заодно задаём вид правкам
+   рецензента — чтобы страницы Word и упрощённый вид показывали одно и то же. */
 function calmStyles(h) {
   const st = document.createElement('style');
   st.textContent = '.docx-wrapper{background:transparent !important;padding:0 !important}' +
     '.docx-wrapper>section.docx{margin:0 auto 12px !important}' +
-    '.docx-wrapper>section.docx:last-child{margin-bottom:0 !important}';
+    '.docx-wrapper>section.docx:last-child{margin-bottom:0 !important}' +
+    'ins{text-decoration:none;background:rgba(61,220,132,.12);border-bottom:1px solid rgba(61,220,132,.55);border-radius:3px}' +
+    'del{color:#e08a84;text-decoration:line-through;opacity:.85}' +
+    '.docx-norev ins{background:none;border-bottom:0}' +
+    '.docx-norev del{display:none}';
   h.sh.appendChild(st);
+}
+
+/* Показать или скрыть правки рецензента в постраничном виде: сам текст
+   правок уже отрисован, меняем только его вид и видимость. */
+export function setDocxPageRevisions(el, on) {
+  const h = el && el.__docxBox;
+  if (!h || !h.box) return;
+  try { h.box.classList.toggle('docx-norev', !on); } catch (e) { /* нет страниц — нечего переключать */ }
 }
 
 /* Собираем документ так, как он свёрстан в файле: своим оформлением, своими
@@ -276,6 +289,9 @@ export async function renderDocxBody(bytes, el) {
       renderFootnotes: true,
       renderEndnotes: true,
       renderComments: false,
+      /* Правки рецензента рисуем всегда, их вид и видимость переключаем
+         отдельно — иначе страницы Word и упрощённый вид расходились бы. */
+      renderChanges: true,
       useBase64URL: false,
       className: 'docx'
     });

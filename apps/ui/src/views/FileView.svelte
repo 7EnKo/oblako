@@ -9,7 +9,7 @@
   import { extOfName, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     quickDocText, renderPlain } from '../lib/docview.js';
-  import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
+  import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
   import { humanSize } from '../lib/format.js';
 
@@ -227,7 +227,15 @@
       return;
     }
     try { pagesN = paginateDocxHost(pageEl) || 0; } catch (e) { pagesN = 0; }
+    setDocxPageRevisions(pageEl, revOn);
     note = pagesN > 1 ? '' : 'Показан документ целиком: разбить его на страницы не удалось.';
+  }
+
+  /* Правки рецензента: показываем зачёркнутое и зелёное либо сам итоговый
+     текст — и в упрощённом виде, и на страницах «как в Word». */
+  function toggleRev() {
+    revOn = !revOn;
+    if (pageOn && pageEl) setDocxPageRevisions(pageEl, revOn);
   }
 
   function step(d) {
@@ -274,9 +282,9 @@
         <button class="chip small" title="Упрощённый вид из стилей документа или страницы — как в Word"
                 on:click={toWord}>{pageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
       {/if}
-      {#if mode === 'docx' && buf && !pageOn && hasRev}
+      {#if mode === 'docx' && buf && hasRev}
         <button class="chip small" title="Показать документ с правками рецензента или уже без них"
-                on:click={() => (revOn = !revOn)}>{revOn ? 'Без правок' : 'С правками'}</button>
+                on:click={toggleRev}>{revOn ? 'Без правок' : 'С правками'}</button>
       {/if}
       {#if mode === 'md' && html}
         <button class="chip small" title="Показать разметку или исходный текст"

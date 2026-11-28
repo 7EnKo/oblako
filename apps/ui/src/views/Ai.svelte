@@ -9,7 +9,7 @@
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     parseDocxOffThread, mountDocImages, releaseDocImages,
     quickDocText, renderPlain } from '../lib/docview.js';
-  import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
+  import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
 
   export let demo = false;
@@ -4234,6 +4234,13 @@
     return { ok: true, html, imgs, warn, token: pv, rev: rev };
   }
 
+  /* Правки рецензента: зачёркнутое и зелёное либо сам итоговый текст —
+     и в упрощённом виде, и на страницах «как в Word». */
+  function toggleRev() {
+    pvRevOn = !pvRevOn;
+    if (pvPageOn && pvPageBox) setDocxPageRevisions(pvPageBox, pvRevOn);
+  }
+
   /* Переключаем вид документа Word: разметка из самого документа (так он и
      открывается сразу) или страницы — «как в Word». */
   async function switchDocxView() {
@@ -4268,6 +4275,7 @@
     if (pv !== token || !pvPageEl) return;
     prep.style.position = ''; prep.style.left = ''; prep.style.top = '';
     pvPageEl.replaceChildren(prep);
+    setDocxPageRevisions(pvPageBox, pvRevOn);
     fitDocxPages();
     watchDocxFit();
     miniStart();
@@ -6294,9 +6302,9 @@
             <button class="chip small" title="Показать документ разметкой или страницами — как он свёрстан в файле"
                     on:click={switchDocxView}>{pvPageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
           {/if}
-          {#if pvBytes && pvMode === 'docx' && !pvPageOn && pvRev}
+          {#if pvBytes && pvMode === 'docx' && pvRev}
             <button class="chip small" title="Показать документ с правками рецензента или уже без них"
-                    on:click={() => (pvRevOn = !pvRevOn)}>{pvRevOn ? 'Без правок' : 'С правками'}</button>
+                    on:click={toggleRev}>{pvRevOn ? 'Без правок' : 'С правками'}</button>
           {/if}
           <button class="icon-btn" title="Скачать" on:click={pvDownload}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
