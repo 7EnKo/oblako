@@ -188,6 +188,21 @@ function paginateOne(sec) {
   const noteLists = Array.prototype.slice.call(sec.children).filter((k) => k.tagName === 'OL');
   const noteItems = [];
   noteLists.forEach((ol) => Array.prototype.slice.call(ol.children).forEach((li) => noteItems.push(li)));
+  /* Высота каждого примечания видна уже сейчас (ширина та же), а в Word
+     примечания отнимают место у текста на своей странице — иначе текст
+     налезал бы на них. Поэтому их высоту знаем заранее. */
+  const noteHeights = noteItems.map((li) => li.offsetHeight || 0);
+  const NOTES_DECOR = 19; /* поля и линия самого списка примечаний */
+  const notesRoom = (page) => {
+    if (!noteItems.length) return 0;
+    let sum = 0;
+    const seen = {};
+    Array.prototype.slice.call(page.a.querySelectorAll('sup')).forEach((s) => {
+      const k = parseInt(String(s.textContent || '').trim(), 10);
+      if (k >= 1 && k <= noteItems.length && !seen[k]) { seen[k] = 1; sum += noteHeights[k - 1] + 2; }
+    });
+    return sum ? sum + NOTES_DECOR : 0;
+  };
   const hHead = head && getComputedStyle(head).position !== 'absolute'
     ? Math.max(0, head.offsetHeight + (parseFloat(getComputedStyle(head).marginTop) || 0)) : 0;
   const hFoot = foot && getComputedStyle(foot).position !== 'absolute'
@@ -220,22 +235,23 @@ function paginateOne(sec) {
   for (let i = 0; i < n; i++) {
     let node = blocks[i];
     while (node) {
-      const est = blind ? (firstIdx >= 0 ? (bots[i] - tops[firstIdx]) : hs[i]) : 0;
       page.a.appendChild(node);
       if (firstIdx < 0) firstIdx = i;
-      if (est > 0 && est <= cap - 8) break;
+      const effCap = cap - notesRoom(page);
+      const est = blind ? (firstIdx >= 0 ? (bots[i] - tops[firstIdx]) : hs[i]) : 0;
+      if (est > 0 && est <= effCap - 8) break;
       blind = false;
-      const over = usedHeight(page) - cap;
+      const over = usedHeight(page) - effCap;
       if (over <= 0) break;
       const only = page.a.children.length <= 1;
       if (only) {
         /* Один блок выше страницы: режем по строкам, иначе оставляем как есть. */
-        const rest = splitBlockToFit(node, cap);
+        const rest = splitBlockToFit(node, effCap);
         if (rest) { node = rest; page = add(); firstIdx = -1; blind = false; continue; }
         break;
       }
       page.a.removeChild(node);
-      const room = cap - usedHeight(page);
+      const room = cap - notesRoom(page) - usedHeight(page);
       const rest = splitBlockToFit(node, room);
       if (rest) {
         page.a.appendChild(node);
@@ -250,7 +266,7 @@ function paginateOne(sec) {
       blind = true;
     }
   }
-  /* Пустая последняя страница не нужна. */
+  /* Пустая последняя страница не нужна (пустой счёт ведём без примечаний). */
   const last = pages[pages.length - 1];
   const lastUsed = last.a.children.length;
   if (pages.length > 1 && lastUsed === 0) pages.pop();
@@ -267,7 +283,13 @@ function paginateOne(sec) {
       ol.className = 'docx-notes';
       ol.setAttribute('start', String(list[0]));
       list.forEach((k) => ol.appendChild(noteItems[k - 1]));
-      p.a.appendChild(ol);
+      /* Примечания — отдельная часть листа, а не текст: в Word они всегда
+         у нижнего края текста. Поэтому ставим их соседом текста и просим
+         лист прижать их книзу — тогда промежуток перед ними появляется сам,
+         как в Word, и при перевёрстке примечания не наедут на текст. */
+      ol.style.marginTop = 'auto';
+      if (p.foot) p.s.insertBefore(ol, p.foot);
+      else p.s.appendChild(ol);
     };
     pages.forEach((p) => {
       const mine = [];
