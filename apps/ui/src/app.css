@@ -744,3 +744,5 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .doc-view .doc-pgbr>i{flex:1;border-top:1px dashed var(--line-2)}
 .doc-view .doc-mark{margin:0 4px;padding:1px 6px;border:1px dashed var(--line-2);border-radius:6px;color:var(--muted);font-size:10.5px;white-space:nowrap}
 .doc-view .doc-bits{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.doc-view .doc-ins{background:rgba(61,220,132,.10);border-bottom:1px solid rgba(61,220,132,.5);border-radius:3px;padding-bottom:1px}
+.doc-view .doc-del{color:#e08a84;text-decoration:line-through;opacity:.85}

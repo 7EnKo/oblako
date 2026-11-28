@@ -27,6 +27,13 @@ function mathText(el) {
   return s.length > 40 ? s.slice(0, 40) + '…' : s;
 }
 
+/* Текст удалённой правки: он записан отдельно («delText»), обычным текстом
+   документа он не является. */
+function deletedText(el) {
+  return Array.prototype.slice.call(any(el, 'delText'))
+    .map((t) => t.textContent || '').join('').replace(/\s+/g, ' ').trim();
+}
+
 /* Твипы Word (1/1440 дюйма) → пиксели на экране; точка → пиксель. */
 function px(tw) {
   const n = Number(tw);
@@ -183,7 +190,7 @@ function paraUnit(p, units, ctx) {
   const skipped = (kind, label, el) => {
     ctx[kind] = (ctx[kind] || 0) + 1;
     const extra = el && kind === 'math' ? mathText(el) : '';
-    marks.push({ at: text().length, mark: extra ? label + ': ' + extra : label });
+    marks.push({ at: text().length, kind: 'note', text: extra ? label + ': ' + extra : label });
   };
   /* Картинку показываем своим размером; формулы, диаграммы и фигуры
      преобразователь отбрасывает — отмечаем их место. */
@@ -198,7 +205,7 @@ function paraUnit(p, units, ctx) {
     if (info.text) return;
     skipped('shape', 'фигура');
   };
-  const walk = (el) => {
+  const walk = (el, ins) => {
     Array.prototype.slice.call(el.children).forEach((c) => {
       const n = c.localName;
       if (n === 'r') {
@@ -217,9 +224,19 @@ function paraUnit(p, units, ctx) {
           else if (rn === 'object') skipped('shape', 'фигура');
           else if (rn === 'oMath' || rn === 'oMathPara') skipped('math', 'формула', rc);
         });
-        if (text().length > start && props) segs.push({ a: start, b: text().length, p: props });
-      } else if (n === 'hyperlink' || n === 'smartTag' || n === 'ins') {
-        walk(c);
+        if (text().length > start) {
+          if (props || ins) segs.push({ a: start, b: text().length, p: ins ? Object.assign({}, props || {}, { ins: true }) : props });
+        }
+      } else if (n === 'hyperlink' || n === 'smartTag') {
+        walk(c, ins);
+      } else if (n === 'ins' || n === 'moveTo') {
+        /* Правка-вставка: текст на месте, но пометим его как вставленный. */
+        walk(c, true);
+      } else if (n === 'del' || n === 'moveFrom') {
+        /* Правка-удаление: преобразователь этот текст выбрасывает —
+           показываем его сами, зачёркнутым, на том же месте. */
+        const t = deletedText(c);
+        if (t) marks.push({ at: text().length, kind: 'del', text: t });
       } else if (n === 'txbxContent') {
         boxes.push(c);
       } else if (n === 'drawing') {
@@ -231,12 +248,12 @@ function paraUnit(p, units, ctx) {
       }
     });
   };
-  walk(p);
+  walk(p, false);
   const cl = clean(text());
   u.text = cl.text;
   u.loose = loose(cl.text);
   u.segs = segs.map((s) => ({ a: cl.map[s.a], b: cl.map[s.b], p: s.p })).filter((s) => s.b > s.a);
-  u.marks = marks.map((m) => ({ at: cl.map[m.at], mark: m.mark }));
+  u.marks = marks.map((m) => ({ at: cl.map[m.at], kind: m.kind, text: m.text }));
   u.imgs = imgs;
   if (u.text) units.push(u);
   /* Отдельная строка с формулой или фигурой: текста нет, но сказать о ней
@@ -356,7 +373,7 @@ function paintRuns(el, u) {
   if (cl.text !== u.text) return;
   u.segs.slice().sort((a, b) => b.a - a.a).forEach((s) => {
     const css = runStyle(s.p);
-    if (!css) return;
+    if (!css && !s.p.ins) return;
     const a = cl.map[s.a];
     const b = cl.map[s.b];
     if (!(b > a)) return;
@@ -366,7 +383,9 @@ function paintRuns(el, u) {
     const r = document.createRange();
     try { r.setStart(p1.node, p1.off); r.setEnd(p2.node, p2.off); } catch (e) { return; }
     const wrap = document.createElement('span');
-    wrap.setAttribute('style', css);
+    /* Вставленная правка видна пометкой, а не только цветом. */
+    if (s.p.ins) wrap.className = 'doc-ins';
+    if (css) wrap.setAttribute('style', css);
     try {
       const frag = r.extractContents();
       wrap.appendChild(frag);
@@ -388,8 +407,9 @@ function paintMarks(el, u) {
     const pos = posOf(flat.spans, cl.map[m.at]);
     if (!pos) return;
     const chip = document.createElement('span');
-    chip.className = 'doc-mark';
-    chip.textContent = m.mark;
+    const del = m.kind === 'del';
+    chip.className = del ? 'doc-del' : 'doc-mark';
+    chip.textContent = m.text;
     const r = document.createRange();
     try { r.setStart(pos.node, pos.off); r.setEnd(pos.node, pos.off); } catch (e) { return; }
     try { r.insertNode(chip); } catch (e) { /* место занято — пропускаем */ }
@@ -423,10 +443,10 @@ export function applyLayout(root, layout) {
     if (!pend.length) return;
     const box = document.createElement('div');
     box.className = 'doc-bits';
-    pend.forEach((t) => {
+    pend.forEach((m) => {
       const chip = document.createElement('span');
-      chip.className = 'doc-mark';
-      chip.textContent = t;
+      chip.className = m.kind === 'del' ? 'doc-del' : 'doc-mark';
+      chip.textContent = m.text;
       box.appendChild(chip);
     });
     if (el.parentNode) el.parentNode.insertBefore(box, el);
@@ -439,7 +459,7 @@ export function applyLayout(root, layout) {
       const u0 = units[xi];
       if (u0.t === 'mark' || (!u0.text && (u0.t === 'br' || u0.br))) {
         if (u0.br) brk = true;
-        if (u0.marks) u0.marks.forEach((m) => pend.push(m.mark));
+        if (u0.marks) u0.marks.forEach((m) => pend.push(m));
         xi++;
         continue;
       }
