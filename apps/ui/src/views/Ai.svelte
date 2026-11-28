@@ -3819,6 +3819,7 @@
   let pvPageOn = false; // показываем документ страницами — как он свёрстан в файле
   let pvPageEl = null;  // место, куда встали страницы документа
   let pvPageBox = null; // та сборка документа, что сейчас показана страницами
+  let pvFitObs = null;  // следит за шириной окна: постраничный вид не должен уезжать вбок
   let pvPrep = null;     // документ, разбитый на страницы, — готовится в фоне
   let pvPageReady = false; // разбивка готова: «как в Word» открывается сразу
   let pvPrepBusy = false;
@@ -4128,11 +4129,25 @@
     if (!pvPageBox) return;
     const box = pvPageBox.__docxBox;
     const page = box && box.box.querySelector('section.docx');
-    const w = page ? (page.getBoundingClientRect().width || page.offsetWidth) : 0;
+    /* Подгонка уже могла уменьшить страницу, поэтому меряем её ширину как в
+       файле: показанную делим на действующий масштаб. Иначе повторный расчёт
+       берёт уменьшенную ширину, «возвращает» страницу к исходной и появляется
+       прокрутка вбок. */
+    const cur = parseFloat(pvPageBox.style.zoom) || 1;
+    const shown = page ? (page.getBoundingClientRect().width || page.offsetWidth) : 0;
+    const w = shown ? shown / cur : 0;
     const avail = (pvBody ? pvBody.clientWidth : 0) - 26;
     if (!w || avail <= 0) { pvPageBox.style.zoom = ''; return; }
     const k = Math.min(1, Math.max(0.3, avail / w));
     pvPageBox.style.zoom = String(Math.round(k * 1000) / 1000);
+  }
+
+  /* Ширина окна показа меняется и без изменения самого окна браузера (открыли
+     или закрыли боковой список) — тогда страницы заново подгоняем по ширине. */
+  function watchDocxFit() {
+    if (!('ResizeObserver' in window) || !pvBody) return;
+    if (!pvFitObs) pvFitObs = new ResizeObserver(() => { if (pvPageOn) fitDocxPages(); });
+    try { pvFitObs.disconnect(); pvFitObs.observe(pvBody); } catch (e) {}
   }
 
   /* Обычная разметка документа: запасной вид и простой список. */
@@ -4176,6 +4191,7 @@
       /* Обратно к разметке. */
       pvPageOn = false;
       miniStop();
+      if (pvFitObs) { try { pvFitObs.disconnect(); } catch (e) {} }
       pvPageBox = null;
       await tick();
       if (pv !== token || !pvDocEl) return;
@@ -4201,6 +4217,7 @@
     prep.style.position = ''; prep.style.left = ''; prep.style.top = '';
     pvPageEl.replaceChildren(prep);
     fitDocxPages();
+    watchDocxFit();
     miniStart();
     keepDocxHost();
   }
@@ -6220,15 +6237,17 @@
           <img class="pv-media" src={pvPageSrc()} alt={pvName()} on:error={pvMediaError} />
         {/if}
       </div>
-      {#if pvMode === 'docx' && pvPageReady && pvPageCount > 1}
-        <div class="pv-thumbs">
-          {#each docxThumbs() as ti}
-            <button class="pv-thumb page" class:on={pvPageOn && ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => gotoDocxPage(ti)}>
-              <span class="pv-thumb-mini" data-pg={ti}></span>
-              <span class="pv-pg-num">{ti + 1}</span>
-            </button>
-          {/each}
-        </div>
+      {#if pvMode === 'docx'}
+        {#if pvPageOn && pvPageReady && pvPageCount > 1}
+          <div class="pv-thumbs">
+            {#each docxThumbs() as ti}
+              <button class="pv-thumb page" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => gotoDocxPage(ti)}>
+                <span class="pv-thumb-mini" data-pg={ti}></span>
+                <span class="pv-pg-num">{ti + 1}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
       {:else if pvThumbs().length}
         <div class="pv-thumbs">
           {#each pvThumbs() as t, ti}
