@@ -538,6 +538,9 @@ const DETAIL_TTL = 10 * 60 * 1000;
 const DETAIL_MAX = 40;
 const DETAIL_PIC_MAX = 200000;
 
+/* Крупнее этого сам файл из сведений не берём: в памяти его держать незачем. */
+const DETAIL_BODY_MAX = 8000000;
+
 /* Сколько знаков разобранного текста держим в памяти на один файл: полный
    текст большого документа в памяти нам не нужен — его всегда можно
    спросить у службы заново. */
@@ -606,6 +609,9 @@ export async function fileDetails(docIds, fresh) {
       if (!it || !it.show_doc_id) return;
       const first = it.detail && it.detail.page_detail && it.detail.page_detail[0];
       const pic = (first && (first.data || first.url)) || '';
+      /* Сам файл служба часто отдаёт прямо в сведениях о нём. У ваших вложений
+         это единственный путь: ссылки на них служба не выдаёт вовсе. */
+      const body = String((first && (first.detail_content || first.content)) || '');
       /* Полный «вид» файла в памяти не держим: он тянет за собой самые
          крупные куски. Для показа хватает размера, даты и картинки. */
       const txt = textFromDetail(it.detail);
@@ -626,6 +632,8 @@ export async function fileDetails(docIds, fresh) {
           .map((p) => (p && (p.data || p.url)) || '').filter(Boolean)),
         /* Разобранный текст документа — для чтения и поиска по беседе. */
         text: txt.length > DETAIL_TEXT_MAX ? txt.slice(0, DETAIL_TEXT_MAX) : txt,
+        /* Сам файл: пригодится тому, у кого нет адреса для показа. */
+        content: body.length > DETAIL_BODY_MAX ? '' : body,
         preview: pic,
         raw: pic
       };
@@ -633,7 +641,7 @@ export async function fileDetails(docIds, fresh) {
       detailMemory.delete(it.show_doc_id);
       /* Очень большие вставки в память не кладём — только отдаём тому, кто
          спросил сейчас. */
-      if (pic.length <= DETAIL_PIC_MAX) {
+      if (pic.length <= DETAIL_PIC_MAX && !info.content) {
         detailMemory.set(it.show_doc_id, { info: info, at: now });
         while (detailMemory.size > DETAIL_MAX) detailMemory.delete(detailMemory.keys().next().value);
       }
@@ -866,6 +874,74 @@ export function blobUrl(raw, name, entry, dl) {
    ни ссылку на скачивание, поэтому смотрим все места сразу. */
 export function docIdOf(f) {
   return String((f && (f.doc_id || f.raw_docid || f.raw_id || f.db_doc_id)) || '');
+}
+
+/* Сам файл из сведений о нём: байты вложения беседы. Ссылки на такие файлы
+   служба не даёт, поэтому берём их здесь — тем же путём, каким их берёт сайт. */
+/* Свой файл по имени. У вложения беседы номер часто не тот, по которому
+   служба отдаёт сам файл, поэтому ищем его в своём облаке — там он и лежит. */
+export async function findOwnFile(name, size) {
+  const n = String(name || '').trim();
+  if (!n) return null;
+  let list = [];
+  try { list = await search(n, { dir: '/', recursion: 1 }); } catch (e) { return null; }
+  const bare = (v) => String(v || '').toLowerCase().replace(/\.[a-z0-9]{1,8}$/, '').trim();
+  const base = bare(n);
+  const same = (x) => String((x && x.server_filename) || '') === n;
+  const like = (x) => bare(x && x.server_filename) === base;
+  const bySize = (x) => !size || !x || !x.size || Math.abs(Number(x.size) - Number(size)) < 2;
+  return (list || []).find((x) => same(x) && bySize(x))
+    || (list || []).find((x) => like(x) && bySize(x))
+    || (list || []).find(same)
+    || null;
+}
+
+/* Похоже ли начало на упаковку: документы Word и таблицы — это упаковки. */
+function looksZipHead(u) {
+  return u.length > 4 && u[0] === 0x50 && u[1] === 0x4b;
+}
+
+/* Целая ли упаковка: в конце должна стоять запись о её оглавлении, и она
+   должна сходиться с длиной файла. Иначе часть байтов потеряна. */
+function zipWhole(u) {
+  if (u.length < 22) return false;
+  const from = Math.max(0, u.length - 66000);
+  for (let i = u.length - 22; i >= from; i--) {
+    if (u[i] === 0x50 && u[i + 1] === 0x4b && u[i + 2] === 0x05 && u[i + 3] === 0x06) {
+      const cdSize = (u[i + 12] | (u[i + 13] << 8) | (u[i + 14] << 16) | (u[i + 15] << 24)) >>> 0;
+      const cdOff = (u[i + 16] | (u[i + 17] << 8) | (u[i + 18] << 16) | (u[i + 19] << 24)) >>> 0;
+      return cdOff + cdSize <= u.length;
+    }
+  }
+  return false;
+}
+
+export async function bytesOfDetail(f) {
+  const id = docIdOf(f);
+  if (!id) return null;
+  let info = null;
+  try {
+    const map = await fileDetails([id], true);
+    info = map[id] || null;
+  } catch (e) { return null; }
+  const s = String((info && info.content) || '');
+  if (s.length < 8) return null;
+  try {
+    /* Байты приходят знак-в-знак строкой; изредка служба шлёт их в base64. */
+    /* Отдаём ровно байты файла — в том виде, в каком их ждёт разбор документа. */
+    if (s.slice(0, 4) === 'UEsD') {
+      const raw = atob(s);
+      const buf = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i) & 0xff;
+      return buf.buffer;
+    }
+    const buf = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) buf[i] = s.charCodeAt(i) & 0xff;
+    /* Упаковку берём только целиком: если служба отдала содержимое с потерей
+       байтов, документ из него не собрать — тогда его заберут другим путём. */
+    if (looksZipHead(buf) && !zipWhole(buf)) return null;
+    return buf.buffer;
+  } catch (e) { return null; }
 }
 
 /* Прямой адрес файла (с подписью службы) — берём из сведений о файле. */

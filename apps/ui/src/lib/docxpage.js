@@ -1,0 +1,324 @@
+/* ============================================================
+   Постраничный показ файла Word: документ рисуется так, как он свёрстан
+   в самом файле — своими шрифтами, цветами, выравниванием, полями страницы
+   и колонтитулами. Всё считается в браузере, ничего наружу не уходит.
+
+   Сборка идёт в стороне от окна: сборщик отдаёт документ одним длинным
+   листом, а мы режем его на страницы по высоте — так, как это сделал бы
+   Word: по строке, а не по абзацу целиком. Колонтитулы повторяются на
+   каждой странице, в подвале проставляется номер страницы.
+
+   Вид документа изолирован: он живёт в отдельной области (теневой контур),
+   поэтому оформление файла не может задеть само окно, а наше оформление —
+   задеть документ.
+   ============================================================ */
+import { renderAsync } from 'docx-preview';
+
+const SAFE_URL = /^(https?:|mailto:|blob:|#|data:image\/(png|jpe?g|gif|webp|bmp|x-emf|svg\+xml);)/i;
+const DROP_TAGS = ['script', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'form', 'input', 'audio', 'video'];
+const SPLIT_TAGS = { P: 1, LI: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, DT: 1, DD: 1, BLOCKQUOTE: 1, DIV: 1 };
+
+/* В документе может встретиться что угодно: оставляем только безопасные
+   ссылки, убираем обработчики и всё, что умеет исполняться. */
+function clean(root) {
+  DROP_TAGS.forEach((t) => Array.prototype.slice.call(root.querySelectorAll(t)).forEach((n) => {
+    if (n.parentNode) n.parentNode.removeChild(n);
+  }));
+  Array.prototype.slice.call(root.querySelectorAll('*')).forEach((el) => {
+    Array.prototype.slice.call(el.attributes).forEach((a) => {
+      const name = a.name.toLowerCase();
+      if (name.indexOf('on') === 0) { el.removeAttribute(a.name); return; }
+      if (name === 'href' || name === 'src' || name === 'xlink:href') {
+        if (!SAFE_URL.test(String(a.value || '').trim())) el.removeAttribute(a.name);
+      }
+      if (name === 'style' && /url\s*\(\s*['\"]?\s*(javascript|data:text)/i.test(a.value)) el.removeAttribute('style');
+    });
+    if (el.tagName === 'A') { el.setAttribute('target', '_blank'); el.setAttribute('rel', 'noopener noreferrer'); }
+  });
+}
+
+export function docxPageHost(el) {
+  if (!el) return null;
+  if (!el.__docxBox) {
+    const sh = el.attachShadow({ mode: 'open' });
+    const box = document.createElement('div');
+    box.className = 'docx-body';
+    el.__docxBox = { sh, box };
+  }
+  return el.__docxBox;
+}
+
+/* Освобождаем снимки, которые документ подставил ссылками: иначе они
+   остались бы висеть в памяти после закрытия окна. */
+export function clearDocxPage(el) {
+  const h = el && el.__docxBox;
+  if (!h) return;
+  Array.prototype.slice.call(h.sh.querySelectorAll('img[src^="blob:"]')).forEach((im) => {
+    try { URL.revokeObjectURL(im.getAttribute('src')); } catch (e) {}
+  });
+  try { h.sh.innerHTML = ''; } catch (e) {}
+  h.box.innerHTML = '';
+}
+
+/* ---- разбиение длинного листа на страницы ---- */
+
+/* Сколько места занято содержимым на странице (без колонтитулов). */
+function usedHeight(page) {
+  const a = page.a;
+  const top = page.head ? (page.head.offsetTop + page.head.offsetHeight) : 0;
+  const bottom = page.foot ? page.foot.offsetTop : a.offsetHeight;
+  return Math.max(0, bottom - top);
+}
+
+function trimStart(el) {
+  const first = el.firstChild;
+  if (first && first.nodeType === 3) first.data = first.data.replace(/^[ \t\u00a0]+/, '');
+  while (el.firstChild && el.firstChild.nodeType === 1 && !el.firstChild.textContent.trim() && !el.firstChild.querySelector('img, table')) {
+    el.removeChild(el.firstChild);
+  }
+}
+
+/* Режем абзац по строкам: ищем, сколько знаков влезает в оставшееся место,
+   и отделяем их вместе с оформлением. Возвращаем остаток или ничего. */
+function splitBlockToFit(el, room) {
+  if (!SPLIT_TAGS[el.tagName] || room < 24) return null;
+  const box = el.getBoundingClientRect();
+  if (box.height <= room) return null;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+  const nodes = [];
+  let total = 0;
+  while (walker.nextNode()) { nodes.push(walker.currentNode); total += walker.currentNode.data.length; }
+  if (total < 80) return null;
+  const pointAt = (off) => {
+    let left = off;
+    for (let i = 0; i < nodes.length; i++) {
+      const len = nodes[i].data.length;
+      if (left <= len) return [nodes[i], left];
+      left -= len;
+    }
+    const last = nodes[nodes.length - 1];
+    return [last, last.data.length];
+  };
+  const fitsAt = (off) => {
+    const [n, o] = pointAt(off);
+    const r = document.createRange();
+    try { r.setStart(el, 0); r.setEnd(n, Math.max(1, o)); } catch (e) { return false; }
+    return (r.getBoundingClientRect().bottom - box.top) <= room;
+  };
+  let lo = 1, hi = total - 1, best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (fitsAt(mid)) { best = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  if (best < 60) return null;
+  /* Не режем слово посередине: отходим к ближайшему пробелу. */
+  const [bn, bo] = pointAt(best);
+  const text = bn.data;
+  const space = text.lastIndexOf(' ', bo);
+  let cutNode = bn, cutOff = bo;
+  if (space > 0 && bo - space < 24) cutOff = space + 1;
+  else if (space <= 0 && bo < 24) return null;
+  const r = document.createRange();
+  try { r.setStart(el, 0); r.setEnd(cutNode, cutOff); } catch (e) { return null; }
+  let frag;
+  try { frag = r.extractContents(); } catch (e) { return null; }
+  const head = el.cloneNode(false);
+  head.appendChild(frag);
+  el.parentNode.insertBefore(head, el);
+  trimStart(el);
+  if (!el.textContent.trim() && !el.querySelector('img, table')) { el.parentNode.removeChild(el); return null; }
+  return el;
+}
+
+/* Номер страницы в подвале: ищем пустое место, оставленное под номер. */
+function putPageNumber(foot, n) {
+  if (!foot) return;
+  const cand = Array.prototype.slice.call(foot.querySelectorAll('span, div, p'))
+    .filter((e) => !e.children.length && !e.textContent.trim());
+  if (cand.length) { cand[cand.length - 1].textContent = String(n); return; }
+  if (/\u0441\u0442\u0440\.?\s*$/i.test(foot.textContent) || /\bpage\s*$/i.test(foot.textContent)) {
+    const s = document.createElement('span');
+    s.textContent = String(n);
+    foot.appendChild(s);
+  }
+}
+
+function newPage(sec, art, head, foot) {
+  const s = sec.cloneNode(false);
+  s.classList.add('docx-pg');
+  const a = art.cloneNode(false);
+  a.classList.add('docx-pg-flow');
+  if (head) { a.appendChild(head.cloneNode(true)); }
+  if (foot) { a.appendChild(foot.cloneNode(true)); }
+  s.appendChild(a);
+  return { s, a, head: a.querySelector('.docx_header'), foot: a.querySelector('.docx_footer') };
+}
+
+/* Раскладываем содержимое одного листа по страницам высоты самого файла. */
+function paginateOne(sec) {
+  const art = sec.querySelector('article') || sec;
+  const cs = getComputedStyle(sec);
+  const padT = parseFloat(cs.paddingTop) || 0;
+  const padB = parseFloat(cs.paddingBottom) || 0;
+  const pageH = Math.round(parseFloat(cs.minHeight) || 0) || sec.offsetHeight;
+  if (!pageH || pageH < 200) return 1;
+  const artKids = Array.prototype.slice.call(art.children);
+  const head = artKids.filter((k) => k.classList.contains('docx_header'))[0] || sec.querySelector('.docx_header');
+  const foot = artKids.filter((k) => k.classList.contains('docx_footer'))[0] || sec.querySelector('.docx_footer');
+  const blocks = artKids.filter((k) => k !== head && k !== foot);
+  if (blocks.length < 2) return 1;
+  const hHead = head && getComputedStyle(head).position !== 'absolute' ? head.offsetHeight : 0;
+  const hFoot = foot && getComputedStyle(foot).position !== 'absolute' ? foot.offsetHeight : 0;
+  const cap = Math.max(160, Math.round(pageH - padT - padB - hHead - hFoot));
+  const pages = [];
+  const home = sec.parentNode;
+  /* Страницы ставим сразу в окно: только у видимых элементов считается
+     высота, иначе разбивка была бы наугад. */
+  const add = () => {
+    const pg = newPage(sec, art, head, foot);
+    if (home) home.insertBefore(pg.s, sec);
+    pages.push(pg);
+    return pg;
+  };
+  /* Высоты блоков и промежутки между ними снимаем заранее, одной раскладкой
+     на весь лист: иначе на каждом блоке окно пересчитывало бы страницу
+     заново, и большой документ подвешивал бы окно на секунды. */
+  const n = blocks.length;
+  const tops = new Array(n), bots = new Array(n), hs = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const b = blocks[i];
+    tops[i] = b.offsetTop; hs[i] = b.offsetHeight; bots[i] = tops[i] + hs[i];
+  }
+  let page = add();
+  let firstIdx = -1;
+  /* Пока содержимое страницы заведомо помещается по предварительному замеру,
+     лишний раз ничего не меряем — иначе большой документ подвешивал бы окно. */
+  let blind = true;
+  for (let i = 0; i < n; i++) {
+    let node = blocks[i];
+    while (node) {
+      const est = blind ? (firstIdx >= 0 ? (bots[i] - tops[firstIdx]) : hs[i]) : 0;
+      page.a.insertBefore(node, page.foot || null);
+      if (firstIdx < 0) firstIdx = i;
+      if (est > 0 && est <= cap - 8) break;
+      blind = false;
+      const over = usedHeight(page) - cap;
+      if (over <= 0) break;
+      const only = page.a.children.length - (page.head ? 1 : 0) - (page.foot ? 1 : 0) <= 1;
+      if (only) {
+        /* Один блок выше страницы: режем по строкам, иначе оставляем как есть. */
+        const rest = splitBlockToFit(node, cap);
+        if (rest) { node = rest; page = add(); firstIdx = -1; blind = false; continue; }
+        break;
+      }
+      page.a.removeChild(node);
+      const room = cap - usedHeight(page);
+      const rest = splitBlockToFit(node, room);
+      if (rest) {
+        page.a.insertBefore(node, page.foot || null);
+        node = rest;
+        page = add();
+        firstIdx = -1;
+        blind = false;
+        continue;
+      }
+      page = add();
+      firstIdx = -1;
+      blind = true;
+    }
+  }
+  /* Пустая последняя страница не нужна. */
+  const last = pages[pages.length - 1];
+  const lastUsed = last.a.children.length - (last.head ? 1 : 0) - (last.foot ? 1 : 0);
+  if (pages.length > 1 && lastUsed === 0) pages.pop();
+  pages.forEach((p, i) => {
+    p.s.setAttribute('data-pg', String(i + 1));
+    if (p.foot) putPageNumber(p.foot, i + 1);
+  });
+  /* Собранные страницы уже на местах — убираем только длинный лист. */
+  if (sec.parentNode) sec.parentNode.removeChild(sec);
+  return pages.length;
+}
+
+/* Считаем страницы во всех листах документа: файл мог быть разбит разрывами
+   на части, и каждую часть мы делим дальше по высоте. */
+function paginate(box) {
+  const list = Array.prototype.slice.call(box.querySelectorAll('section.docx'));
+  if (!list.length) return 0;
+  let total = 0;
+  list.forEach((sec) => { total += paginateOne(sec) || 1; });
+  return total;
+}
+
+/* Оформление, которое правим у себя: сборщик оставляет вокруг листа серую
+   подложку, а нам нужен чистый лист на фоне окна. */
+function calmStyles(h) {
+  const st = document.createElement('style');
+  st.textContent = '.docx-wrapper{background:transparent !important;padding:0 !important}' +
+    '.docx-wrapper>section.docx{margin:0 auto 12px !important}' +
+    '.docx-wrapper>section.docx:last-child{margin-bottom:0 !important}';
+  h.sh.appendChild(st);
+}
+
+/* Собираем документ так, как он свёрстан в файле: своим оформлением, своими
+   колонтитулами. По этой сборке и режем страницы — вид «как в Word». */
+export async function renderDocxBody(bytes, el) {
+  const h = docxPageHost(el);
+  if (!h) return null;
+  const t0 = performance.now();
+  try { h.sh.innerHTML = ''; h.box = document.createElement('div'); h.box.className = 'docx-body'; } catch (e) {}
+  try {
+    await renderAsync(bytes, h.box, h.sh, {
+      inWrapper: true,
+      breakPages: true,
+      renderHeaders: true,
+      renderFooters: true,
+      renderFootnotes: true,
+      renderEndnotes: true,
+      renderComments: false,
+      useBase64URL: false,
+      className: 'docx'
+    });
+  } catch (e) { return { ok: false, pages: 0, ms: Math.round(performance.now() - t0) }; }
+  clean(h.box);
+  if (!h.box.parentNode) h.sh.appendChild(h.box);
+  calmStyles(h);
+  const sheets = h.box.querySelectorAll('section.docx').length;
+  const nodes = h.box.querySelectorAll('*').length;
+  return { ok: sheets > 0 || nodes > 0, sheets, nodes, ms: Math.round(performance.now() - t0) };
+}
+
+/* Разбиваем собранный документ на страницы по высоте листа. Возвращаем число
+   страниц (0 — не вышло). Место показа должно быть в окне: иначе высоты нули. */
+export function paginateDocxHost(el) {
+  const h = el && el.__docxBox;
+  if (!h) return 0;
+  try { return paginate(h.box) || 0; } catch (e) { return 0; }
+}
+
+/* Переход к нужной странице: показываем её сверху окна. */
+export function showDocxPage(el, n, scroller) {
+  const h = el && el.__docxBox;
+  if (!h || !scroller) return false;
+  const list = h.box.querySelectorAll('section.docx');
+  const page = list[n];
+  if (!page) return false;
+  const r = page.getBoundingClientRect();
+  const b = scroller.getBoundingClientRect();
+  scroller.scrollTop += r.top - b.top - 10;
+  return true;
+}
+
+/* Которая страница сейчас сверху окна. */
+export function docxPageAt(el, scroller) {
+  const h = el && el.__docxBox;
+  if (!h || !scroller) return -1;
+  const list = h.box.querySelectorAll('section.docx');
+  if (!list.length) return -1;
+  const b = scroller.getBoundingClientRect();
+  let best = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].getBoundingClientRect().top - b.top <= 12) best = i; else break;
+  }
+  return best;
+}

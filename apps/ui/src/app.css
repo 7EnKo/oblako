@@ -246,6 +246,11 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .chat-label{display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;
             font-size:11.5px;color:var(--muted);padding:13px 10px 4px}
 .chat-label .mini-btn.tiny{margin-left:auto}
+.chat-tools{display:flex;align-items:center;gap:4px;margin-left:auto}
+.chat-tools .mini-btn.tiny{margin-left:0;display:inline-flex;align-items:center;justify-content:center;
+                           width:26px;height:24px;padding:0;line-height:1;font-size:14px}
+.chat-tools .mini-btn.tiny svg{display:block;width:14px;height:14px}
+.chat-tools .mini-btn.tiny.on{border-color:var(--line-2);background:var(--accent-soft);color:var(--text)}
 .side-chats{display:flex;flex-direction:column;gap:2px;padding:0 6px 6px}
 .side-chat{display:flex;align-items:flex-start;gap:6px;padding:7px 8px;border-radius:9px;
            border:1px solid transparent;cursor:pointer;min-width:0}
@@ -266,8 +271,10 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .ai-body{display:flex;flex-direction:column;overflow:hidden;padding-bottom:20px}
 .ai-body .ai-wrap{flex:1;height:auto;min-height:0}
 .ai-empty{padding:14px;font-size:12.5px;color:var(--muted)}
-.x{margin-left:auto;background:none;border:0;color:var(--muted);cursor:pointer;font-size:12px;
-   padding:2px 5px;border-radius:6px}
+.x{margin-left:auto;background:none;border:0;color:var(--muted);cursor:pointer;font-size:14px;
+   width:26px;height:24px;padding:0;border-radius:8px;display:inline-flex;align-items:center;
+   justify-content:center;line-height:1}
+.side-chat .x{align-self:center}
 .x:hover{color:#ffb4b1;background:rgba(255,255,255,.06)}
 .mini-btn{background:var(--panel-2);border:1px solid var(--line);color:var(--text);border-radius:9px;
           padding:5px 10px;font-size:13px;cursor:pointer}
@@ -387,11 +394,65 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
            font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#cfd6e2;
            white-space:pre-wrap;word-break:break-word}
 
+/* Показ документа: разметка, подсветка кода, страница, файл Word. */
+.doc-view{margin:0;font-size:13.5px;line-height:1.65;color:var(--text-2);word-break:break-word}
+.doc-view>*:first-child{margin-top:0}
+.doc-view h1,.doc-view h2,.doc-view h3,.doc-view h4,.doc-view h5,.doc-view h6{
+  color:var(--text);line-height:1.3;margin:18px 0 8px}
+.doc-view h1{font-size:20px}.doc-view h2{font-size:17px}.doc-view h3{font-size:15px}
+.doc-view p{margin:9px 0}
+.doc-view ul,.doc-view ol{margin:9px 0;padding-left:22px}
+.doc-view li{margin:3px 0}
+.doc-view a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(77,132,255,.4)}
+.doc-view blockquote{margin:10px 0;padding:6px 12px;border-left:3px solid var(--line-2);color:var(--muted)}
+.doc-view hr{border:0;border-top:1px solid var(--line);margin:16px 0}
+.doc-view code{padding:1px 5px;border-radius:5px;background:var(--panel-2);border:1px solid var(--line);
+               font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.doc-view pre{margin:12px 0;padding:12px;background:#0c1016;border:1px solid var(--line);border-radius:10px;
+              overflow:auto}
+.doc-view pre code{padding:0;border:0;background:none;font-size:12px;line-height:1.55;white-space:pre}
+.doc-view img{max-width:100%;height:auto;border-radius:8px}
+.doc-view table{border-collapse:collapse;margin:12px 0;width:100%;font-size:12.5px}
+.doc-view th,.doc-view td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+.doc-view th{background:var(--panel-2);color:var(--text);font-weight:600}
+.doc-view.docx{max-width:760px;margin:0 auto;padding:4px 2px 10px}
+.doc-view.docx h1{font-size:19px;margin:16px 0 8px;padding-bottom:5px;border-bottom:1px solid var(--line)}
+.doc-view.docx h2{font-size:16px;margin:14px 0 7px}
+.doc-view.docx h3{font-size:14.5px;margin:12px 0 6px;color:var(--text)}
+.doc-view.docx h4,.doc-view.docx h5,.doc-view.docx h6{font-size:13.5px;margin:10px 0 5px;color:var(--text)}
+.doc-view.docx p{margin:7px 0}
+.doc-view.docx ul,.doc-view.docx ol{margin:7px 0;padding-left:24px}
+.doc-view.docx li{margin:2px 0}
+.doc-view.docx li p{margin:0}
+.doc-view.docx table{margin:10px 0}
+.doc-view.docx th{background:var(--panel-2)}
+.doc-view.docx img{display:block;margin:10px auto}
+.doc-view.docx blockquote{margin:10px 0;padding:6px 12px;border-left:3px solid var(--accent);
+                          background:var(--panel-2);border-radius:0 8px 8px 0;color:var(--text-2)}
+.doc-view.docx hr{border-top:1px solid var(--line);margin:14px 0}
+/* Длинный документ прокручивается легче: то, что за пределами окна,
+   браузер не пересчитывает. */
+.doc-view.docx>*{content-visibility:auto;contain-intrinsic-size:auto 64px}
+.doc-frame{width:100%;height:calc(100vh - 150px);min-height:360px;border:1px solid var(--line);
+           border-radius:12px;background:#fff}
+.chip.small{padding:3px 9px;font-size:12px}
+
 /* Список своих сообщений в беседе. */
 .msg-side{width:0;flex:0 0 auto;overflow:hidden;transition:width .2s ease;background:var(--panel);
-          border:1px solid transparent;border-radius:14px;order:-1}
+          border:1px solid transparent;border-radius:14px;order:-1;display:flex;flex-direction:column}
 .msg-side.open{width:236px;flex:0 0 236px;border-color:var(--line)}
-.msg-list{overflow:auto;height:calc(100% - 46px);padding:8px}
+.msg-list{flex:1;min-height:0;overflow:auto;padding:8px}
+.msg-side-head{flex:0 0 auto}
+.msg-status{flex:0 0 auto;padding:8px 12px 0;font-size:11.5px;line-height:1.5}
+.msg-status.jump{color:var(--accent)}
+.msg-find{flex:0 0 auto;padding:8px 10px 2px}
+.msg-find input{width:100%;box-sizing:border-box;background:var(--panel-2);border:1px solid var(--line);
+                border-radius:9px;color:var(--text);font:inherit;font-size:12.5px;padding:6px 9px}
+.msg-find input::placeholder{color:var(--muted)}
+.msg-where{font-size:11px;color:var(--muted);line-height:1.5;flex:0 0 auto}
+.msg-where.here{color:var(--accent)}
+.msg-item.busy{background:var(--accent-soft)}
+.raw-ans{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
 .msg-item{display:flex;gap:8px;padding:8px;border-radius:9px;cursor:pointer;align-items:flex-start}
 .msg-item:hover{background:var(--panel-2)}
 .msg-num{font-size:11px;color:var(--muted);min-width:16px;text-align:right;line-height:1.5}
@@ -616,3 +677,27 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 
 /* Раскрытый текст документа в строке файла. */
 .doc-text{white-space:pre-wrap;max-height:320px;overflow:auto;margin-top:6px;padding:9px 11px;background:#141a26;border:1px solid #263047;border-radius:9px;font-size:12.5px;line-height:1.5;color:#dfe7f6}
+
+/* ===== Приложенные файлы и служебные выгрузки: два разных списка ===== */
+/* Сверху идут файлы, которые ответ правда приложил к беседе. Служебные
+   выгрузки агента (служба помечает их словом «intermediate») собираются
+   отдельным списком ниже и подписываются — по ним видно, что к ответу они
+   не относятся. */
+.svc-file{margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);
+          display:flex;flex-direction:column;gap:8px}
+.svc-cap{display:inline-flex;align-items:center;gap:6px;padding:0;background:none;border:0;cursor:pointer;
+         font:inherit;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);
+         align-self:flex-start;text-align:left}
+.svc-cap:hover{color:var(--text-2)}
+.svc-more{display:inline-flex;transition:transform .16s ease}
+.svc-more.rot{transform:rotate(180deg)}
+.svc-file .file-row{background:transparent;border-style:dashed}
+.svc-file .file-row .file-ext{background:var(--panel-3);border-color:var(--line);color:var(--text-3)}
+
+.docx-page{margin:0;padding:0;min-width:0;background:transparent}
+
+.pv-thumb.page{background:#fff;position:relative;overflow:hidden}
+.pv-thumb-mini{position:absolute;inset:0;display:block;overflow:hidden}
+.pv-thumb-mini .mini-page{position:relative;width:44px;height:58px;overflow:hidden;background:#fff}
+.pv-pg-num{position:absolute;right:2px;bottom:2px;padding:1px 4px;border-radius:5px;background:rgba(18,26,44,.66);color:#fff;font:600 9px/1.25 system-ui,sans-serif;pointer-events:none}
+.pv-thumb-pg{display:flex;align-items:center;justify-content:center;width:100%;height:100%;font:600 10px/1 system-ui,sans-serif;color:#3b4a63}

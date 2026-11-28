@@ -336,6 +336,41 @@ export function withoutCopies(blocks) {
   return out;
 }
 
+/* Две выдачи сразу: то, что ответ правда приложил к беседе, и служебные
+   выгрузки агента. Служба помечает служебные словом «intermediate»; всё
+   остальное — настоящие вложения ответа. Возвращаем их порознь, чтобы
+   служебное уходило отдельным списком под приложенными файлами.
+   dropCopies — режим «без повторов»: служебную строку не показываем, если
+   файл с таким же именем уже есть среди приложенных (это тот же файл,
+   названный службой второй раз). */
+export function splitAttachments(blocks, dropCopies) {
+  const real = [];
+  const svc = [];
+  (blocks || []).forEach((b) => {
+    const rf = (b && b.files || []).filter((f) => !isIntermediate(f));
+    const sf = (b && b.files || []).filter((f) => isIntermediate(f));
+    if (rf.length) real.push(Object.assign({}, b, { files: rf }));
+    if (sf.length) svc.push(Object.assign({}, b, { files: sf }));
+  });
+  const main = mergeFiles(real);
+  const taken = Object.create(null);
+  if (dropCopies) {
+    main.forEach((b) => (b.files || []).forEach((f) => { const k = nameKeyOf(f); if (k) taken[k] = 1; }));
+  }
+  const service = [];
+  mergeFiles(svc).forEach((b) => {
+    (b.files || []).forEach((f) => {
+      const k = nameKeyOf(f);
+      if (dropCopies && k) {
+        if (taken[k]) return;
+        taken[k] = 1;
+      }
+      service.push(f);
+    });
+  });
+  return { main: main, service: service };
+}
+
 /* «Как в оригинале»: показываем строки так, как их перечислила служба —
    вид файла берём из её собственного описания, служебные строки оставляем. */
 export function originalsOf(blocks, attachments) {

@@ -7,6 +7,7 @@
   import Search from './views/Search.svelte';
   import Ai from './views/Ai.svelte';
   import Share from './views/Share.svelte';
+  import FileView from './views/FileView.svelte';
   import * as accounts from './lib/accounts.js';
 
   export let demo = false;
@@ -16,7 +17,19 @@
   let me = null;
   let quo = null;
   let navOpen = false;
+  /* Открытый для просмотра свой файл из облака. */
+  let viewer = null;
   let query = '';
+
+  /* Крестики удаления у бесед: их показ включается отдельной кнопкой рядом
+     с «+». Сама кнопка ничего не удаляет — только показывает и снова прячет
+     крестики. Выбор помним, чтобы он не сбрасывался при обновлении. */
+  let delShow = false;
+  try { delShow = localStorage.getItem('ai.chats.crosses') === '1'; } catch (e) { delShow = false; }
+  function toggleDel() {
+    delShow = !delShow;
+    try { localStorage.setItem('ai.chats.crosses', delShow ? '1' : '0'); } catch (e) { /* необязательно */ }
+  }
 
   /* Аккаунты: список, выбор и добавление нового. Наборы печенек лежат на
      сервере, страница держит только пометку выбранного — поэтому смена
@@ -109,6 +122,7 @@
   function openDir(dir) { go('#/files/' + encodeURIComponent(dir)); }
   function openItem(item, dir) {
     if (item.isdir) openDir(join(dir, item.server_filename));
+    else viewer = { item, dir };   /* файл открываем в окне показа */
   }
 
   function submitSearch() {
@@ -276,7 +290,7 @@
 </script>
 
 <svelte:head>
-  <title>Моё облако · сборка 176</title>
+  <title>Моё облако · сборка 187</title>
   <meta name="color-scheme" content="dark" />
 </svelte:head>
 
@@ -311,7 +325,18 @@
     {#if route.name === 'ai' && $chatNav}
       <div class="nav-label chat-label">
         <span>Беседы</span>
-        <button class="mini-btn tiny" title="Новый диалог" on:click={$chatNav.create}>+</button>
+        <span class="chat-tools">
+          <button class="mini-btn tiny" class:on={delShow} aria-pressed={delShow}
+                  title={delShow ? 'Скрыть крестики удаления у бесед' : 'Показать крестики удаления у бесед'}
+                  on:click|stopPropagation={toggleDel}>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.6 4.4h10.8M6.5 4.4V3.2c0-.5.4-.9.9-.9h1.2c.5 0 .9.4.9.9v1.2M4 4.4l.6 8.4c0 .6.5 1 1 1h4.8c.5 0 1-.4 1-1L12 4.4"
+                    stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"></path>
+              <path d="M6.8 7v4.4M9.2 7v4.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"></path>
+            </svg>
+          </button>
+          <button class="mini-btn tiny" title="Новый диалог" on:click={$chatNav.create}>+</button>
+        </span>
       </div>
       <div class="side-chats">
         {#each $chatNav.items as d (d.id)}
@@ -321,7 +346,9 @@
               <span class="sc-title">{d.title}</span>
               <span class="mini">{d.line}</span>
             </span>
-            <button class="x" title="Удалить диалог" on:click={(e) => $chatNav.remove(d.id, e)}>✕</button>
+            {#if delShow}
+              <button class="x" title="Удалить диалог" on:click={(e) => $chatNav.remove(d.id, e)}>✕</button>
+            {/if}
           </div>
         {/each}
         {#if !$chatNav.items.length}
@@ -444,6 +471,10 @@
         <Share arg={route.arg} />
       {:else}
         <Files {demo} dir="/" on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
+      {/if}
+
+      {#if viewer}
+        <FileView item={viewer.item} on:close={() => (viewer = null)} />
       {/if}
     </div>
   </div>

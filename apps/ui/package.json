@@ -3,6 +3,21 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "scripts": { "dev": "vite", "build": "vite build", "preview": "vite preview" },
-  "devDependencies": { "svelte": "^4.2.19", "@sveltejs/vite-plugin-svelte": "^3.1.2", "vite": "^4.5.5" }
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^3.1.2",
+    "svelte": "^4.2.19",
+    "vite": "^4.5.5"
+  },
+  "dependencies": {
+    "docx-preview": "^0.4.1",
+    "highlight.js": "^11.10.0",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.8.0",
+    "marked": "^12.0.2"
+  }
 }

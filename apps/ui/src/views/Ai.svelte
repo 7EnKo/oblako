@@ -2,9 +2,14 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import * as api from '../lib/api.js';
   import { niceText, plainText, niceUserText } from '../lib/aiText.js';
-  import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups, mergeFiles, withoutCopies, originalsOf } from '../lib/aiAttach.js';
+  import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups, mergeFiles, withoutCopies, originalsOf, splitAttachments } from '../lib/aiAttach.js';
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
+  import { esc, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
+    parseDocxOffThread, mountDocImages, releaseDocImages,
+    quickDocText, renderPlain } from '../lib/docview.js';
+  import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt } from '../lib/docxpage.js';
+  import mammoth from 'mammoth/mammoth.browser.js';
 
   export let demo = false;
   /* Номер открытой беседы в адресе страницы: по нему после перезагрузки
@@ -233,6 +238,7 @@
 
   onMount(() => {
     api.mark('вход на страницу', performance.now());
+    window.addEventListener('resize', fitDocxPages);
     if (demo) {
       dialogs = [{ id: 'demo', chatId: 'demo-chat', title: 'Пример беседы', at: Date.now(), msgs: [{ role: 'ai', text: GREET, status: 'done' }] }];
       openDialog('demo');
@@ -285,6 +291,7 @@
   }
 
   onDestroy(() => {
+    window.removeEventListener('resize', fitDocxPages);
     closeStream();
     clearTimeout(recheckTimer);
     if (finishTimer) { clearTimeout(finishTimer); finishTimer = 0; }
@@ -376,9 +383,7 @@
     histPrefetch = null;
     histFill = Promise.resolve();
     stickBottom = true;
-    myTotal = 0;
-    counting = false;
-    countDone = false;
+    resetMine();
     const d = { id: 'd' + Date.now() + '-' + (++n), chatId: '', title: 'Новый диалог', at: Date.now(), remote: false, msgs: [] };
     dialogs = [d].concat(dialogs);
     currentId = d.id;
@@ -430,14 +435,11 @@
        идёт свежим чтением, а память так не растёт с каждой посещённой беседой. */
     dialogs.forEach((x) => { if (x !== d && x.msgs && x.msgs.length) x.msgs = []; });
     /* Число своих сообщений не переносим из прошлого раза и ничего не
-       запоминаем: каждое открытие беседы считает заново. Так номера не могут
-       оказаться устаревшими, а лишней памяти о числах не остаётся. */
-    myTotal = 0;
-    countDone = false;
-    d.countTries = 0;
+       запоминаем: каждое открытие беседы собирает список заново. Так номера
+       не могут оказаться устаревшими, а лишней памяти о числах не остаётся. */
+    resetMine(true);
     currentId = id;
     curDlg = d;
-    counting = false;
     chatId = d.chatId || '';
     setHash(chatId);
     memNote('открытие');
@@ -703,23 +705,31 @@
      раскладываем их по сообщениям напрямую — до того, как порция попадёт на
      экран. Поэтому сообщение появляется сразу целым — текст и файлы вместе,
      без промежуточного «сначала файлы, потом текст». */
-  async function fillListWhole(list) {
+  async function fillListWhole(list, onStep) {
     const tWhole = performance.now();
     await fillAttachments(list);
     const need = (list || []).filter((m) => m && m.role === 'ai' && m.asset && !m.enriched && !readDone.has(m.asset));
     if (!need.length) return;
+    let doneN = 0;
+    if (onStep) onStep(0, need.length);
     await Promise.all(need.map(async (m) => {
       /* У дописывающегося ответа — свежая версия файла, у готового — обычная. */
-      const r = await readAnswer(m.asset, !m.over).catch(() => null);
-      if (!r) return;
-      upd(m, (x) => {
-        if (String(r.text || '').trim()) x.text = r.text;
-        if (r.blocks && r.blocks.length) x.blocks = r.blocks;
-        /* Лента шагов — из событий ответа: тем же правилом, что в живом ответе. */
-        applyEvents(x, r.payloads, false, true);
-        x.enriched = !r.empty;
-        if (r.done) x.done = true;
-      });
+      try {
+        const r = await readAnswer(m.asset, !m.over).catch(() => null);
+        if (r) {
+          upd(m, (x) => {
+            if (String(r.text || '').trim()) x.text = r.text;
+            if (r.blocks && r.blocks.length) x.blocks = r.blocks;
+            /* Лента шагов — из событий ответа: тем же правилом, что в живом ответе. */
+            applyEvents(x, r.payloads, false, true);
+            x.enriched = !r.empty;
+            if (r.done) x.done = true;
+          });
+        }
+      } finally {
+        doneN++;
+        if (onStep) onStep(doneN, need.length);
+      }
     }));
     api.mark('порция:ответы прочитаны', performance.now() - tWhole, { ответов: need.length });
   }
@@ -1724,6 +1734,7 @@
      не дожидаясь, пока он отойдёт «достаточно далеко». */
   function onWheel(e) {
     markLogUser();
+    if (mineHold) { clearInterval(mineHold); mineHold = 0; }
     if (e && e.deltaY < 0) stickBottom = false;
     else if (e && e.deltaY > 0 && logEl && (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 80) stickBottom = true;
   }
@@ -1910,6 +1921,33 @@
   }
 
   function hasParts(st) { return !!(st && Array.isArray(st.parts) && st.parts.length); }
+
+  /* Пометка под ответом сети. Если ответа для человека в нём нет — ни слова,
+     ни файла, только лента работы, — говорим прямо: мысль не сохранилась,
+     работа — сохранилась. Всё, что значит другое (идёт, отменён, не пришёл),
+     остаётся своим словом. */
+  const NOTE_NO_ANSWER = 'мысль не сохранилась, работа — сохранилась';
+  /* Ответ без ответа для человека — тот, где сети нечего было сказать:
+     слов в нём нет. Работа при этом видна (лента шагов, приложенные файлы,
+     служебные выгрузки) — поэтому и говорим: мысль не сохранилась, работа —
+     сохранилась. Пока ответ пишется, пометку не ставим: слова ещё могут
+     прийти. */
+  function noAnswer(m) {
+    return !String((m || {}).text || '').trim();
+  }
+
+  function noteFor(m) {
+    const x = m || {};
+    if (x.status === 'waiting' || x.status === 'loading') return x.note || '';
+    if (noAnswer(x) && x.status !== 'stopped') {
+      /* Подсказка о том, что делать, полезна: оставляем её рядом с пометкой,
+         а пустые слова о том же самом не повторяем. */
+      const hint = String(x.note || '').trim();
+      const empty = hint === 'Ответ не сохранился в беседе' || hint === 'Сохранённый ответ не открылся';
+      return hint && !empty ? NOTE_NO_ANSWER + ' · ' + hint : NOTE_NO_ANSWER;
+    }
+    return x.note || '';
+  }
 
   /* Список шагов одной группы. Лента приходит из разных уголков (живой поток,
      файл ответа, слепок из памяти), и однажды группа без списка валила показ
@@ -3360,9 +3398,14 @@
        кадра, вопрос уже сохранён и не потеряется. */
     const d0 = liveDlg();
     if (d0) setInflight(d0);
-    /* Своё новое сообщение учитываем сами: пересчитывать из-за него всю
-       беседу не нужно. */
-    if (countDone && d0) myTotal = (myTotal || 0) + 1;
+    /* Своё новое сообщение сразу попадает в список своих сообщений: оно уже
+       стоит в ленте, поэтому пересматривать из-за него всю беседу не нужно. */
+    if (countDone && !demo) {
+      const um = messages.filter((m) => m.role === 'user').slice(-1)[0];
+      mineAll = [{ key: 'l:' + (um ? um.id : Date.now()), mid: '', uiId: um ? um.id : '',
+                   text: text, ctime: Math.floor(Date.now() / 1000), page: 0, idx: 0 }].concat(mineAll);
+      myTotal = mineAll.length;
+    }
     if (demo) { demoAnswer(text); return true; }
 
     stream = api.agentStream(Object.assign({
@@ -3761,12 +3804,34 @@
 
   /* ---------- просмотр вложений: панель справа ---------- */
   let pv = null;        // { kind: 'image'|'video'|'audio'|'file', items: [], index: 0 }
+  let pvTok = null;     // current viewer object while a file is being loaded
   let pvPage = 0;       // выбранная страница документа — из ряда картинок страниц
   let badImg = {};      // снимки, которые наша сторона не смогла отдать, — показываем значок
   let pvOpen = false;   // панель показана
   let pvText = '';      // текст файла или выбранной записи архива
+  let pvHtml = '';      // тот же текст, но уже размеченный для показа
+  let pvMode = '';      // как его показываем: разметка, страница, код, Word
+  let pvFull = false;   // «как есть» вместо разметки
   let pvNote = '';      // пояснение, если посмотреть нельзя
   let pvRaw = '';       // адрес, по которому файл удалось посмотреть (пригодится для скачивания)
+  let pvDocEl = null;   // место, куда встал размеченный документ Word
+  let pvBytes = null;   // сам файл Word: вид переключаем без новой загрузки
+  let pvPageOn = false; // показываем документ страницами — как он свёрстан в файле
+  let pvPageEl = null;  // место, куда встали страницы документа
+  let pvPageBox = null; // та сборка документа, что сейчас показана страницами
+  let pvPrep = null;     // документ, разбитый на страницы, — готовится в фоне
+  let pvPageReady = false; // разбивка готова: «как в Word» открывается сразу
+  let pvPrepBusy = false;
+  const DOCX_PREP_MAX = 6000000;   // крупнее этого — страницы готовим по требованию
+  const DOCX_PREP_NODES = 8000;    // и если в документе очень много элементов
+  let pvPageNote = '';  // сколько страниц собрано
+  let pvPageCount = 0;  // страниц в документе Word — по нашей сборке
+  let badThumb = {};    // снимки страниц, которые служба не отдала
+  let docImgs = [];     // картинки документа, ещё не подставленные в текст
+  let docUrls = [];     // готовые ссылки на показанные картинки (освобождаем при закрытии)
+  /* С какого размера документ собираем в фоне: небольшой файл быстрее показать
+     сразу, чем заводить для него отдельный поток. */
+  const DOCX_BIG = 400000;
   let pvEntries = [];   // содержимое архива
   let pvUnpack = 0;
   let pvTab = '';       // выбранная запись архива
@@ -3811,6 +3876,16 @@
   function nameOfFile(f) {
     const x = f || {};
     return x.filename || x.title || x.name || 'Вложение';
+  }
+
+  /* Имя файла вместе с расширением: у вложений из ответа расширение лежит не
+     в самом имени, а в поле вида файла. Без него разметку, подсветку и файлы
+     Word показать нельзя — они не узнаются по имени. */
+  function docNameFor(f) {
+    const base = String(nameOfFile(f) || '');
+    if (/\.([A-Za-z0-9]{1,8})$/.test(base)) return base;
+    const e = String(extOf(f) || '').replace(/[^A-Za-z0-9]/g, '');
+    return e ? base + '.' + e : base;
   }
 
   /* Открываем панель. Место в списке запоминаем в исходном списке,
@@ -3897,6 +3972,305 @@
     return null;
   }
 
+  /* ---------- показ документов ----------
+     Разметку, страницу и файл Word собираем здесь же, в окне: файл берём у
+     службы как есть. Так видно сам документ, а не только его текст. */
+  function formText(fname, text) {
+    const mode = docKind(fname);
+    pvMode = mode;
+    pvFull = false;
+    /* Своя разметка — только у разметки (md); Word собирается отдельно. Всё
+       остальное показываем простым текстом, как есть. */
+    pvHtml = mode === 'md' ? renderMarkdown(text) : '';
+  }
+
+
+  /* Небольшая пауза: нужна, чтобы не ждать разбор вечно. */
+  function waitMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+  /* Показываем документ Word страницами — так, как он свёрстан в файле.
+     Собираем в стороне, чтобы уже видимое не мигало: готовые страницы
+     занимают место того, что показано сейчас. Не вышло — говорим «нет»,
+     и файл покажет обычный путь. */
+  /* Миниатюры страниц: в ленте внизу показываем уменьшенные копии самих
+     страниц файла. Копию берём у уже собранных страниц, оформление держим
+     одним общим набором, чтобы не повторять его сотни раз. */
+  let miniSheet = null, miniExtra = null, miniObs = null;
+  const miniLive = new Map();
+  function miniSource() { return pvPrep || pvPageBox; }
+  function miniSheets() {
+    if (miniSheet) return [miniSheet, miniExtra];
+    const h = miniSource() && miniSource().__docxBox;
+    if (!h || typeof CSSStyleSheet !== 'function' || !CSSStyleSheet.prototype.replaceSync) return null;
+    let css = '';
+    Array.prototype.slice.call(h.sh.querySelectorAll('style')).forEach((st) => { css += st.textContent || ''; });
+    if (!css) return null;
+    try {
+      miniSheet = new CSSStyleSheet();
+      miniSheet.replaceSync(css);
+      miniExtra = new CSSStyleSheet();
+      miniExtra.replaceSync('.mini-copy{transform:scale(.0539);transform-origin:top left;margin:0 !important;' +
+        'box-shadow:none !important;border:0 !important}');
+    } catch (e) { miniSheet = null; miniExtra = null; return null; }
+    return [miniSheet, miniExtra];
+  }
+  function miniFill(span) {
+    if (!span || miniLive.has(span)) return;
+    const h = miniSource() && miniSource().__docxBox;
+    const sheets = miniSheets();
+    if (!h || !sheets) return;
+    const src = h.box.querySelectorAll('section.docx')[+span.getAttribute('data-pg')];
+    if (!src) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'mini-page';
+    try {
+      const sh = wrap.attachShadow({ mode: 'open' });
+      sh.adoptedStyleSheets = sheets;
+      const copy = src.cloneNode(true);
+      copy.classList.add('mini-copy');
+      sh.appendChild(copy);
+    } catch (e) { return; }
+    span.appendChild(wrap);
+    miniLive.set(span, wrap);
+  }
+  function miniClear(span) {
+    const el = miniLive.get(span);
+    if (!el) return;
+    try { if (el.parentNode) el.parentNode.removeChild(el); } catch (e) {}
+    miniLive.delete(span);
+  }
+  function miniStop() {
+    if (miniObs) { try { miniObs.disconnect(); } catch (e) {} miniObs = null; }
+    miniLive.forEach((el, span) => { try { if (el.parentNode) el.parentNode.removeChild(el); } catch (e) {} });
+    miniLive.clear();
+  }
+  function miniStart() {
+    miniStop();
+    if (!('IntersectionObserver' in window)) return;
+    const list = Array.prototype.slice.call(document.querySelectorAll('.pv-thumb-mini'));
+    if (!list.length) return;
+    miniObs = new IntersectionObserver((rows) => {
+      rows.forEach((r) => { if (r.isIntersecting) miniFill(r.target); else miniClear(r.target); });
+    }, { rootMargin: '400px' });
+    list.forEach((sp) => miniObs.observe(sp));
+  }
+
+  /* Готовый постраничный документ должен оставаться на своём месте, даже
+     если окно перерисуется во время сборки. */
+  function keepDocxHost(n) {
+    const h = pvPageBox;
+    if (!h || !pvMode || pvMode !== 'docx') return;
+    if (pvPageEl && !pvPageEl.contains(h)) {
+      try { pvPageEl.replaceChildren(h); fitDocxPages(); miniStart(); } catch (e) {}
+    }
+    const left = typeof n === 'number' ? n : 10;
+    if (left > 0) setTimeout(() => keepDocxHost(left - 1), 300);
+  }
+
+  /* Уводим готовый документ в сторону: он остаётся живым, поэтому обратное
+     переключение вида мгновенное. */
+  function parkHost(h) {
+    if (!h) return;
+    try { h.style.position = 'absolute'; h.style.left = '-10000px'; h.style.top = '0'; document.body.appendChild(h); } catch (e) {}
+  }
+
+  /* Полный сброс всего, что связано с показом файла Word. */
+  function dropWord() {
+    miniStop();
+    miniSheet = null; miniExtra = null;
+    const seen = [];
+    [pvPageBox, pvPrep].forEach((h) => {
+      if (h && seen.indexOf(h) < 0) { seen.push(h); try { clearDocxPage(h); h.remove(); } catch (e) {} }
+    });
+    pvPageBox = null; pvPrep = null;
+    pvPageOn = false; pvPageNote = ''; pvPageCount = 0; pvPageReady = false; pvPrepBusy = false;
+  }
+
+  /* Открываем разбивку на страницы — вид «как в Word». Документ собираем так,
+     как он свёрстан в файле, и режем по высоте листа. Сборка идёт в стороне от
+     окна: только у видимых элементов считаются высоты. Готовое держим до
+     закрытия окна, поэтому переключение вида мгновенное. */
+  async function prepWordPages(token) {
+    if (pvPrep || pvPrepBusy || !pvBytes) return pvPrep;
+    pvPrepBusy = true;
+    let sheet = null;
+    try {
+      await waitMs(30);
+      if (pv !== token || !pvBytes) return null;
+      sheet = document.createElement('div');
+      sheet.className = 'docx-page';
+      sheet.style.position = 'absolute'; sheet.style.left = '-10000px'; sheet.style.top = '0';
+      document.body.appendChild(sheet);
+      const r = await renderDocxBody(pvBytes.slice(0), sheet);
+      if (pv !== token) { clearDocxPage(sheet); sheet.remove(); return null; }
+      if (!r || !r.ok) { clearDocxPage(sheet); sheet.remove(); return null; }
+      const pages = paginateDocxHost(sheet);
+      if (pv !== token) { clearDocxPage(sheet); sheet.remove(); return null; }
+      if (!pages) { clearDocxPage(sheet); sheet.remove(); return null; }
+      pvPrep = sheet;
+      pvPageCount = pages;
+      pvPageNote = pages === 1 ? 'страница' : (pages + ' стр.');
+      pvPageReady = true;
+      const cur = pv.cur || (pv.items && pv.items[pv.index]);
+      if (cur) cur.ourPages = pages;
+      await tick();
+      return sheet;
+    }
+    catch (e) {
+      try { if (sheet) { clearDocxPage(sheet); sheet.remove(); } } catch (e2) {}
+      return null;
+    }
+    finally { pvPrepBusy = false; }
+  }
+
+  /* Подгоняем ширину страницы под окно: чтобы не крутить вбок. */
+  function fitDocxPages() {
+    if (!pvPageBox) return;
+    const box = pvPageBox.__docxBox;
+    const page = box && box.box.querySelector('section.docx');
+    const w = page ? (page.getBoundingClientRect().width || page.offsetWidth) : 0;
+    const avail = (pvBody ? pvBody.clientWidth : 0) - 26;
+    if (!w || avail <= 0) { pvPageBox.style.zoom = ''; return; }
+    const k = Math.min(1, Math.max(0.3, avail / w));
+    pvPageBox.style.zoom = String(Math.round(k * 1000) / 1000);
+  }
+
+  /* Обычная разметка документа: запасной вид и простой список. */
+  async function buildDocxMarkup(buf, token) {
+    let html = '';
+    let imgs = [];
+    if (buf.byteLength > DOCX_BIG) {
+      let res = null;
+      try { res = await parseDocxOffThread(buf.slice(0)); } catch (e) { res = null; }
+      if (pv !== token) return { ok: false, token: pv };
+      if (res && res.html) { html = tidy(res.html); imgs = res.images || []; }
+    }
+    if (!html) {
+      try {
+        const r = await mammoth.convertToHtml({ arrayBuffer: buf }, { styleMap: DOCX_STYLE_MAP });
+        html = tidy(r.value || '');
+      }
+      catch (e) { html = ''; }
+      if (!html) { try { html = await renderDocx(buf); } catch (e) { html = ''; } }
+    }
+    if (!html) {
+      /* Собрать разметку не удалось — покажем хотя бы текст документа,
+         чтобы окно не осталось пустым из-за внутренней ошибки. */
+      try {
+        const q = await quickDocText(buf);
+        if (q && q.text) html = renderPlain(q.text);
+      } catch (e) { html = ''; }
+    }
+    if (pv !== token) return { ok: false, token: pv };
+    if (!html) return { ok: false, token: pv };
+    if (pv.busy) { pv = Object.assign({}, pv, { busy: false }); token = pv; }
+    return { ok: true, html, imgs, token: pv };
+  }
+
+  /* Переключаем вид документа Word: разметка из самого документа (так он и
+     открывается сразу) или страницы — «как в Word». */
+  async function switchDocxView() {
+    if (!pvBytes || pvMode !== 'docx' || pvPrepBusy) return;
+    const token = pv;
+    if (pvPageOn) {
+      /* Обратно к разметке. */
+      pvPageOn = false;
+      miniStop();
+      pvPageBox = null;
+      await tick();
+      if (pv !== token || !pvDocEl) return;
+      if (pvPrep) parkHost(pvPrep);
+      mountDocImages(pvDocEl, docImgs, docUrls);
+      return;
+    }
+    /* «Как в Word»: если разбивка ещё готовится — дожидаемся её. */
+    if (!pvPrep) {
+      pvNote = 'Разбиваем на страницы…';
+      await tick();
+      await prepWordPages(token);
+      if (pv !== token) return;
+    }
+    if (!pvPrep) { pvNote = 'Разбить на страницы не получилось — документ показан разметкой.'; return; }
+    const prep = pvPrep;
+    pvNote = '';
+    pvPageBox = prep;
+    pvPageOn = true;
+    pvPage = 0;
+    await tick();
+    if (pv !== token || !pvPageEl) return;
+    prep.style.position = ''; prep.style.left = ''; prep.style.top = '';
+    pvPageEl.replaceChildren(prep);
+    fitDocxPages();
+    miniStart();
+    keepDocxHost();
+  }
+
+  /* Пробуем показать файл как документ. Возвращаем «да», если получилось;
+     иначе его покажет обычный путь (архив, разбор помощника, простой текст).
+     Готовые байты (pre) передаём, когда сам файл пришёл в сведениях о нём, —
+     тогда ни ссылка, ни скачивание не нужны. */
+  /* Документ Word — это упаковка с байтовой подписью: по ней и узнаём его,
+     даже если имя файла ничего о нём не сказало. */
+  function looksDocx(buf) {
+    const head = new Uint8Array((buf || new ArrayBuffer(0)).slice(0, 4));
+    return head.length > 2 && head[0] === 0x50 && head[1] === 0x4b;
+  }
+
+  async function readDocForm(fname, raw, token, entry, pre) {
+    let mode = docKind(entry || fname);
+    let buf = pre || null;
+    if (!buf) {
+      if (mode === 'text' || !raw) return false;
+      const url = api.blobUrl(raw, fname, entry || '', false);
+      try {
+        const res = await fetch(url, { credentials: 'same-origin' });
+        if (!res.ok) return false;
+        buf = await res.arrayBuffer();
+      } catch (e) { return false; }
+    }
+    if (pv !== token) return true;
+    /* Имя могло и не сказать, что это документ Word, — смотрим на сам файл. */
+    if (mode !== 'docx' && looksDocx(buf)) mode = 'docx';
+    /* За документ Word служба иногда отдаёт совсем не то (свой пересказ или
+       снимок) — тогда его покажет обычный путь. */
+    if (mode === 'docx' && !looksDocx(buf)) return !raw;
+    api.tlog('показ документа:', fname, '| байт:', buf.byteLength, '| вид:', mode,
+      '| откуда:', pre ? 'сведения о файле' : 'адрес файла');
+    if (mode === 'docx') {
+      pvBytes = buf;                       /* сам файл: вид переключаем без новой загрузки */
+      /* Показываем документ так, как он свёрстан в файле, — сразу, как только
+         файл получен; разбивка на страницы готовится следом, в фоне. */
+      const simple = await buildDocxMarkup(buf, token);
+      /* Сборка обновляет ссылку на окно — сверяемся с тем видом, который она дала. */
+      if (pv !== simple.token) return true;
+      /* Разметка не собралась — документ показанным не считаем: его заберут
+         другим путём (сам файл из облака), а не оставят пустое окно. */
+      if (!simple.ok) return false;
+      pvText = ''; pvHtml = simple.html; pvMode = 'docx'; pvFull = false;
+      pvNote = ''; pvMore = null; pvSize = buf.byteLength; pvPage = 0;
+      pvPageOn = false;
+      docImgs = simple.imgs || [];
+      await tick();
+      if (pv !== simple.token || !pvDocEl) return true;
+      mountDocImages(pvDocEl, docImgs, docUrls);
+      const t = pv;
+      const nodes = pvDocEl.querySelectorAll('*').length;
+      if (buf.byteLength <= DOCX_PREP_MAX && nodes <= DOCX_PREP_NODES) {
+        setTimeout(() => { if (pv === t && pvMode === 'docx' && !pvPrep) prepWordPages(t); }, 250);
+      }
+      return true;
+    }
+    /* Слишком большой файл разбирать целиком не станем: и окно, и подсветка
+       занимали бы больше времени, чем чтение. */
+    if (buf.byteLength > 4000000) return false;
+    const text = new TextDecoder('utf-8').decode(buf);
+    if (text.indexOf(' ') >= 0) return false;
+    pvText = text; pvMore = null; pvSize = buf.byteLength;
+    formText(entry || fname, text);
+    pvNote = '';
+    return true;
+  }
+
   async function loadPreview() {
     if (!pv) return;
     const cur = pv.cur || pv.items[pv.index];
@@ -3942,16 +4316,86 @@
 
   /* Архив и текстовые файлы показываем через местного помощника:
      он сам скачивает файл и разбирает его. */
+  /* Показ файла: следим за тем, чтобы окно не осталось «открывающимся» —
+     ни если разбор сбойнул, ни если служба молчит дольше меры. */
   async function loadFileView() {
+    if (!pv) return;
+    const guard = setTimeout(() => {
+      if (pv && pv === pvTok && pv.busy) {
+        pvNote = 'Открыть этот файл не удалось — скачать его можно кнопкой вверху.';
+        pv = Object.assign({}, pv, { busy: false });
+      }
+    }, 25000);
+    try {
+      await loadFileViewBody();
+    } catch (e) {
+      if (pv && pv === pvTok) {
+        pvNote = 'Открыть этот файл не удалось — скачать его можно кнопкой вверху.';
+        pv = Object.assign({}, pv, { busy: false });
+      }
+      api.tlog('показ файла прервался:', String((e && e.message) || e));
+    } finally {
+      clearTimeout(guard);
+    }
+  }
+
+  async function loadFileViewBody() {
     if (!pv) return;
     const f = pv.cur || pv.items[pv.index];
     if (!f) return;
-    pvText = ''; pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
+    pvText = ''; pvHtml = ''; pvMode = ''; pvFull = false;
+    releaseDocImages(docUrls); docImgs = []; pvDocEl = null;
+    dropWord();
+    pvBytes = null; pvPageEl = null;
+    pvPage = 0; badThumb = {};
+    pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
     pvNote = 'Смотрим, что внутри…';
     pv = Object.assign({}, pv, { busy: true, cur: f });
     const token = pv;
-    const fname = nameOfFile(f);
-    const raw = await pvUrl(f);
+    pvTok = token;
+    const fname = docNameFor(f);
+    /* Адрес, который уже лежит во вложении, ничего не стоит. Если его нет,
+       смотрим, не отдала ли служба сам файл вместе со сведениями о нём:
+       у ваших вложений это единственный путь — ссылок на них она не даёт. */
+    let raw = f.raw || f.url || f.preview || '';
+    let pre = null;
+    if (!raw) {
+      try { pre = await api.bytesOfDetail(f); } catch (e) { pre = null; }
+      if (pv !== token) return;
+    }
+    if (!raw && !pre) raw = await pvUrl(f);
+    if (pv !== token) return;
+    /* Документ с разметкой, страница или файл Word — показываем сами, не
+       дожидаясь разбора на помощнике. */
+    let shown = await readDocForm(fname, raw, token, '', pre);
+    if (pv !== token) return;
+    /* Первый путь не сложился — пробуем сам файл из сведений о нём. */
+    if (!shown && !pre) {
+      try { pre = await api.bytesOfDetail(f); } catch (e) { pre = null; }
+      if (pv !== token) return;
+      if (pre) shown = await readDocForm(fname, '', token, '', pre);
+      if (pv !== token) return;
+    }
+    /* Ни сведения, ни ссылка файла не дали — ищем документ в своём облаке по
+       имени: он там и лежит. Дальше он открывается как любой ваш файл — с
+       упрощённым видом из стилей документа и страницами «как в Word». */
+    if (!shown) {
+      const own = await api.findOwnFile(fname, (f && f.size) || 0);
+      if (pv !== token) return;
+      if (own && own.fs_id) {
+        const link = await api.downloadLink(own.fs_id);
+        if (pv !== token) return;
+        const via = link && link !== '#' ? api.blobUrl(link, fname, '', false) : '';
+        if (via) {
+          shown = await readDocForm(fname, via, token, '', null);
+          if (pv !== token) return;
+        }
+      }
+    }
+    if (shown) {
+      pv = Object.assign({}, pv, { busy: false });
+      return;
+    }
     if (pv !== token) return;
     let data = null;
     if (raw) {
@@ -3992,13 +4436,25 @@
       pvText = data.text || '';
       pvMore = data.next || null;
       pvSize = Number(data.size) || 0;
+      /* Если текст пришёл от помощника, размечаем его тем же правилом:
+         так разметка и код выглядят одинаково на любом пути. */
+      if (pvText && docKind(fname) !== 'text') formText(fname, pvText); else { pvHtml = ''; pvMode = ''; }
+      if (pvMore && pvHtml) { pvMore = null; }      /* разметить можно только целый текст */
       pvNote = pvText ? '' : 'Пустой файл.';
+      /* Документ Word так показывать не годится: если он дошёл только текстом,
+         оформление потеряно — говорим об этом прямо. */
+      if (pvText && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
     } else {
       /* Помощник не разобрал — читаем сами: так открываются тексты, код,
          таблицы и настройки, которые присылают в беседу. */
       const text = await localText(cands.length ? cands : [raw], fname);
       if (pv !== token) return;
-      if (text !== null) { pvText = text; pvNote = text ? '' : 'Пустой файл.'; }
+      if (text !== null) {
+        pvText = text;
+        if (docKind(fname) !== 'text') formText(fname, text);
+        pvNote = text ? '' : 'Пустой файл.';
+        if (text && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
+      }
       else pvNote = 'Онлайн-просмотр такого файла недоступен — скачайте его и откройте на устройстве.';
     }
     pv = Object.assign({}, pv, { busy: false });
@@ -4042,6 +4498,10 @@
      остаётся запасной. Свои собственные подпрыгивания прокрутки за жест
      человека не считаем, иначе порции побежали бы одна за другой. */
   function pvScroll() {
+    if (pvPageOn) {
+      const at = docxPageAt(pvPageBox, pvBody);
+      if (at >= 0 && at !== pvPage) pvPage = at;
+    }
     const el = pvBody;
     if (!el || !pvUser || Date.now() - pvUser > 1200) return;
     if (!pvMore || (pv && pv.moreBusy)) return;
@@ -4057,7 +4517,7 @@
     pvCaptured();
     pvHoldOn(80);
     keepPvView(() => { pv = Object.assign({}, pv, { moreBusy: true }); });
-    const fname = nameOfFile(f);
+    const fname = docNameFor(f);
     const raw = await pvUrl(f);
     if (!pv || pv.cur !== f) return;
     if (raw) {
@@ -4081,16 +4541,21 @@
     const f = pv.cur || pv.items[pv.index];
     const entry = (pvEntries.filter((x) => x.name === name)[0]) || {};
     pvTab = name;
-    if (!entry.text) { pvText = ''; return; }
+    if (!entry.text) { pvText = ''; pvHtml = ''; pvMode = ''; return; }
     const token = pv;
     pvText = 'Открываем…';
     const raw = await pvUrl(f);
     if (!raw || pv !== token) return;
     try {
+      /* Разметку и код внутри архива показываем так же, как отдельный файл:
+         читаем саму запись и размечаем её здесь же. */
+      if (await readDocForm(name, raw, token, name)) return;
+      if (pv !== token) return;
       const res = await fetch(api.pieceUrl(raw, nameOfFile(f), name), { credentials: 'same-origin' });
       const data = await res.json();
       if (pv !== token) return;
       pvText = (data && data.text) || 'Эту запись не покажем — её можно скачать.';
+      if (data && data.text && docKind(name) !== 'text') formText(name, pvText); else { pvHtml = ''; pvMode = ''; }
     } catch (e) {
       if (pv === token) pvText = 'Запись не открылась.';
     }
@@ -4115,7 +4580,10 @@
     else say('Сначала откройте файл — он появится в панели');
   }
   /* Закрываем панель, но последний файл помним: кнопка сверху вернёт его обратно. */
-  function closePreview() { pvOpen = false; pvWatchOff(); }
+  function closePreview() { pvOpen = false; pvWatchOff(); releaseDocImages(docUrls); docImgs = [];
+    dropWord();
+    pvBytes = null; pvPageEl = null;
+    pvPage = 0; badThumb = {}; }
 
   /* Имя в заголовке всегда берём от файла, который открыт сейчас:
      ничего не запоминаем между открытиями. */
@@ -4458,86 +4926,254 @@
   let markMsg = '';
   let myTotal = 0;         // сколько всего ваших сообщений в беседе
   let counting = false;
-  let countDone = false;   // подсчёт закончен — номера можно показывать
+  let countDone = false;   // беседа просмотрена до самого начала — числа верные
   let curDlg = null;       // открытая беседа (чтобы не искать её по списку)
+  /* Все свои сообщения беседы: те, что уже прочитаны на экране, ничем не
+     отличаются от остальных — они просто берутся тем же просмотром. */
+  let mineAll = [];
+  let mineScan = { chat: '', busy: false, done: false, pages: 0, note: '' };
+  let mineFilter = '';     // поиск по своим сообщениям
+  let mineJump = '';       // какое сообщение сейчас открываем
+  let mineHold = 0;        // короткое удержание вида на выбранном сообщении
+  let mineJumpNote = '';   // что говорим про открытие
 
   function firstLine(t) {
     const s = String(t || '').split('\n').filter((x) => x.trim())[0] || '';
     return s.length > 90 ? s.slice(0, 90) + '…' : s;
   }
 
-  /* Считаем все свои сообщения в беседе. Служба отдаёт по 50 сообщений
-     на страницу, поэтому забираем страницы пачками по несколько сразу:
-     даже очень длинная беседа считается за считанные секунды. */
-  async function countMine(d) {
+  /* Просмотр беседы. Служба отдаёт переписку страницами по 50 записей.
+     Читаем сразу несколько страниц в ряд (те, что нужны, лежат независимо
+     друг от друга) — так даже очень длинная беседа просматривается за
+     считанные секунды. Тяжёлые файлы ответов при просмотре не читаем: они
+     нужны только для показа, а весят заметно. Заодно собираем список своих
+     сообщений: текст, время и место в беседе — по ним потом можно дойти до
+     нужного вопроса. */
+  const SCAN_PAGE = 50;
+  const SCAN_BATCH = 6;
+  const SCAN_MAX = 240;      // потолок просмотра: 12000 записей
+
+  async function scanMine(d, force) {
     if (demo || !d || !d.chatId) { countDone = true; return; }
+    /* Одну и ту же беседу просматриваем один раз: повторный просмотр — только
+       по явной просьбе. Иначе каждый пересбор показа запускал бы его снова. */
+    if (!force && mineScan.chat === d.chatId) return;
     if (counting || !d.loaded) return;
     if (currentId !== d.id) return;
-    if ((d.countTries || 0) >= 3) return;    /* три попытки — и оставляем как есть */
-    const COUNT_PAGE = 50;
-    const COUNT_BATCH = 4;
-    const COUNT_MAX = 24;
     const token = d.id;
     counting = true;
-    d.countTries = (d.countTries || 0) + 1;
-    const seen = {};
-    const take = (list) => {
-      let n = 0;
-      (list || []).forEach((m, i) => {
-        if (!m || m.role !== 'user' || !String(m.text || '').trim()) return;
-        const k = m.messageId ? 'i' + m.messageId : 't' + String(m.text).slice(0, 40) + ':' + i;
-        if (seen[k]) return;
-        seen[k] = 1;
-        n++;
-      });
-      return n;
-    };
-    let sum = take(messages);
-    /* Счёт ведём до текущего времени: с прежней отметкой (из открытия) самые
-       последние сообщения в счёт не попадали. */
-    const countAt = Date.now();
+    mineScan = { chat: d.chatId, busy: true, done: false, pages: 0, note: '' };
+    /* Отсчёт — тот же, что у свежей порции: страницы идут строго друг за
+       другом, поэтому ничего не пропускается и не повторяется. */
+    const from = histCreate || Date.now();
+    const seen = Object.create(null);
+    const found = [];          // от свежих к старым
     let page = 1;
     let pages = 0;
     let ended = false;
-    let failed = false;
+    let note = '';
     try {
-      while (!ended && !failed && pages < COUNT_MAX && currentId === token) {
-        if (currentId !== token) { counting = false; return; }
+      while (!ended && page <= SCAN_MAX && currentId === token) {
         const nums = [];
-        for (let k = 0; k < COUNT_BATCH && pages + k < COUNT_MAX; k++) nums.push(page + k);
-        const got = await Promise.all(nums.map((p) => readPage(d.chatId, p, COUNT_PAGE, countAt).catch(() => null)));
-        if (currentId !== token) { counting = false; return; }
-        if (got.some((r) => !r)) { failed = true; break; }
-        got.forEach((r) => {
+        for (let k = 0; k < SCAN_BATCH && page + k <= SCAN_MAX; k++) nums.push(page + k);
+        const got = await Promise.all(nums.map((p) => readPage(d.chatId, p, SCAN_PAGE, from).catch(() => null)));
+        if (currentId !== token) { counting = false; mineScan = Object.assign({}, mineScan, { busy: false }); return; }
+        if (got.some((r) => !r)) { note = 'часть страниц не пришла — часть списка может быть не видна'; break; }
+        got.forEach((r, gi) => {
           const list = r.list || [];
-          pages++;
-          sum += take(list);
+          /* Внутри страницы записи идут от старых к новым, а страницы — от
+             свежих к старым. Поэтому свои сообщения берём с конца списка. */
+          for (let i = list.length - 1; i >= 0; i--) {
+            const m = list[i];
+            if (!m || m.role !== 'user' || !String(m.text || '').trim()) continue;
+            const key = m.messageId ? 'i' + m.messageId : 't' + String(m.text).slice(0, 60) + '@' + m.created;
+            if (seen[key]) continue;
+            seen[key] = 1;
+            found.push({
+              key: key, mid: m.messageId || '', uiId: '',
+              text: String(m.text), ctime: Number(m.created || 0),
+              page: nums[gi], idx: i
+            });
+          }
           if (!list.length || !r.hasMore) ended = true;
         });
-        page += COUNT_BATCH;
-        /* Дальше идём с короткой паузой: не заваливаем службу запросами и не
-           грузим беседу всей очередью сразу. */
-        if (!ended) await new Promise((r) => setTimeout(r, 250));
+        pages = nums[nums.length - 1];
+        mineScan = Object.assign({}, mineScan, { pages: pages });
+        page += SCAN_BATCH;
+        /* Короткая пауза между пачками: не заваливаем службу и не отбираем
+           время у самих ответов. */
+        if (!ended) await new Promise((r) => setTimeout(r, 180));
       }
-    } catch (e) {
-      counting = false;
-      return;
-    }
+    } catch (e) { note = 'связь подвела — часть списка может быть не видна'; }
     counting = false;
-    if (currentId !== token) return;
-    /* Либо не дошли до конца беседы, либо не отдалась какая-то страница:
-       номера не показываем, чтобы они не оказались неверными. */
-    if (!ended) {
-      if (!failed && pages >= COUNT_MAX) d.countTries = 3;
-      return;
-    }
-    myTotal = sum;
-    countDone = true;
+    if (currentId !== token) { mineScan = Object.assign({}, mineScan, { busy: false }); return; }
+    mineAll = found;
+    myTotal = found.length;
+    countDone = ended;
+    mineScan = { chat: d.chatId, busy: false, done: ended, pages: pages, note: note };
   }
 
-  function refreshCount() {
+  function resetMine(keepFilter) {
+    mineAll = [];
+    mineScan = { chat: '', busy: false, done: false, pages: 0, note: '' };
+    myTotal = 0;
+    counting = false;
+    countDone = false;
+    mineJump = '';
+    mineJumpNote = '';
+    if (!keepFilter) mineFilter = '';
+  }
+
+  function refreshCount(force) {
     const d = curDlg || dialogs.filter((x) => x.id === currentId)[0];
-    if (d) countMine(d);
+    if (d) scanMine(d, force);
+  }
+
+  /* ---------- переход к своему сообщению ---------- */
+
+  /* Уже стоит ли это сообщение в ленте (и где именно). У своих сообщений
+     со службы есть свой номер, по нему и ищем. */
+  function mineOnScreen(it) {
+    if (!it || !logEl) return null;
+    const a = it.mid ? '.msg[data-mid="' + String((messages.filter((m) => m.messageId === it.mid)[0] || {}).id || '~') + '"]' : '';
+    if (a) {
+      const el = logEl.querySelector(a);
+      if (el) return el;
+    }
+    if (it.uiId) {
+      const el = logEl.querySelector('.msg[data-mid="' + String(it.uiId).replace(/"/g, '') + '"]');
+      if (el) return el;
+    }
+    return null;
+  }
+
+  /* Нажатие на своё сообщение в списке: если оно уже открыто — ведём к нему;
+     если оно старше показанного — сперва догружаем беседу до него. */
+  async function mineOpen(it) {
+    if (!it || mineJump) return;
+    const d = curDlg || dialogs.filter((x) => x.id === currentId)[0];
+    if (!d) return;
+    let el = mineOnScreen(it);
+    if (!el) {
+      mineJump = it.key;
+      mineJumpNote = 'Открываю беседу до этого сообщения…';
+      try { await mineLoadTo(d, it); } catch (e) { mineJumpNote = 'Не получилось открыть это место беседы.'; }
+      el = mineOnScreen(it);
+    }
+    if (!el) {
+      if (!mineJumpNote || mineJumpNote === 'Открываю беседу до этого сообщения…') mineJumpNote = 'Это сообщение не нашлось в беседе.';
+      mineJump = '';
+      return;
+    }
+    mineJumpNote = '';
+    mineJump = '';
+    stickBottom = false;
+    markMsg = el.getAttribute('data-mid') || '';
+    /* Ведём человека к выбранному сообщению и коротко придерживаем вид на нём:
+       лента после большой вставки ещё дорисовывается, и её собственное
+       удержание низа иначе утаскивало бы вид обратно вниз. Как только человек
+       сам берётся за прокрутку — отпускаем. */
+    const mineGo = (smooth) => {
+      try { el.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' }); } catch (e) { /* уже открыто */ }
+    };
+    mineGo(true);
+    if (mineHold) clearInterval(mineHold);
+    const t0 = Date.now();
+    mineHold = setInterval(() => {
+      if (currentId !== d.id || Date.now() - t0 > 5000) { clearInterval(mineHold); mineHold = 0; return; }
+      stickBottom = false;
+      const box = el.getBoundingClientRect();
+      if (box.bottom < 60 || box.top > (window.innerHeight - 60)) mineGo(false);
+    }, 250);
+  }
+
+  /* Догрузка беседы до выбранного сообщения. Нужные страницы читаем все
+     сразу, одновременно, и только когда пришли и разобраны все записи, —
+     вместе с ответами на них, — вставляем их в ленту одной пачкой и ведём
+     человека к выбранному сообщению. Пока идёт загрузка, в ленте не меняется
+     ничего, поэтому никуда не «бросает»; после вставки догружать уже нечего. */
+  async function mineLoadTo(d, it) {
+    if (demo || !d || !d.chatId) return;
+    let guard = 0;
+    while (histBusy && guard++ < 200) await new Promise((r) => setTimeout(r, 120));
+    if (currentId !== d.id) return;
+    const need = Math.max(1, Number(it.page) || 1);
+    histBusy = true;
+    histPrefetch = null;
+    stickBottom = false;
+    const anchorId = topVisibleId() || (messages.length ? messages[0].id : '');
+    try {
+      /* Все нужные страницы — разом, одной волной. */
+      const nums = [];
+      for (let p = 1; p <= need; p++) nums.push(p);
+      const got = new Array(nums.length).fill(null);
+      let left = nums.length;
+      mineJumpNote = 'Догружаю беседу: 0%';
+      await Promise.all(nums.map(async (p, k) => {
+        /* Страницу пробуем несколько раз: когда запросов много разом, служба
+           иногда обрывает ответ, а неполная лента не годится. */
+        for (let tryN = 0; tryN < 3 && currentId === d.id; tryN++) {
+          try {
+            const r = await readPage(d.chatId, p, SCAN_PAGE, histCreate);
+            if (r) { got[k] = r; break; }
+          } catch (e) { /* попробуем ещё раз */ }
+          await new Promise((res) => setTimeout(res, 250));
+        }
+        left--;
+        mineJumpNote = 'Догружаю беседу: ' + Math.round(((nums.length - left) / nums.length) * 100) + '%';
+      }));
+      if (currentId !== d.id) return;
+      if (got.some((r) => !r)) { mineJumpNote = 'Служба не отдала часть старой переписки.'; return; }
+      /* В одной пачке страницы кладём от старых к новым — как идёт лента. */
+      const part = [];
+      for (let i = got.length - 1; i >= 0; i--) {
+        toUi(got[i].list || [], messages).forEach((x) => part.push(x));
+      }
+      const deepest = got[got.length - 1];
+      histPage = Math.max(histPage, Math.ceil((nums[nums.length - 1] * SCAN_PAGE) / HIST_SIZE));
+      histHasMore = !!(deepest && deepest.hasMore);
+      const older = dropKnown(part);
+      if (older.length) {
+        /* Ответы читаем целиком ДО вставки: строка появляется уже готовой —
+           ни точек, ни подписей, ни догрузки после перехода. */
+        const onStep = (k, all) => { mineJumpNote = 'Читаю ответы: ' + k + ' из ' + all; };
+        await fillListWhole(older, onStep);
+        if (currentId !== d.id) return;
+        /* Что не открылось с первого раза — пробуем ещё раз, чтобы к моменту
+           перехода ничего не оставалось недогруженным. */
+        const rest = older.filter((x) => x.role === 'ai' && x.asset && !x.enriched);
+        if (rest.length) await fillListWhole(rest, onStep);
+        if (currentId !== d.id) return;
+        await pasteOlder(d, older, anchorId);
+      }
+    } finally {
+      histBusy = false;
+      if (mineJumpNote && mineJumpNote.indexOf('Догружаю беседу') === 0) mineJumpNote = '';
+    }
+  }
+
+  /* Строка, которая сейчас перед глазами: за неё держим место чтения, пока
+     беседа догружается. */
+  function topVisibleId() {
+    if (!logEl) return '';
+    const box = logEl.getBoundingClientRect();
+    const list = logEl.querySelectorAll('.msg[data-mid]');
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i].getBoundingClientRect();
+      if (r.bottom > box.top + 2) return list[i].getAttribute('data-mid') || '';
+    }
+    return '';
+  }
+
+  /* Строки подставляем и держим место чтения — то же, что при обычной порции. */
+  async function pasteOlder(d, older, anchorId) {
+    const fix = captureAnchor(anchorId || '');
+    messages = older.concat(messages);
+    await tick();
+    if (fix) fix();
+    requestAnimationFrame(() => { if (fix) fix(); });
+    storeMsgs(d, messages);
+    memNote('беседа до места');
   }
 
   /* Вернулись на страницу — сразу заглядываем за недополученным ответом. */
@@ -4601,13 +5237,35 @@
   $: leftChars = 2000 - input.length;
   $: ordered = dialogs.slice().sort((a, b) => (b.at || 0) - (a.at || 0));
 
-  /* Нумеруем свои сообщения с конца: самый свежий — последний номер.
-     Когда подгружаются старые, номера уже показанных не меняются. */
+  /* Свои сообщения нумеруем от начала беседы: самое давнее — первое.
+     Номера показываем только тогда, когда беседа просмотрена до самого
+     начала: иначе они оказались бы неверными. */
   $: mine = messages.filter((m) => m.role === 'user' && String(m.text || '').trim());
   $: base = Math.max(myTotal, mine.length);
-  /* Пока общее число не известно точно, номера не показываем:
-     тогда они не «подпрыгнут», когда подсчёт закончится. */
-  $: numbered = mine.map((m, i) => ({ m: m, num: countDone ? base - (mine.length - 1 - i) : 0 }));
+  $: mineList = mineAll.map((it, k) => ({
+    key: it.key,
+    mid: it.mid,
+    uiId: it.uiId || '',
+    text: it.text,
+    ctime: it.ctime,
+    page: it.page,
+    num: (countDone && mineAll.length) ? mineAll.length - k : 0
+  })).reverse();          /* от давних к свежим: так номера идут по порядку */
+  $: mineShown = mineFilter.trim()
+    ? mineList.filter((x) => x.text.toLowerCase().indexOf(mineFilter.trim().toLowerCase()) >= 0)
+    : mineList;
+  /* Что из списка уже стоит в ленте: по этому видно, куда ведёт нажатие. */
+  $: onScreenMid = (() => {
+    const s = Object.create(null);
+    messages.forEach((m) => { if (m.messageId) s[m.messageId] = 1; });
+    mine.filter((m) => !m.messageId).forEach((m) => { s['u' + m.id] = 1; });
+    return s;
+  })();
+  function inChat(it) {
+    if (!it) return false;
+    if (it.mid) return !!onScreenMid[it.mid];
+    return !!onScreenMid['u' + it.uiId];
+  }
 
   /* Список бесед показываем в левой панели приложения. */
   function lineOf(d) {
@@ -4638,33 +5296,30 @@
       },
       toggle: () => {
         msgOpen = !msgOpen;
-        /* Панель открыли вручную — если в прошлый раз подсчёт не удался,
+        /* Панель открыли вручную — если в прошлый раз просмотр не удался,
            даём ему ещё попытку. */
-        if (msgOpen) {
-          const dd = curDlg || dialogs.filter((x) => x.id === currentId)[0];
-          if (dd) dd.countTries = 0;
-        }
+        if (msgOpen) refreshCount(true);
       },
       hide: () => { msgOpen = false; }
     });
   }
   $: publishNav(ordered, currentId, msgOpen, base, countDone, busy, finishTimer);
 
-  /* После открытия беседы считаем все свои сообщения — заново при каждом
-     открытии, не мешая чтению ответов. */
-  /* Подсчёт начинаем, только когда ответы уже показаны: иначе он отбирает
+  /* После открытия беседы просматриваем её — один раз, не мешая чтению
+     ответов. */
+  /* Просмотр начинаем, только когда ответы уже показаны: иначе он отбирает
      время у самих сообщений, и всё грузится заметно медленнее. */
   let countTimer = 0;
   function queueCount() {
-    if (countTimer || countDone || counting) return;
+    if (countTimer || countDone || counting || mineScan.chat) return;
     countTimer = setTimeout(() => {
       countTimer = 0;
       if (!currentId) return;
       refreshCount();
     }, 600);
   }
-  /* Число своих сообщений считаем при каждом открытии беседы: переключились
-     на беседу — число посчитано заново. Никакого переноса прошлого числа. */
+  /* Список своих сообщений собираем при каждом открытии беседы: переключились
+     на беседу — список собран заново. Ничего из прошлой беседы не переносим. */
   $: if (currentId && !histBusy && !countDone && messages.length) queueCount();
 
   /* Вид списка файлов ответа: «без повторов» (обычный) или «как в
@@ -4708,7 +5363,16 @@
   /* Виды, у которых есть страницы и читаемый текст. */
   const DOC_KINDS = { docx: 1, doc: 1, pdf: 1, md: 1, txt: 1, rtf: 1, odt: 1, ppt: 1, pptx: 1, xls: 1, xlsx: 1, csv: 1, wps: 1, html: 1, json: 1 };
   function isDoc(f) { return !!DOC_KINDS[String(labelOf(f)).toLowerCase()]; }
-  function pagesOf(f) { return isDoc(f) ? Number((f && f.pages) || 0) : 0; }
+  /* Число страниц документа Word служба отдаёт неверно (у многостраничных
+     файлов пишет одну), поэтому для них показываем только то, что собрали
+     сами при открытии. */
+  const WORD_KINDS = { docx: 1, doc: 1, odt: 1, rtf: 1 };
+  function pagesOf(f) {
+    if (!isDoc(f)) return 0;
+    const kind = String(labelOf(f)).toLowerCase();
+    if (WORD_KINDS[kind]) return Number((f && f.ourPages) || 0);
+    return Number((f && f.pages) || 0);
+  }
 
   /* Строка подробностей под именем файла: вид · размер · число страниц, дальше
      дата службы (в виде «как в оригинале»), время правки и отметка публикации. */
@@ -4757,22 +5421,63 @@
      страниц и как они выглядят. */
   function pvCur() { return pv ? (pv.cur || pv.items[pv.index]) : null; }
   function pvThumbs() { const f = pvCur(); return (f && f.pageThumbs) || []; }
+  /* Список страниц нашей сборки: по ним и листаем документ. Много не
+     показываем — длинную ленту листать бессмысленно. */
+  function docxThumbs() {
+    const n = Math.min(pvPageCount, 300);
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(i);
+    return out;
+  }
+  /* Переход к странице: она встаёт сверху окна. */
+  async function gotoDocxPage(n) {
+    if (!pvPageOn) {
+      await switchDocxView();
+      if (!pvPageOn) return;
+    }
+    pvPage = n;
+    showDocxPage(pvPageBox, n, pvBody);
+  }
   /* Что показываем крупно: выбранную страницу или снимок, который дала служба. */
   function pvPageSrc() {
     const t = pvThumbs();
     return (t.length && t[pvPage]) ? t[pvPage] : (pv ? pv.link : '');
   }
 
+  /* Файлы ответа показываем двумя выдачами: сверху — то, что ответ правда
+     приложил к беседе, ниже — служебные выгрузки агента (служба помечает их
+     словом «intermediate»). В режиме «как в оригинале» повторяем ровно то,
+     что перечислила служба. */
+  const NO_FILES = { main: [], service: [] };
   function viewBlocks(m) {
-    if (!m) return [];
+    if (!m) return NO_FILES;
     const own = m.blocks || [];
     const atts = m.attachments || [];
     const hit = fileViews.get(m);
     if (hit && hit.own === own && hit.atts === atts && hit.orig === origFiles) return hit.res;
     const list = origFiles ? originalsOf(own, atts) : withoutCopies(own);
-    const res = mergeFiles(list);
+    const res = splitAttachments(list, !origFiles);
     fileViews.set(m, { own: own, atts: atts, orig: origFiles, res: res });
     return res;
+  }
+
+  /* Список служебных выгрузок по умолчанию свёрнут — всегда, сколько бы
+     строк в нём ни было. Состояние держим по опознавательному номеру ответа,
+     а саму подпись читаем напрямую из него: только так перерисовка замечает
+     нажатие. */
+  let svcShow = {};
+  function svcKey(m) {
+    if (!m) return '';
+    return String(m.messageId || m.id || '');
+  }
+  function svcOpenNow(m) {
+    const k = svcKey(m);
+    return !!(k && svcShow[k] === true);
+  }
+  function toggleSvc(m) {
+    const k = svcKey(m);
+    if (!k) return;
+    svcShow = Object.assign({}, svcShow, { [k]: !svcOpenNow(m) });
   }
 
 </script>
@@ -4782,18 +5487,38 @@
 <div class="ai-wrap">
   <aside class="msg-side" class:open={msgOpen}>
     <div class="msg-side-head">
-      <span>Мои сообщения{myTotal ? ' (' + base + ')' : (counting ? ' — считаю…' : '')}</span>
+      <span>Мои сообщения{myTotal ? ' (' + base + ')' : (counting ? ' — смотрю…' : '')}</span>
       <button class="mini-btn" title="Скрыть" on:click={() => (msgOpen = false)}>✕</button>
     </div>
+    {#if counting}
+      <div class="mini msg-status">Просматриваю беседу…{#if mineScan.pages} просмотрено записей: {mineScan.pages * 50}{/if}</div>
+    {:else if !countDone}
+      <div class="mini msg-status">{mineScan.note || 'Список может быть неполным.'}
+        <button class="link-btn" on:click={() => refreshCount(true)}>досмотреть</button>
+      </div>
+    {/if}
+    {#if mineJumpNote}
+      <div class="mini msg-status jump">{mineJumpNote}</div>
+    {/if}
+    {#if mineList.length}
+      <div class="msg-find">
+        <input placeholder="Найти свой вопрос…" bind:value={mineFilter} aria-label="Поиск по своим сообщениям" />
+      </div>
+    {/if}
     <div class="msg-list">
-      {#each numbered as { m, num } (m.id)}
-        <div class="msg-item" class:on={m.id === markMsg} role="button" tabindex="0"
-             on:click={() => jumpTo(m.id)} on:keydown={(e) => (e.key === 'Enter' ? jumpTo(m.id) : null)}>
-          <span class="msg-num">{num || ''}</span>
-          <span class="msg-line">{firstLine(m.text)}</span>
+      {#each mineShown as it (it.key)}
+        <div class="msg-item" class:on={it.mid && it.mid === markMsg} class:busy={mineJump === it.key}
+             role="button" tabindex="0" title={inChat(it) ? 'Это сообщение уже открыто — перейти к нему' : 'Догрузить беседу до этого сообщения и перейти'}
+             on:click={() => mineOpen(it)} on:keydown={(e) => (e.key === 'Enter' ? mineOpen(it) : null)}>
+          <span class="msg-num">{it.num || ''}</span>
+          <span class="msg-line">{firstLine(it.text)}</span>
+          <span class="msg-where" class:here={inChat(it)}>{inChat(it) ? '•' : '↓'}</span>
         </div>
       {/each}
-      {#if !messages.filter((m) => m.role === 'user' && String(m.text || '').trim()).length}
+      {#if mineFilter.trim() && !mineShown.length}
+        <div class="ai-empty">Ничего не нашлось.</div>
+      {/if}
+      {#if !mineList.length && !counting}
         <div class="ai-empty">Здесь появятся ваши вопросы.</div>
       {/if}
     </div>
@@ -4830,13 +5555,11 @@
         <button class="chip" title="Как показывать файлы ответа: без повторов или ровно как перечисляет служба" on:click={toggleFileView}>
           Файлы: {origFiles ? 'как в оригинале' : 'без повторов'}
         </button>
-        {#if busy}<button class="chip" on:click={stop}>Остановить</button>{/if}
         {#if pv && !pvOpen}
           <button class="icon-btn" title="Показать просмотр" on:click={showPreview}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10 3.5 5.5 8l4.5 4.5" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </button>
         {/if}
-        <button class="chip" on:click={newChat}>Новый диалог</button>
       </div>
     </div>
 
@@ -5062,8 +5785,6 @@
                           <div class="file-main">
                             <div class="file-title">{a.title}</div>
                             <div class="file-sub">{fileSub(a)}</div>
-                            {#if docTextOn(a)}<button class="link-btn" on:click={() => toggleDocText(a)}>{openDoc[a.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
-                            {#if docTextOn(a) && openDoc[a.doc_id]}<div class="doc-text">{docWait(a) ? 'Читаю документ…' : (a.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                           </div>
                         </div>
                         <div class="file-acts">
@@ -5093,8 +5814,6 @@
                           <div class="file-main">
                             <div class="file-title">{f.title || 'Файл'}</div>
                             <div class="file-sub">{fileSub(f)}</div>
-                            {#if docTextOn(f)}<button class="link-btn" on:click={() => toggleDocText(f)}>{openDoc[f.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
-                            {#if docTextOn(f) && openDoc[f.doc_id]}<div class="doc-text">{docWait(f) ? 'Читаю документ…' : (f.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                           </div>
                         </div>
                         <div class="file-acts">
@@ -5115,12 +5834,13 @@
                 {#if (m.status === 'loading' || m.status === 'waiting') && !String(m.text || '').trim() && !(m.steps && m.steps.active) && !liveSteps(m)}<div class="dots"><span></span><span></span><span></span></div>{/if}
                 {#if m.status === 'waiting' && m.note && !String(m.text || '').trim()}<div class="mini">{m.note}</div>{/if}
                 {#if m.status === 'failed' && !String(m.text || '').trim()}<div class="mini bad">{m.note || 'Ответ не получился'}</div>{/if}
-                {#if m.status === 'done' && m.note}<div class="mini">{m.note}</div>{/if}
-                {#if m.status === 'gone' && !String(m.text || '').trim()}<div class="mini">{m.note || 'Ответ не сохранился в беседе'}</div>{/if}
+                {#if m.status === 'done' && noteFor(m)}<div class="mini">{noteFor(m)}</div>{/if}
+                {#if m.status === 'gone' && !String(m.text || '').trim() && noteFor(m)}<div class="mini">{noteFor(m)}</div>{/if}
                 {#if m.status === 'stopped'}<div class="mini">Остановлено вами</div>{/if}
                 {#if m.role === 'ai' && m.blocks && m.blocks.length}
+                  {@const vw = viewBlocks(m)}
                   <div class="block-file">
-                    {#each viewBlocks(m) as b}
+                    {#each vw.main as b}
                       {#if b.media === 'video'}
                         <div class="video-list">
                           {#each (b.files || []) as f, vi}
@@ -5131,8 +5851,6 @@
                                   <div class="file-main">
                                     <div class="file-title">{f.filename || 'Видео'}</div>
                                     <div class="file-sub">{fileSub(f)}</div>
-                            {#if docTextOn(f)}<button class="link-btn" on:click={() => toggleDocText(f)}>{openDoc[f.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
-                            {#if docTextOn(f) && openDoc[f.doc_id]}<div class="doc-text">{docWait(f) ? 'Читаю документ…' : (f.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                                   </div>
                                 </div>
                                 <div class="file-acts">
@@ -5181,8 +5899,6 @@
                                   <div class="file-main">
                                     <div class="file-title">{f.filename || 'Запись'}</div>
                                     <div class="file-sub">{fileSub(f)}</div>
-                            {#if docTextOn(f)}<button class="link-btn" on:click={() => toggleDocText(f)}>{openDoc[f.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
-                            {#if docTextOn(f) && openDoc[f.doc_id]}<div class="doc-text">{docWait(f) ? 'Читаю документ…' : (f.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                                   </div>
                                 </div>
                                 <div class="file-acts">
@@ -5210,8 +5926,6 @@
                                 <div class="file-main">
                                   <div class="file-title">{f.filename || 'Файл'}</div>
                                   <div class="file-sub">{fileSub(f)}</div>
-                                  {#if docTextOn(f)}<button class="link-btn" on:click={() => toggleDocText(f)}>{openDoc[f.doc_id] ? 'Скрыть текст' : 'Показать текст'}</button>{/if}
-                                  {#if docTextOn(f) && openDoc[f.doc_id]}<div class="doc-text">{docWait(f) ? 'Читаю документ…' : (f.docText || 'Служба не отдала текст этого документа — его можно открыть или скачать кнопками в строке')}</div>{/if}
                                 </div>
                               </div>
                               <div class="file-acts">
@@ -5231,6 +5945,39 @@
                       {/if}
                     {/each}
                   </div>
+                  {#if vw.service.length}
+                    {@const svcShown = svcShow[svcKey(m)] === true}
+                    <div class="svc-file">
+                      <button class="svc-cap" on:click={() => toggleSvc(m)} title="Служебные выгрузки агента: к этому ответу они не приложены, поэтому показаны отдельным списком ниже. Нажмите, чтобы свернуть или раскрыть.">
+                        Служебные выгрузки ({vw.service.length})
+                        <span class="svc-more" class:rot={svcShown}>▾</span>
+                      </button>
+                      {#if svcShown}
+                      {#each vw.service as f, si (String(f.doc_id || f.url || f.filename || f.title || '') + '|' + si)}
+                        <div class="file-row">
+                          <div class="file-info">
+                            <span class="file-ext">{extOf(f).toUpperCase().slice(0, 4)}</span>
+                            <div class="file-main">
+                              <div class="file-title">{f.filename || f.title || 'Файл'}</div>
+                              <div class="file-sub">{fileSub(f)}</div>
+                            </div>
+                          </div>
+                          <div class="file-acts">
+                            <button class="icon-btn" title="Открыть" on:click={() => openPreview('file', [f], 0, { queryId: m.queryId })}>
+                              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1.4 8s2.5-4.2 6.6-4.2S14.6 8 14.6 8s-2.5 4.2-6.6 4.2S1.4 8 1.4 8Z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"></path><circle cx="8" cy="8" r="1.8" stroke="#fff" stroke-width="1.2"></circle></svg>
+                            </button>
+                            <button class="icon-btn" title="Скачать" on:click={() => grab(f, m)}>
+                              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                            </button>
+                            <button class="icon-btn" title="Поделиться" on:click={() => share(f)}>
+                              <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
+                            </button>
+                          </div>
+                        </div>
+                      {/each}
+                      {/if}
+                    </div>
+                  {/if}
                 {/if}
               </div>
               <div class="acts">
@@ -5372,9 +6119,19 @@
     <aside class="pv" class:open={pvOpen} aria-label="Просмотр вложения">
       <div class="pv-bar">
         <span class="pv-name" title={pvName()}>{pvName()}</span>
-        {#if pvCur() && pvCur().pages}<span class="pv-pages">{pvCur().pages} {pvCur().pages === 1 ? 'страница' : 'стр.'}</span>{/if}
+        {#if pvMode === 'docx'}
+          {#if pvPageCount}<span class="pv-pages">{pvPageCount} {pvPageCount === 1 ? 'страница' : 'стр.'}</span>{/if}
+        {:else if pvCur() && pvCur().pages}<span class="pv-pages">{pvCur().pages} {pvCur().pages === 1 ? 'страница' : 'стр.'}</span>{/if}
         {#if pv.items.length > 1}<span class="pv-count">{pv.index + 1} / {pv.items.length}</span>{/if}
         <span class="pv-tools">
+          {#if pvHtml && pvMode === 'md'}
+            <button class="chip small" title="Показать документ с разметкой или его исходный текст"
+                    on:click={() => (pvFull = !pvFull)}>{pvFull ? 'С разметкой' : 'Исходник'}</button>
+          {/if}
+          {#if pvBytes && pvMode === 'docx'}
+            <button class="chip small" title="Показать документ разметкой или страницами — как он свёрстан в файле"
+                    on:click={switchDocxView}>{pvPageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
+          {/if}
           <button class="icon-btn" title="Скачать" on:click={pvDownload}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </button>
@@ -5404,9 +6161,38 @@
                 </button>
               </div>
             {/each}
-            {#if pvText}<pre class="code-view">{pvText}</pre>{/if}
-          {:else if pvText}
-            <pre class="code-view">{pvText}</pre>
+            {#if pvMode === 'docx' && pvBytes}
+              {#if pvPageOn}
+                <div class="docx-page" bind:this={pvPageEl}></div>
+              {:else if pvHtml}
+                <div class="doc-view" class:docx bind:this={pvDocEl}>{@html pvHtml}</div>
+              {/if}
+            {:else if pvText || pvHtml}
+              {#if pvHtml && !pvFull}
+                <div class="doc-view" bind:this={pvDocEl}>{@html pvHtml}</div>
+              {:else}
+                <pre class="code-view">{pvText}</pre>
+              {/if}
+            {/if}
+          {:else if pvMode === 'docx' && pvBytes}
+            {#if pvPageOn}
+              <div class="docx-page" bind:this={pvPageEl}></div>
+            {:else}
+              <div class="doc-view" class:docx={pvMode === 'docx'} bind:this={pvDocEl}>{@html pvHtml}</div>
+              {#if pvNote}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
+              {#if pvPageReady && pvPageCount}
+                <div class="mini" style="margin:0 10px 10px">Страницы готовы: открыть их можно кнопкой «Как в Word» вверху.</div>
+              {/if}
+            {/if}
+          {:else if pvHtml || pvText}
+            {#if pvMode === 'html' && !pvFull}
+              <iframe class="doc-frame" sandbox="" srcdoc={pvHtml} title={pvName()}></iframe>
+            {:else if pvHtml && !pvFull}
+              <div class="doc-view" class:docx={pvMode === 'docx'} bind:this={pvDocEl}>{@html pvHtml}</div>
+            {:else}
+              <pre class="code-view">{pvText || pvHtml}</pre>
+            {/if}
+            {#if pvNote}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
             {#if pvMore}
               <div class="mini" style="margin:8px 10px 4px">
                 Прогружено {sizeText(pvMore)}{#if pvSize} из {sizeText(pvSize)}{/if}{#if pv.moreBusy} · догружаем…{:else} · дальше подгрузится само при прокрутке вниз{/if}
@@ -5415,7 +6201,7 @@
                 {pv.moreBusy ? 'Догружаем…' : 'Показать продолжение'}
               </button>
             {:else if pvSize}
-              <div class="mini" style="margin:8px 10px 10px">Показан весь файл: {sizeText(pvSize)} · конец файла</div>
+              <div class="mini" style="margin:8px 10px 10px">Показан весь файл: {sizeText(pvSize)}{#if pvPageNote}{' · '}{pvPageNote}{/if}{' · '}конец файла</div>
             {/if}
           {:else if pvNote}
             <div class="pv-note">{pvNote}</div>
@@ -5434,11 +6220,25 @@
           <img class="pv-media" src={pvPageSrc()} alt={pvName()} on:error={pvMediaError} />
         {/if}
       </div>
-      {#if pvThumbs().length}
+      {#if pvMode === 'docx' && pvPageReady && pvPageCount > 1}
+        <div class="pv-thumbs">
+          {#each docxThumbs() as ti}
+            <button class="pv-thumb page" class:on={pvPageOn && ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => gotoDocxPage(ti)}>
+              <span class="pv-thumb-mini" data-pg={ti}></span>
+              <span class="pv-pg-num">{ti + 1}</span>
+            </button>
+          {/each}
+        </div>
+      {:else if pvThumbs().length}
         <div class="pv-thumbs">
           {#each pvThumbs() as t, ti}
             <button class="pv-thumb" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => (pvPage = ti)}>
-              <img src={api.toLocal(t)} alt={'Страница ' + (ti + 1)} loading="lazy" />
+              {#if badThumb[ti]}
+                <span class="pv-thumb-pg">{ti + 1}</span>
+              {:else}
+                <img src={api.toLocal(t)} alt={'Страница ' + (ti + 1)} loading="lazy"
+                     on:error={() => (badThumb = Object.assign({}, badThumb, { [ti]: 1 }))} />
+              {/if}
             </button>
           {/each}
         </div>
