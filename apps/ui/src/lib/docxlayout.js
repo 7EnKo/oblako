@@ -407,8 +407,20 @@ export async function docxLayoutPlan(bytes) {
     header = await hfPart(zip, rel, doc, 'header');
     footer = await hfPart(zip, rel, doc, 'footer');
   } catch (e) { header = ''; footer = ''; }
+  /* Поля страницы: по ним видно, на каком расстоянии от края стоит шапка
+     и где начинается сам текст — тот же отступ повторяем в упрощённом виде. */
+  let margins = null;
+  try {
+    const pm = first(doc.getElementsByTagNameNS(WNS, 'sectPr')[0], 'pgMar');
+    if (pm) {
+      margins = {
+        top: px(attr(pm, 'top')), header: px(attr(pm, 'header')),
+        bottom: px(attr(pm, 'bottom')), footer: px(attr(pm, 'footer'))
+      };
+    }
+  } catch (e) { margins = null; }
   if (!units.length && !ctx.math && !ctx.shape && !ctx.chart && !header && !footer) return null;
-  return { units: units, dropped: ctx, header: header, footer: footer };
+  return { units: units, dropped: ctx, header: header, footer: footer, margins: margins };
 }
 
 /* Есть ли в документе правки рецензента: вставки, удаления, перемещения.

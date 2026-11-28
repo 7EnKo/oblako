@@ -428,17 +428,23 @@ export function decorateDocx(html, plan) {
      размечаем, у них своя раскладка по столбцам. */
   if (layout) { try { applyLayout(root, layout); } catch (e) {} }
   /* Шапка и подвал документа отдельными строками сверху и снизу: в сплошной
-     ленте текста их не видно, а знать о них надо. */
+     ленте текста их не видно, а знать о них надо. Отступ до текста берём из
+     полей страницы самого файла — так же, как это сделал бы Word. */
+  const margins = (layout && layout.margins) || null;
   if (layout && layout.header) {
     const h = doc.createElement('div');
     h.className = 'doc-head';
     h.innerHTML = layout.header;
+    const gap = Math.max(12, ((margins && margins.top) || 96) - ((margins && margins.header) || 48));
+    h.setAttribute('style', 'min-height:' + gap + 'px');
     root.insertBefore(h, root.firstChild);
   }
   if (layout && layout.footer) {
     const f = doc.createElement('div');
     f.className = 'doc-foot';
     f.innerHTML = layout.footer;
+    const gap = Math.max(12, ((margins && margins.bottom) || 96) - ((margins && margins.footer) || 48));
+    f.setAttribute('style', 'margin-top:' + gap + 'px');
     root.appendChild(f);
   }
   return root.innerHTML;

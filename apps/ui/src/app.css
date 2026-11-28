@@ -748,8 +748,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .doc-view .doc-del{color:#e08a84;text-decoration:line-through;opacity:.85}
 .doc-view.norev .doc-ins{background:none;border-bottom:0;padding-bottom:0}
 .doc-view.norev .doc-del{display:none}
-.doc-view .doc-head,.doc-view .doc-foot{margin:0 0 18px;padding:0 0 8px;border-bottom:1px dashed var(--line-2);color:var(--muted);font-size:11.5px;line-height:1.7}
-.doc-view .doc-foot{margin:26px 0 0;padding:10px 0 0;border-bottom:0;border-top:1px dashed var(--line-2)}
+.doc-view .doc-head,.doc-view .doc-foot{margin:0 0 6px;padding:0;border-bottom:1px dashed var(--line-2);color:var(--muted);font-size:11.5px;line-height:1.6}
+.doc-view .doc-foot{margin:26px 0 0;padding:6px 0 0;border-bottom:0;border-top:1px dashed var(--line-2)}
 .doc-view .doc-head::before{content:'шапка: ';color:var(--muted);opacity:.65}
 .doc-view .doc-foot::before{content:'подвал: ';color:var(--muted);opacity:.65}
 .doc-view .doc-fld{display:inline-block;margin:0 3px;padding:0 6px;border:1px dashed var(--line-2);border-radius:6px;font-size:10px;color:var(--muted);vertical-align:baseline}

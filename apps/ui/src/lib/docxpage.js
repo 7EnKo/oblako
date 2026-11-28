@@ -66,7 +66,7 @@ export function clearDocxPage(el) {
 function usedHeight(page) {
   const a = page.a;
   const top = page.head ? (page.head.offsetTop + page.head.offsetHeight) : 0;
-  const bottom = page.foot ? page.foot.offsetTop : a.offsetHeight;
+  const bottom = page.foot ? page.foot.offsetTop : (a.offsetTop + a.offsetHeight);
   return Math.max(0, bottom - top);
 }
 
@@ -146,12 +146,17 @@ function putPageNumber(foot, n) {
 function newPage(sec, art, head, foot) {
   const s = sec.cloneNode(false);
   s.classList.add('docx-pg');
+  /* Шапка и подвал — соседи текста, а не его часть: у них своё место в полях
+     страницы (сборщик задаёт его отступом), и от этого зависит отступ от шапки
+     до первой строки. */
+  const h = head ? head.cloneNode(true) : null;
+  if (h) s.appendChild(h);
   const a = art.cloneNode(false);
   a.classList.add('docx-pg-flow');
-  if (head) { a.appendChild(head.cloneNode(true)); }
-  if (foot) { a.appendChild(foot.cloneNode(true)); }
   s.appendChild(a);
-  return { s, a, head: a.querySelector('.docx_header'), foot: a.querySelector('.docx_footer') };
+  const f = foot ? foot.cloneNode(true) : null;
+  if (f) s.appendChild(f);
+  return { s: s, a: a, head: h, foot: f };
 }
 
 /* Раскладываем содержимое одного листа по страницам высоты самого файла. */
@@ -163,8 +168,13 @@ function paginateOne(sec) {
   const pageH = Math.round(parseFloat(cs.minHeight) || 0) || sec.offsetHeight;
   if (!pageH || pageH < 200) return 1;
   const artKids = Array.prototype.slice.call(art.children);
-  const head = artKids.filter((k) => k.classList.contains('docx_header'))[0] || sec.querySelector('.docx_header');
-  const foot = artKids.filter((k) => k.classList.contains('docx_footer'))[0] || sec.querySelector('.docx_footer');
+  /* Шапка и подвал в собранном листе — отдельные части (теги header/footer),
+     а не абзацы текста: их и берём целиком, вместе с их местом в полях. */
+  const secKids = Array.prototype.slice.call(sec.children);
+  const head = secKids.filter((k) => k.tagName === 'HEADER')[0]
+    || secKids.filter((k) => k.classList.contains('docx_header'))[0] || null;
+  const foot = secKids.filter((k) => k.tagName === 'FOOTER')[0]
+    || secKids.filter((k) => k.classList.contains('docx_footer'))[0] || null;
   const blocks = artKids.filter((k) => k !== head && k !== foot);
   if (blocks.length < 2) return 1;
   /* Сноски: сборщик кладёт их отдельным списком в конец листа. Наши страницы —
@@ -173,8 +183,10 @@ function paginateOne(sec) {
   const noteLists = Array.prototype.slice.call(sec.children).filter((k) => k.tagName === 'OL');
   const noteItems = [];
   noteLists.forEach((ol) => Array.prototype.slice.call(ol.children).forEach((li) => noteItems.push(li)));
-  const hHead = head && getComputedStyle(head).position !== 'absolute' ? head.offsetHeight : 0;
-  const hFoot = foot && getComputedStyle(foot).position !== 'absolute' ? foot.offsetHeight : 0;
+  const hHead = head && getComputedStyle(head).position !== 'absolute'
+    ? Math.max(0, head.offsetHeight + (parseFloat(getComputedStyle(head).marginTop) || 0)) : 0;
+  const hFoot = foot && getComputedStyle(foot).position !== 'absolute'
+    ? Math.max(0, foot.offsetHeight + (parseFloat(getComputedStyle(foot).marginBottom) || 0)) : 0;
   const cap = Math.max(160, Math.round(pageH - padT - padB - hHead - hFoot));
   const pages = [];
   const home = sec.parentNode;
@@ -204,13 +216,13 @@ function paginateOne(sec) {
     let node = blocks[i];
     while (node) {
       const est = blind ? (firstIdx >= 0 ? (bots[i] - tops[firstIdx]) : hs[i]) : 0;
-      page.a.insertBefore(node, page.foot || null);
+      page.a.appendChild(node);
       if (firstIdx < 0) firstIdx = i;
       if (est > 0 && est <= cap - 8) break;
       blind = false;
       const over = usedHeight(page) - cap;
       if (over <= 0) break;
-      const only = page.a.children.length - (page.head ? 1 : 0) - (page.foot ? 1 : 0) <= 1;
+      const only = page.a.children.length <= 1;
       if (only) {
         /* Один блок выше страницы: режем по строкам, иначе оставляем как есть. */
         const rest = splitBlockToFit(node, cap);
@@ -221,7 +233,7 @@ function paginateOne(sec) {
       const room = cap - usedHeight(page);
       const rest = splitBlockToFit(node, room);
       if (rest) {
-        page.a.insertBefore(node, page.foot || null);
+        page.a.appendChild(node);
         node = rest;
         page = add();
         firstIdx = -1;
@@ -235,7 +247,7 @@ function paginateOne(sec) {
   }
   /* Пустая последняя страница не нужна. */
   const last = pages[pages.length - 1];
-  const lastUsed = last.a.children.length - (last.head ? 1 : 0) - (last.foot ? 1 : 0);
+  const lastUsed = last.a.children.length;
   if (pages.length > 1 && lastUsed === 0) pages.pop();
   pages.forEach((p, i) => {
     p.s.setAttribute('data-pg', String(i + 1));
@@ -250,8 +262,7 @@ function paginateOne(sec) {
       ol.className = 'docx-notes';
       ol.setAttribute('start', String(list[0]));
       list.forEach((k) => ol.appendChild(noteItems[k - 1]));
-      if (p.foot && p.foot.parentNode === p.a) p.a.insertBefore(ol, p.foot);
-      else p.a.appendChild(ol);
+      p.a.appendChild(ol);
     };
     pages.forEach((p) => {
       const mine = [];
