@@ -130,17 +130,22 @@ function splitBlockToFit(el, room) {
   return el;
 }
 
-/* Номер страницы в подвале: ищем пустое место, оставленное под номер. */
+/* Номер страницы в подвале. Сначала ищем пустое место, оставленное под номер:
+   туда подставляем число. Если места нет (в файле номер — это поле, которое
+   сборщик не отрисовал), дописываем номер в конец той же строки подвала, чтобы
+   он стоял рядом с подписью, как в Word, а не переносился на новую строку. */
 function putPageNumber(foot, n) {
   if (!foot) return;
   const cand = Array.prototype.slice.call(foot.querySelectorAll('span, div, p'))
     .filter((e) => !e.children.length && !e.textContent.trim());
   if (cand.length) { cand[cand.length - 1].textContent = String(n); return; }
-  if (/\u0441\u0442\u0440\.?\s*$/i.test(foot.textContent) || /\bpage\s*$/i.test(foot.textContent)) {
-    const s = document.createElement('span');
-    s.textContent = String(n);
-    foot.appendChild(s);
-  }
+  const s = document.createElement('span');
+  s.textContent = String(n);
+  const cells = Array.prototype.slice.call(foot.querySelectorAll('td, th'));
+  const scope = cells.length ? cells[cells.length - 1] : foot;
+  const blocks = Array.prototype.slice.call(scope.querySelectorAll('p, div'));
+  const line = blocks.filter((e) => e.textContent.trim()).pop() || blocks[blocks.length - 1] || scope;
+  line.appendChild(s);
 }
 
 function newPage(sec, art, head, foot) {
