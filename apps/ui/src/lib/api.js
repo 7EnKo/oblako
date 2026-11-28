@@ -552,12 +552,17 @@ export async function answerParts(asset, fresh) {
   const t0 = performance.now();
   let raw = '';
   let fromCopy = false;
+  /* Откуда взят файл: 'device' — с устройства, 'host' — из общей копии на нашем
+     сервере, 'storage' — из хранилища, 'live' — идущий ответ в обход копий,
+     'net' — обычный запрос без пометок. */
+  let src = '';
   /* Копия — только для закрытого ответа. У идущего её не читаем и не пишем,
      чем бы это ни грозило: его видно ровно так же, как до появления копии. */
   const canUseCopy = !fresh;
   if (canUseCopy) {
     raw = await fromFileCopy(url);
     fromCopy = !!raw;
+    if (fromCopy) src = 'device';
   }
   if (!raw) {
     const res = await fetch(url, fresh
@@ -566,7 +571,16 @@ export async function answerParts(asset, fresh) {
       ? { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Fresh': '1' } }
       : { credentials: 'same-origin' });
     if (!res.ok) throw new Error('Ответ не открылся');
+    /* Наш сервер сам помечает, откуда он отдал файл: из своей копии или из
+       хранилища. Эту же пометку видит и родной клиент. */
+    let where = '';
+    try { where = String(res.headers.get('X-Cache-Status') || '').toUpperCase(); } catch (e) { where = ''; }
     raw = await res.text();
+    if (fresh) src = 'live';
+    else if (where === 'HIT' || where === 'STALE' || where === 'UPDATING' || where === 'EXPIRED') src = 'host';
+    else if (where === 'MISS') src = 'storage';
+    else if (where === 'BYPASS') src = 'live';
+    else src = 'net';
     /* Закрытый файл кладём в копию: следующий показ этой беседы соберётся
        из неё, без похода в сеть. Идущий ответ не кладём никогда. */
     if (canUseCopy && raw) toFileCopy(url, raw).catch(() => {});
@@ -575,16 +589,25 @@ export async function answerParts(asset, fresh) {
   /* Разбор делаем каждый раз заново — из строк файла. */
   const parsed = parseAnswer(raw);
   const t2 = performance.now();
-  mark('файл ответа', t2 - t0, { КБ: Math.round(raw.length / 1024), чтение_мс: Math.round(t1 - t0), разбор_мс: Math.round(t2 - t1), из_копии: fromCopy, свежий: !!fresh });
+  /* Короткая справка о файле: её показывает панель разработчика. */
+  const stat = { кб: Math.round(raw.length / 1024), чтение: Math.round(t1 - t0), разбор: Math.round(t2 - t1) };
+  mark('файл ответа', t2 - t0, { КБ: stat.кб, чтение_мс: stat.чтение, разбор_мс: stat.разбор, из_копии: fromCopy, свежий: !!fresh, откуда: src });
   return {
     text: String(parsed.text || '').replace(/\n{3,}/g, '\n\n').trim(),
     groups: parsed.groups || [],
     /* События ответа нужны, чтобы восстановить ленту шагов в переписке. */
     payloads: parsed.payloads || [],
     /* Служба отметила конец ответа — файл дописан целиком. */
-    done: !!parsed.done
+    done: !!parsed.done,
+    /* Откуда взяли файл и сколько это заняло — для панели разработчика. */
+    src: src,
+    stat: stat
   };
 }
+
+/* Отметки времени за сессию: их показывает панель разработчика. Отдаём копию,
+   чтобы никто снаружи не мог затереть сам список отметок. */
+export function marks() { return tm.slice(); }
 
 /* Сведения о файлах (размер, дата, картинка-превью) — одним запросом на пачку.
    Один и тот же файл не спрашиваем дважды: держим недолгую память в браузере,

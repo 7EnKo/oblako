@@ -639,7 +639,10 @@
            ответом больше не присматриваем и живой вид не включаем. */
         over: over,
         canceled: isCanceled,
-        saved: !!(m.asset || (old && old.asset))
+        saved: !!(m.asset || (old && old.asset)),
+        /* Откуда взят файл ответа и сколько заняли чтение с разбором. */
+        src: (old && old.src) || '',
+        stat: (old && old.stat) || null
       };
     });
     /* На всякий случай: ключи должны быть разными, иначе список теряет пузырь. */
@@ -658,13 +661,14 @@
        со меткой свежести» ответа не давал (служба на такую метку отвечает
        пустой страницей), но занимал те же секунды: из-за него порция старых
        сообщений стояла на месте вдвое дольше. */
-    let out = { text: '', blocks: [], payloads: [], done: false, empty: true };
+    let out = { text: '', blocks: [], payloads: [], done: false, empty: true, src: '', stat: null };
     try {
       const r = await api.answerParts(asset, !!fresh);
       const blocks = await api.enrichFiles(r.groups);
       /* События ответа отдаём как есть: лента шагов выводится из них одним
          и тем же правилом — что в живом ответе, что в переписке. */
-      out = { text: r.text || '', blocks: blocks, payloads: r.payloads || [], done: !!r.done, empty: !(String(r.text || '').trim() || (blocks && blocks.length)) };
+      out = { text: r.text || '', blocks: blocks, payloads: r.payloads || [], done: !!r.done, empty: !(String(r.text || '').trim() || (blocks && blocks.length)), src: r.src || '', stat: r.stat || null };
+      if (devOpen) devCount();
     } catch (e) { /* не открылось — попробуем позже */ }
     /* Ответ закрыт — файл больше не перечитываем: разбор старых ответов
        весит мегабайты, а копию мы не держим. */
@@ -718,6 +722,7 @@
         const r = await readAnswer(m.asset, !m.over).catch(() => null);
         if (r) {
           upd(m, (x) => {
+            if (r.src) { x.src = r.src; x.stat = r.stat; }
             if (String(r.text || '').trim()) x.text = r.text;
             if (r.blocks && r.blocks.length) x.blocks = r.blocks;
             /* Лента шагов — из событий ответа: тем же правилом, что в живом ответе. */
@@ -747,6 +752,8 @@
       try {
         /* У дописывающегося ответа — свежая версия файла, у готового — обычная. */
         const r = await readAnswer(m.asset, !m.over);
+        /* Откуда взяли файл — видно в панели разработчика. */
+        upd(m, (x) => { if (r.src) { x.src = r.src; x.stat = r.stat; } });
         /* Ответ отменён службой (в том числе со стороны другого клиента):
            показываем то, что успело прийти, но дальше его не ждём —
            ни повторов, ни «Обдумываю…» над пустым местом. */
@@ -815,7 +822,7 @@
     try {
       const r = await readAnswer(asset, true);
       if (!r.empty) {
-        patch(mid, (x) => { x.text = r.text; x.blocks = r.blocks; applyEvents(x, r.payloads, false, true); x.status = 'done'; x.note = ''; x.enriched = true; });
+        patch(mid, (x) => { x.text = r.text; x.blocks = r.blocks; if (r.src) { x.src = r.src; x.stat = r.stat; } applyEvents(x, r.payloads, false, true); x.status = 'done'; x.note = ''; x.enriched = true; });
         return;
       }
     } catch (e) { /* попробуем ещё раз */ }
@@ -924,6 +931,8 @@
         /* У дописывающегося ответа просим свежую версию файла, у готового —
            обычную (её держит копия браузера). */
         const r = await readAnswer(m.asset, !m.over);
+        /* Откуда взяли файл — видно в панели разработчика. */
+        upd(m, (x) => { if (r.src) { x.src = r.src; x.stat = r.stat; } });
         upd(m, (x) => {
           /* Текст, пришедший в самом сообщении, пустым ответом не затираем. */
           if (String(r.text || '').trim()) x.text = r.text;
@@ -2734,6 +2743,7 @@
         patch(mid, (x) => {
           x.text = r.text;
           x.blocks = r.blocks;
+          if (r.src) { x.src = r.src; x.stat = r.stat; }
           applyEvents(x, r.payloads, false, true);
           x.note = '';
           x.enriched = !!(x.blocks && x.blocks.length);
@@ -5358,6 +5368,64 @@
     fileViews = new WeakMap();
   }
 
+  /* ---------- панель разработчика ----------
+     По каждому ответу беседы видно, откуда взят его файл: с устройства (своя
+     копия в браузере), из общей копии на нашем сервере, прямо из хранилища
+     или в обход копий у идущего ответа, — а рядом сколько заняли чтение и
+     разбор. Открывается кнопкой «Источники» в шапке беседы. */
+  let devOpen = false;
+  let devCopyN = -1;                 /* сколько файлов ответов лежит в копии на устройстве */
+  const SRC_TEXT = {
+    device: 'с устройства — своя копия в браузере',
+    host: 'из общей копии на нашем сервере',
+    storage: 'из хранилища — на сервере копии ещё не было',
+    live: 'идёт ответ — копии не трогаем',
+    net: 'обычный запрос — пометок нет'
+  };
+  function devRows() {
+    let n = 0;
+    return messages.filter((m) => m.role === 'ai').map((m) => {
+      n++;
+      const st = m.stat || null;
+      return {
+        id: m.id,
+        n: n,
+        src: m.src || '',
+        srcText: m.src ? (SRC_TEXT[m.src] || m.src) : 'ещё не читался',
+        meta: st ? (st.кб + ' КБ · чтение ' + st.чтение + ' мс · разбор ' + st.разбор + ' мс') : '',
+        cut: String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 70)
+      };
+    });
+  }
+  /* Последние отметки времени: по ним видно, где прошла порция. */
+  function devSteps() {
+    const t = api.marks();
+    const last = (name) => {
+      for (let i = t.length - 1; i >= 0; i--) if (t[i].этап === name) return t[i]['мс'];
+      return null;
+    };
+    const parts = [];
+    const add = (label, v) => { if (v !== null && v !== undefined) parts.push(label + ' ' + v + ' мс'); };
+    add('список беседы', last('служба: список беседы'));
+    add('вложения', last('порция:вложения'));
+    add('ответы', last('порция:ответы прочитаны'));
+    add('порция на экране', last('беседа:порция на экране'));
+    return parts.join(' · ');
+  }
+  async function devCount() {
+    try {
+      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; return; }
+      const names = await caches.keys();
+      if (!names.length) { devCopyN = 0; return; }
+      const box = await caches.open(names[0]);
+      devCopyN = (await box.keys()).length;
+    } catch (e) { devCopyN = -1; }
+  }
+  function toggleDev() {
+    devOpen = !devOpen;
+    if (devOpen) devCount();
+  }
+
   /* Один ответ показывает файлы одним набором: без повторов — служебные
      повторы убираем, как в оригинале — оставляем строки службы и берём
      вид файла из её описания. Пересчитываем только при смене беседы,
@@ -5571,6 +5639,9 @@
         </div>
       </div>
       <div class="head-btns">
+        <button class="chip" class:on={devOpen} title="Панель разработчика: откуда взят каждый ответ беседы и сколько это заняло" on:click={toggleDev}>
+          Источники
+        </button>
         <button class="chip" title="Язык названий шагов: русский или как присылает служба" on:click={toggleStepLang}>
           Шаги: {stepLang === 'ru' ? 'Рус' : 'Ориг'}
         </button>
@@ -5589,6 +5660,31 @@
     </div>
 
     {#if demo}<div class="demo-flag" style="margin:0 18px 10px">Это предпросмотр: ответы примерные, показан только вид беседы.</div>{/if}
+
+    {#if devOpen}
+      <div class="devp">
+        <div class="devp-head">
+          <span class="devp-t">Панель разработчика: откуда взят каждый ответ</span>
+          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'}</span>
+          <button class="chip small" on:click={toggleDev}>Скрыть</button>
+        </div>
+        <div class="devp-body">
+          {#each devRows() as r (r.id)}
+            <div class="devp-row">
+              <span class="devp-dot {r.src}"></span>
+              <span class="devp-n">Ответ {r.n}</span>
+              <span class="devp-src">{r.srcText}</span>
+              <span class="devp-meta">{r.meta}</span>
+              <span class="devp-cut">{r.cut}</span>
+            </div>
+          {/each}
+          {#if !devRows().length}
+            <div class="devp-row"><span class="devp-src">Ответов в беседе пока нет.</span></div>
+          {/if}
+        </div>
+        <div class="devp-foot">{devSteps() || 'отметок времени пока нет'}</div>
+      </div>
+    {/if}
 
     {#if gate}
       <div class="chat-body">
