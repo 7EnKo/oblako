@@ -427,6 +427,20 @@ export function decorateDocx(html, plan) {
   /* Вид абзацев и знаков накладываем после таблиц: внутри таблиц абзацев не
      размечаем, у них своя раскладка по столбцам. */
   if (layout) { try { applyLayout(root, layout); } catch (e) {} }
+  /* Шапка и подвал документа отдельными строками сверху и снизу: в сплошной
+     ленте текста их не видно, а знать о них надо. */
+  if (layout && layout.header) {
+    const h = doc.createElement('div');
+    h.className = 'doc-head';
+    h.innerHTML = layout.header;
+    root.insertBefore(h, root.firstChild);
+  }
+  if (layout && layout.footer) {
+    const f = doc.createElement('div');
+    f.className = 'doc-foot';
+    f.innerHTML = layout.footer;
+    root.appendChild(f);
+  }
   return root.innerHTML;
 }
 

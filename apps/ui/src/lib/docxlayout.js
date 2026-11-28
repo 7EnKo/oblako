@@ -278,12 +278,113 @@ function walkBlocks(node, units, ctx) {
   });
 }
 
+/* ============================================================
+   Колонтитулы: шапка и подвал документа.
+   В самом файле это отдельные части (header*.xml / footer*.xml), на них
+   из главного текста ведут ссылки. В сплошной ленте их не видно —
+   показываем отдельной строкой сверху и снизу. Номер страницы там не
+   текст, а поле: на его месте ставим пометку.
+   ============================================================ */
+const RNS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+/* Строки колонтитула: текст и поля (номер страницы, число страниц). */
+function hfLines(doc) {
+  const out = [];
+  Array.prototype.slice.call(any(doc, 'p')).forEach((p) => {
+    const segs = [];
+    const push = (v) => {
+      if (!v) return;
+      const last = segs[segs.length - 1];
+      if (last && !last.f) last.v += v;
+      else segs.push({ v: v });
+    };
+    let open = 0;
+    let done = 0;
+    const walk = (el) => {
+      Array.prototype.slice.call(el.children).forEach((c) => {
+        const n = c.localName;
+        if (n === 't') { if (!done) push(c.textContent || ''); }
+        else if (n === 'tab') push(' ');
+        else if (n === 'fldChar') {
+          const k = attr(c, 'fldCharType');
+          if (k === 'begin') open++;
+          else if (k === 'end') { open--; if (open < 0) open = 0; done = 0; }
+        } else if (n === 'instrText') {
+          const v = String(c.textContent || '').toUpperCase();
+          const f = /NUMPAGES/.test(v) ? 'pages' : (/PAGE/.test(v) ? 'page' : '');
+          if (f) { segs.push({ f: f }); done = 1; }
+        } else if (n === 'fldSimple') {
+          const v = String(attr(c, 'instr') || '').toUpperCase();
+          const f = /NUMPAGES/.test(v) ? 'pages' : (/PAGE/.test(v) ? 'page' : '');
+          if (f) segs.push({ f: f });
+        } else if (n !== 'pPr' && n !== 'rPr') walk(c);
+      });
+    };
+    walk(p);
+    if (segs.length) out.push(segs);
+  });
+  return out;
+}
+
+/* Готовая разметка колонтитула. Если там только поле без единого слова
+   (пустой подвал с одним номером страницы) — показывать нечего. */
+function hfHtml(lines) {
+  if (!lines || !lines.some((s) => s.some((x) => !x.f && String(x.v || '').trim()))) return '';
+  return lines.map((segs) => segs.map((s) => {
+    if (s.f === 'page') return '<span class="doc-fld">номер страницы</span>';
+    if (s.f === 'pages') return '<span class="doc-fld">всего страниц</span>';
+    return esc(s.v);
+  }).join('')).join('<br>');
+}
+
+async function relMap(zip) {
+  const m = {};
+  const f = zip.file('word/_rels/document.xml.rels');
+  if (!f) return m;
+  try {
+    const dom = new DOMParser().parseFromString(await f.async('string'), 'application/xml');
+    Array.prototype.slice.call(any(dom, 'Relationship')).forEach((r) => {
+      const id = r.getAttribute('Id') || '';
+      const t = r.getAttribute('Target') || '';
+      if (id && t) m[id] = t;
+    });
+  } catch (e) { /* нет связей — обойдёмся без них */ }
+  return m;
+}
+
+async function hfPart(zip, rel, doc, kind) {
+  let target = '';
+  Array.prototype.slice.call(any(doc, kind + 'Reference')).some((r) => {
+    const id = r.getAttributeNS(RNS, 'id') || r.getAttribute('r:id') || '';
+    if (id && rel[id]) { target = rel[id]; return true; }
+    return false;
+  });
+  const names = [];
+  if (target) names.push('word/' + target.replace(/^\/?word\//, ''));
+  const re = new RegExp('^word/' + kind + '\\d*\\.xml$');
+  Object.keys(zip.files).sort().forEach((n) => { if (re.test(n) && names.indexOf(n) < 0) names.push(n); });
+  for (let i = 0; i < names.length; i++) {
+    const f = zip.file(names[i]);
+    if (!f) continue;
+    try {
+      const dom = new DOMParser().parseFromString(await f.async('string'), 'application/xml');
+      if (!dom.getElementsByTagName('parsererror').length) return hfHtml(hfLines(dom));
+    } catch (e) { /* часть не читается — пробуем следующую */ }
+  }
+  return '';
+}
+
 /* Абзацы документа по порядку: что за вид у каждого, что за текст и что
    из содержимого преобразователь не умеет показать. */
 export async function docxLayoutPlan(bytes) {
+  let zip = null;
   let doc = null;
   try {
-    const zip = await JSZip.loadAsync(bytes);
+    zip = await JSZip.loadAsync(bytes);
     const f = zip.file('word/document.xml') || zip.file('word/document2.xml');
     if (!f) return null;
     doc = new DOMParser().parseFromString(await f.async('string'), 'application/xml');
@@ -294,8 +395,15 @@ export async function docxLayoutPlan(bytes) {
   const units = [];
   const ctx = {};
   walkBlocks(body, units, ctx);
-  if (!units.length && !ctx.math && !ctx.shape && !ctx.chart) return null;
-  return { units: units, dropped: ctx };
+  let header = '';
+  let footer = '';
+  try {
+    const rel = await relMap(zip);
+    header = await hfPart(zip, rel, doc, 'header');
+    footer = await hfPart(zip, rel, doc, 'footer');
+  } catch (e) { header = ''; footer = ''; }
+  if (!units.length && !ctx.math && !ctx.shape && !ctx.chart && !header && !footer) return null;
+  return { units: units, dropped: ctx, header: header, footer: footer };
 }
 
 /* ============================================================
