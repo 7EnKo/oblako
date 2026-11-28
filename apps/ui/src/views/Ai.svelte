@@ -3827,7 +3827,6 @@
   const DOCX_PREP_NODES = 8000;    // и если в документе очень много элементов
   let pvPageNote = '';  // сколько страниц собрано
   let pvPageCount = 0;  // страниц в документе Word — по нашей сборке
-  let badThumb = {};    // снимки страниц, которые служба не отдала
   let docImgs = [];     // картинки документа, ещё не подставленные в текст
   let docUrls = [];     // готовые ссылки на показанные картинки (освобождаем при закрытии)
   /* С какого размера документ собираем в фоне: небольшой файл быстрее показать
@@ -4366,7 +4365,7 @@
     releaseDocImages(docUrls); docImgs = []; pvDocEl = null;
     dropWord();
     pvBytes = null; pvPageEl = null;
-    pvPage = 0; badThumb = {};
+    pvPage = 0;
     pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
     pvNote = 'Смотрим, что внутри…';
     pv = Object.assign({}, pv, { busy: true, cur: f });
@@ -4602,7 +4601,7 @@
   function closePreview() { pvOpen = false; pvWatchOff(); releaseDocImages(docUrls); docImgs = [];
     dropWord();
     pvBytes = null; pvPageEl = null;
-    pvPage = 0; badThumb = {}; }
+    pvPage = 0; }
 
   /* Имя в заголовке всегда берём от файла, который открыт сейчас:
      ничего не запоминаем между открытиями. */
@@ -5440,11 +5439,11 @@
      страниц и как они выглядят. */
   function pvCur() { return pv ? (pv.cur || pv.items[pv.index]) : null; }
   function pvThumbs() { const f = pvCur(); return (f && f.pageThumbs) || []; }
-  /* Миниатюры страниц — только для документов Word: .docx и .doc.
-     Для остальных типов их не показываем. */
-  function pvIsWord() {
-    const ext = String(docNameFor(pvCur() || {})).toLowerCase().split('.').pop();
-    return ext === 'docx' || ext === 'doc';
+  /* Постраничный вид «как в Word» есть только у .docx — по нему и листаем
+     страницы. У .doc и остальных типов такого вида нет, поэтому миниатюр
+     страниц у них нет ни при загрузке, ни в упрощённом виде. */
+  function pvIsWordDoc() {
+    return String(docNameFor(pvCur() || {})).toLowerCase().endsWith('.docx');
   }
   /* Список страниц нашей сборки: по ним и листаем документ. Много не
      показываем — длинную ленту листать бессмысленно. */
@@ -6245,32 +6244,15 @@
           <img class="pv-media" src={pvPageSrc()} alt={pvName()} on:error={pvMediaError} />
         {/if}
       </div>
-      {#if pvIsWord()}
-        {#if pvMode === 'docx'}
-          {#if pvPageOn && pvPageReady && pvPageCount > 1}
-            <div class="pv-thumbs">
-              {#each docxThumbs() as ti}
-                <button class="pv-thumb page" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => gotoDocxPage(ti)}>
-                  <span class="pv-thumb-mini" data-pg={ti}></span>
-                  <span class="pv-pg-num">{ti + 1}</span>
-                </button>
-              {/each}
-            </div>
-          {/if}
-        {:else if pvThumbs().length}
-          <div class="pv-thumbs">
-            {#each pvThumbs() as t, ti}
-              <button class="pv-thumb" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => (pvPage = ti)}>
-                {#if badThumb[ti]}
-                  <span class="pv-thumb-pg">{ti + 1}</span>
-                {:else}
-                  <img src={api.toLocal(t)} alt={'Страница ' + (ti + 1)} loading="lazy"
-                       on:error={() => (badThumb = Object.assign({}, badThumb, { [ti]: 1 }))} />
-                {/if}
-              </button>
-            {/each}
-          </div>
-        {/if}
+      {#if pvIsWordDoc() && pvMode === 'docx' && pvPageOn && pvPageReady && pvPageCount > 1}
+        <div class="pv-thumbs">
+          {#each docxThumbs() as ti}
+            <button class="pv-thumb page" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => gotoDocxPage(ti)}>
+              <span class="pv-thumb-mini" data-pg={ti}></span>
+              <span class="pv-pg-num">{ti + 1}</span>
+            </button>
+          {/each}
+        </div>
       {/if}
       {#if pv.items.length > 1}
         <button class="pv-nav left" on:click={() => pvStep(-1)} title="Предыдущий (←)">‹</button>
