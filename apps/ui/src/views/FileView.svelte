@@ -44,6 +44,28 @@
   let srcUrl = '';
 
   const size = Number((item && item.size) || 0);
+
+  /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
+     окне — часть самого приложения. По ссылке на сноску или оглавление
+     прокручиваем к нужному месту, внешнюю открываем отдельной вкладкой. */
+  function docLink(e) {
+    const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    const href = a.getAttribute('href') || '';
+    if (!href) return;
+    if (href.charAt(0) === '#') {
+      e.preventDefault();
+      let t = null;
+      try { t = document.getElementById(decodeURIComponent(href.slice(1))); } catch (err) { t = null; }
+      if (!t) return;
+      if (t.scrollIntoView) { try { t.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (err) { t.scrollIntoView(); } }
+      t.classList.add('doc-flash');
+      setTimeout(() => t.classList.remove('doc-flash'), 1200);
+    } else if (/^https?:/i.test(href)) {
+      e.preventDefault();
+      try { window.open(a.href, '_blank', 'noopener'); } catch (err) { /* окно не открылось — ничего не делаем */ }
+    }
+  }
   const TOO_BIG = 24000000;   /* крупнее — не разбираем, только предложим скачать */
 
   onMount(load);
@@ -277,13 +299,13 @@
       {#if pageOn}
         <div class="docx-page" bind:this={pageEl}></div>
       {:else if html}
-        <div class="doc-view docx">{@html html}</div>
+        <div class="doc-view docx" on:click={docLink}>{@html html}</div>
       {:else}
         <div class="pv-note">{note}</div>
       {/if}
       {#if note && !pageOn}<div class="mini" style="margin:10px 2px 0">{note}</div>{/if}
     {:else if mode === 'md' && html}
-      {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view">{@html html}</div>{/if}
+      {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view" on:click={docLink}>{@html html}</div>{/if}
     {:else if text}
       <pre class="code-view">{text}</pre>
     {:else}

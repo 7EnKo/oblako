@@ -391,6 +391,13 @@ export function decorateDocx(html, plan) {
       s.parentNode.replaceChild(only, s);
     }
   });
+  /* Сноски и концевые примечания в конце документа: у них свой вид —
+     отделённый от текста список. */
+  Array.prototype.slice.call(root.querySelectorAll('li[id^="footnote"], li[id^="endnote"]')).forEach((li) => {
+    li.classList.add('doc-note');
+    const list = li.parentElement;
+    if (list && list.tagName === 'OL') list.classList.add('doc-notes');
+  });
   Array.prototype.slice.call(root.querySelectorAll('table')).forEach((t, i) => {
     const p = (tables && tables[i]) || null;
     t.classList.add('doc-tbl');

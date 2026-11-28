@@ -746,3 +746,7 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .doc-view .doc-bits{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
 .doc-view .doc-ins{background:rgba(61,220,132,.10);border-bottom:1px solid rgba(61,220,132,.5);border-radius:3px;padding-bottom:1px}
 .doc-view .doc-del{color:#e08a84;text-decoration:line-through;opacity:.85}
+.doc-view .doc-notes{margin:24px 0 0;padding:14px 0 0 22px;border-top:1px solid var(--line);color:var(--text-2);font-size:12.5px}
+.doc-view .doc-note{margin:4px 0}
+.doc-view .doc-note a{color:var(--accent);text-decoration:none}
+.doc-view .doc-flash{background:rgba(77,132,255,.16);border-radius:6px;transition:background .35s}

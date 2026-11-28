@@ -3825,6 +3825,29 @@
   let pvMode = '';      // как его показываем: разметка, страница, код, Word
   let pvFull = false;   // «как есть» вместо разметки
   let pvNote = '';      // пояснение, если посмотреть нельзя
+
+  /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
+     окне — часть самого приложения, и переход по сноске или оглавлению
+     раньше разрушал беседу. Теперь прокручиваем к нужному месту внутри
+     документа, а внешнюю ссылку открываем отдельной вкладкой. */
+  function docLink(e) {
+    const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    const href = a.getAttribute('href') || '';
+    if (!href) return;
+    if (href.charAt(0) === '#') {
+      e.preventDefault();
+      let t = null;
+      try { t = document.getElementById(decodeURIComponent(href.slice(1))); } catch (err) { t = null; }
+      if (!t) return;
+      if (t.scrollIntoView) { try { t.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (err) { t.scrollIntoView(); } }
+      t.classList.add('doc-flash');
+      setTimeout(() => t.classList.remove('doc-flash'), 1200);
+    } else if (/^https?:/i.test(href)) {
+      e.preventDefault();
+      try { window.open(a.href, '_blank', 'noopener'); } catch (err) { /* окно не открылось — ничего не делаем */ }
+    }
+  }
   let pvRaw = '';       // адрес, по которому файл удалось посмотреть (пригодится для скачивания)
   let pvDocEl = null;   // место, куда встал размеченный документ Word
   let pvBytes = null;   // сам файл Word: вид переключаем без новой загрузки
@@ -6300,11 +6323,11 @@
               {#if pvPageOn}
                 <div class="docx-page" bind:this={pvPageEl}></div>
               {:else if pvHtml}
-                <div class="doc-view" class:docx bind:this={pvDocEl}>{@html pvHtml}</div>
+                <div class="doc-view" class:docx bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {/if}
             {:else if pvText || pvHtml}
               {#if pvHtml && !pvFull}
-                <div class="doc-view" bind:this={pvDocEl}>{@html pvHtml}</div>
+                <div class="doc-view" bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {:else}
                 <pre class="code-view">{pvText}</pre>
               {/if}
@@ -6313,7 +6336,7 @@
             {#if pvPageOn}
               <div class="docx-page" bind:this={pvPageEl}></div>
             {:else}
-              <div class="doc-view" class:docx={pvMode === 'docx'} bind:this={pvDocEl}>{@html pvHtml}</div>
+              <div class="doc-view" class:docx={pvMode === 'docx'} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {#if pvNote}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
               {#if pvPageReady && pvPageCount}
                 <div class="mini" style="margin:0 10px 10px">Страницы готовы: открыть их можно кнопкой «Как в Word» вверху.</div>
@@ -6323,7 +6346,7 @@
             {#if pvMode === 'html' && !pvFull}
               <iframe class="doc-frame" sandbox="" srcdoc={pvHtml} title={pvName()}></iframe>
             {:else if pvHtml && !pvFull}
-              <div class="doc-view" class:docx={pvMode === 'docx'} bind:this={pvDocEl}>{@html pvHtml}</div>
+              <div class="doc-view" class:docx={pvMode === 'docx'} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
             {:else}
               <pre class="code-view">{pvText || pvHtml}</pre>
             {/if}
