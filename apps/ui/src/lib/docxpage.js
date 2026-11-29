@@ -1098,58 +1098,149 @@ function columnBreaks(box) {
    простым пробелом и точки до номера страницы не ставит. Находим метку
    (её поставили на место табуляции при разборе файла) и заменяем обычным
    заполнителем: отрезок с точечной линией внизу, растянутый до номера. */
-function tabLeaders(box) {
+/* Знаки табуляции: Word ставит текст на позиции, заданные в абзаце — по левому
+   краю, по центру, по правому краю и по разряду (по запятой в числе); дальше
+   последней позиции счёт идёт шагом табуляции. Сборщик знак попросту
+   выбрасывает, и столбцы схлопываются в узкий пробел — поэтому считаем позиции
+   сами: меряем, сколько занимает текст за знаком, и растягиваем промежуток до
+   нужной позиции точно так же, как это делает Word. */
+function tabStops(box) {
   try {
+    const stepPx = Math.max(12, (docxTabStep || 720) / 15);
+    const widthOf = (frag, p) => {
+      const w = document.createElement('span');
+      w.style.cssText = 'position:absolute;left:-99999px;top:0;white-space:nowrap;visibility:hidden';
+      w.appendChild(frag);
+      p.appendChild(w);
+      const r = w.getBoundingClientRect().width;
+      if (w.parentNode) w.parentNode.removeChild(w);
+      return r;
+    };
     Array.prototype.forEach.call(box.querySelectorAll('p'), (p) => {
-      if (!p.textContent || p.textContent.indexOf(LTAB) < 0) return;
-      /* Метка стоит ровно там, где в строке был знак табуляции: слева —
-         название, справа — номер страницы. */
-      let node = null, off = -1, t;
+      if (!p.textContent || p.textContent.indexOf(TBMARK) < 0) return;
+      /* 1. Метки превращаем в пустые распорки — это места знаков табуляции. */
+      const holders = [], texts = [];
       const walk = document.createTreeWalker(p, NodeFilter.SHOW_TEXT, null);
-      while ((t = walk.nextNode())) {
-        const k = t.nodeValue.indexOf(LTAB);
-        if (k >= 0) { node = t; off = k; break; }
-      }
-      if (!node) return;
-      const mm = /^\u00a7LT(\d*)\u00a7/.exec(node.nodeValue.slice(off));
-      if (!mm) return;
-      const run = node.parentNode;
-      if (!run) return;
-      const rp = run.getBoundingClientRect();
-      if (!rp.width) return;
-      const end = off + mm[0].length;
-      let left = 0, right = 0;
-      const rg = document.createRange();
+      let t;
+      while ((t = walk.nextNode())) texts.push(t);
+      texts.forEach((node) => {
+        let guard = 0, cur = node;
+        while (cur && cur.nodeValue && cur.nodeValue.indexOf(TBMARK) >= 0 && guard++ < 200) {
+          const v = cur.nodeValue, k = v.indexOf(TBMARK);
+          const mm = /^\u00a7TB([0-9lcrbdnhmuw,;]*)\u00a7/.exec(v.slice(k));
+          const par = cur.parentNode;
+          if (!mm || !par) break;
+          const holder = document.createElement('span');
+          holder.style.cssText = 'display:inline-block;width:0;overflow:hidden;vertical-align:baseline';
+          const after = document.createTextNode(v.slice(k + mm[0].length));
+          if (k > 0) {
+            cur.nodeValue = v.slice(0, k);
+            par.insertBefore(holder, cur.nextSibling);
+          } else {
+            par.insertBefore(holder, cur);
+            cur.nodeValue = '';
+          }
+          par.insertBefore(after, holder.nextSibling);
+          holder.__stops = mm[1];
+          holders.push(holder);
+          cur = after;
+        }
+      });
+      if (!holders.length) return;
+      /* 2. Позиции из файла (в твипах) плюс шаг по умолчанию за последней. */
+      const stops = [];
+      String(holders[0].__stops || '').split(';').forEach((s) => {
+        const a = s.split(',');
+        const pos = parseFloat(a[0]);
+        if (!isFinite(pos) || pos <= 0) return;
+        stops.push({ pos: pos / 15, val: a[1] || 'l', lead: a[2] || 'n' });
+      });
+      stops.sort((a, b) => a.pos - b.pos);
+      const limit = p.getBoundingClientRect().width + stepPx * 4;
+      const from = stops.length ? stops[stops.length - 1].pos : 0;
+      for (let x = from + stepPx; x < limit; x += stepPx) stops.push({ pos: x, val: 'l', lead: 'n' });
+      /* 3. Каждый знак: меряем текст за ним и ставим его на нужную позицию.
+         Счёт позиций идёт от начала текста абзаца, поэтому сначала берём
+         ширину того, что стоит до первого знака. */
+      let caret = 0;
       try {
-        rg.setStart(run, 0); rg.setEnd(node, off);
-        left = rg.getBoundingClientRect().width;
-        rg.setStart(node, end); rg.setEnd(run, run.childNodes.length);
-        right = rg.getBoundingClientRect().width;
-      } catch (e) { return; }
-      /* В Word номер прижат к позиции табуляции, а промежуток занят точками. */
-      const stop = (mm[1] ? parseInt(mm[1], 10) : 0) / 15;
-      const w = stop - left - right;
-      const drop = () => {
-        node.nodeValue = node.nodeValue.slice(0, off) + node.nodeValue.slice(end);
-        if (!node.nodeValue && node.parentNode) node.parentNode.removeChild(node);
+        if (p.firstChild) {
+          const rg0 = document.createRange();
+          rg0.setStartBefore(p.firstChild);
+          rg0.setEndBefore(holders[0]);
+          caret = widthOf(rg0.cloneContents(), p);
+        }
+      } catch (e) { caret = 0; }
+      const drawLead = (el, kind, w) => {
+        if (w < 2) return;
+        if (kind === 'd' || kind === 'm') {
+          el.style.backgroundImage = 'linear-gradient(to right, currentColor 0 2px, transparent 2px 5px)';
+          el.style.backgroundRepeat = 'repeat-x';
+          el.style.backgroundSize = '5px 2px';
+        } else if (kind === 'h') {
+          el.style.backgroundImage = 'linear-gradient(to right, currentColor 0 4px, transparent 4px 8px)';
+          el.style.backgroundRepeat = 'repeat-x';
+          el.style.backgroundSize = '8px 1px';
+        } else if (kind === 'u' || kind === 'w') {
+          el.style.backgroundImage = 'linear-gradient(to right, currentColor, currentColor)';
+          el.style.backgroundRepeat = 'no-repeat';
+          el.style.backgroundSize = '100% ' + (kind === 'w' ? 2 : 1) + 'px';
+        } else return;
+        el.style.backgroundPosition = '0 100%';
       };
-      if (!(w >= 6 && w <= 900)) { drop(); return; }
-      const lead = document.createElement('span');
-      lead.style.display = 'inline-block';
-      lead.style.width = Math.round(w) + 'px';
-      /* Промежуток до номера Word заполняет частой пунктирной линией у самой
-         базовой линии — повторяем её штрихом с промежутком. */
-      lead.style.backgroundImage = 'linear-gradient(to right, currentColor 0 2px, transparent 2px 5px)';
-      lead.style.backgroundRepeat = 'repeat-x';
-      lead.style.backgroundSize = '5px 2px';
-      lead.style.backgroundPosition = '0 100%';
-      lead.style.verticalAlign = 'baseline';
-      node.nodeValue = node.nodeValue.slice(0, off) + node.nodeValue.slice(end);
-      const par = node.parentNode;
-      if (par) par.insertBefore(lead, node);
-      if (!node.nodeValue && node.parentNode) node.parentNode.removeChild(node);
+      holders.forEach((h, i) => {
+        const next = holders[i + 1] || null;
+        const rg = document.createRange();
+        try {
+          rg.setStartAfter(h);
+          if (next) rg.setEndBefore(next);
+          else if (p.lastChild) rg.setEndAfter(p.lastChild);
+          else return;
+        } catch (e) { return; }
+        let w = 0;
+        try { w = widthOf(rg.cloneContents(), p); } catch (e) { w = 0; }
+        /* Вид «по разряду»: число садится на позицию своей запятой. */
+        let wb = w;
+        if (w > 0) {
+          try {
+            const tw = document.createTreeWalker(p, NodeFilter.SHOW_TEXT, null);
+            let n2, cut = null;
+            while ((n2 = tw.nextNode())) {
+              if (!rg.intersectsNode(n2)) continue;
+              const v2 = n2.nodeValue || '';
+              for (let k2 = 0; k2 < v2.length; k2++) {
+                if (v2[k2] === ',' || v2[k2] === '.' || v2[k2] === '\u066b') { cut = { n: n2, o: k2 }; break; }
+              }
+              if (cut) break;
+            }
+            if (cut) {
+              const r2 = rg.cloneRange(); r2.setEnd(cut.n, cut.o);
+              wb = widthOf(r2.cloneContents(), p);
+            }
+          } catch (e) { wb = w; }
+        }
+        const startAt = (st) => st.val === 'c' ? st.pos - w / 2
+          : st.val === 'r' ? st.pos - w
+          : st.val === 'd' ? st.pos - wb : st.pos;
+        let ch = null, x = caret;
+        for (let si = 0; si < stops.length; si++) {
+          if (stops[si].pos <= caret + 0.5) continue;
+          ch = stops[si]; x = startAt(ch); break;
+        }
+        if (ch && x < caret) {
+          for (let sj = stops.indexOf(ch) + 1; sj < stops.length; sj++) {
+            const xx = startAt(stops[sj]);
+            if (xx >= caret) { ch = stops[sj]; x = xx; break; }
+          }
+        }
+        if (!ch) { ch = { lead: 'n' }; x = caret + stepPx; }
+        if (x < caret) x = caret;
+        h.style.width = Math.round(x - caret) + 'px';
+        drawLead(h, ch.lead, x - caret);
+        caret = x + w;
+      });
     });
-  } catch (e) { /* без заполнителя строки просто без точек */ }
+  } catch (e) { /* без табуляции текст идёт подряд — как раньше */ }
 }
 
 /* Показать или скрыть правки рецензента в постраничном виде: сам текст
@@ -1180,7 +1271,13 @@ let docxFirstHead = false; /* первая страница идёт без ша
 let docxFirstFoot = false; /* первая страница идёт без подвала */
 let docxHeadNum = false;   /* в шапке файла стоит поле номера страницы */
 const COLBRK = '\u00a7CBR\u00a7'; /* метка разрыва колонки (колонки Word) */
-const LTAB = '\u00a7LT'; /* начало метки позиции табуляции с точечным заполнителем */
+/* Метка знака табуляции: в ней едет список позиций из абзаца — «позиция, вид
+   выравнивания, заполнитель» через запятую, позиции через точку с запятой. */
+const TBMARK = '\u00a7TB';
+/* Виды позиций и заполнители в файле пишут словами — переводим в короткие знаки. */
+const TABVAL = { left: 'l', start: 'l', num: 'l', center: 'c', right: 'r', end: 'r', decimal: 'd', bar: 'b' };
+const TABLEAD = { none: 'n', dot: 'd', hyphen: 'h', underscore: 'u', middleDot: 'm', heavy: 'w' };
+let docxTabStep = 720; /* шаг табуляции по умолчанию (в твипах), если в файле не задан */
 
 /* Рамка листа: в файле она описана у раздела страницы. Сборщик её не рисует,
    а в Word рамка есть — берём её из файла и повторяем один в один. */
@@ -1249,6 +1346,10 @@ async function unlinkStyles(bytes) {
     const setf = zip.file('word/settings.xml');
     if (setf) {
       const sx = await setf.async('string');
+      /* Шаг табуляции по умолчанию: он нужен там, где знак стоит за последней
+         заданной позицией — Word ведёт счёт дальше этим шагом. */
+      const ds = /<w:defaultTabStop\b[^>]*w:val="(-?\d+)"/.exec(sx);
+      if (ds) docxTabStep = parseInt(ds[1], 10) || 720;
       /* Переносы буквы в файле включаются отдельно; без такой пометки Word
          слова не переносит — а сборщик переносит всегда. */
       const m = /<w:autoHyphenation\b([^>]*)\/>/.exec(sx);
@@ -1305,13 +1406,24 @@ async function unlinkStyles(bytes) {
            перенос строки). Ставим на его место свою метку: по ней потом
            переносим весь следующий абзац в соседнюю колонку, как в Word. */
         let drepl = dtext;
-        if (/w:leader="(dot|middleDot|hyphen|underscore|heavy)"/.test(drepl)) {
+        if (/<w:tabs>/.test(drepl)) {
           drepl = drepl.replace(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g, (para) => {
             const tb = /<w:tabs\b[^>]*>([\s\S]*?)<\/w:tabs>/.exec(para);
-            const ld = tb && /<w:tab\b[^>]*w:leader="(?:dot|middleDot|hyphen|underscore|heavy)"[^>]*\/>/.exec(tb[1]);
-            if (!ld) return para;
-            const pm = /w:pos="(\d+)"/.exec(ld[0]);
-            const mark = LTAB + (pm ? pm[1] : '0') + '\u00a7';
+            if (!tb) return para;
+            /* Собираем все позиции абзаца: каждый знак табуляции потом сам
+               найдёт ближайшую из них справа от себя — как делает Word. */
+            const list = [];
+            const ri = /<w:tab\b([^>]*)\/>/g;
+            let mi;
+            while ((mi = ri.exec(tb[1]))) {
+              const pos = (/\bw:pos="(-?\d+)"/.exec(mi[1]) || [, '0'])[1];
+              const val = (/\bw:val="(\w+)"/.exec(mi[1]) || [, 'left'])[1];
+              const ldr = (/\bw:leader="(\w+)"/.exec(mi[1]) || [, 'none'])[1];
+              if (val === 'clear') continue;
+              list.push(pos + ',' + (TABVAL[val] || 'l') + ',' + (TABLEAD[ldr] || 'n'));
+            }
+            if (!list.length) return para;
+            const mark = TBMARK + list.join(';') + '\u00a7';
             return para.replace(/<w:tab\/>/g, '<w:t xml:space="preserve">' + mark + '</w:t>');
           });
         }
@@ -1413,7 +1525,7 @@ export async function renderDocxBody(bytes, el) {
   calmStyles(h);
   framePage(h);
   fitLineHeights(h.box);
-  tabLeaders(h.box);
+  tabStops(h.box);
   contextSpacing(h.box);
   keepNextMarks(h.box);
   tableHeads(h.box);
