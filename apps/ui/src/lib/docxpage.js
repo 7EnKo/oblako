@@ -1075,79 +1075,205 @@ function cellPads(root) {
 /* Ширины столбцов таблицы. Когда ширина таблицы в файле не задана жёстко,
    Word сам подгоняет столбцы по содержимому: каждому — по самой длинной его
    строке, и слова не рвутся. Окно же сжимает столбцы до ширины полосы набора
-   и переносит слова там, где в Word они стоят в сроку. Считаем нужную ширину
-   каждого столбца и раздаём ей место: если столбцы влезают в отведённую
-   ширину — растягиваем их так же, как Word; если нет — таблице даём её
-   собственную ширину, как это делает Word. */
+   и переносит слова там, где в Word они стоят в строку. Считаем нужную ширину
+   каждого столбца и раздаём место так же, как Word.
+
+   Показ на сайте собирается в стороне и показывается не сразу: пока у листа
+   нет размеров, всё измеренное равно нулю. Такие листы запоминаем и повторяем
+   подгонку, когда они уже стоят на месте. */
+const twWait = [];
+let twTimer = 0, twObs = null;
+const twRoots = [];
+function twSeen(root) {
+  if (!root) return;
+  for (let i = 0; i < twRoots.length; i++) if (twRoots[i] === root) return;
+  twRoots.push(root);
+  if (twRoots.length > 8) twRoots.shift();
+}
+function twRefitAll() {
+  for (let i = twRoots.length - 1; i >= 0; i--) {
+    const r = twRoots[i];
+    if (!r || !r.isConnected) { twRoots.splice(i, 1); continue; }
+    try { tableWidths(r); } catch (e) {}
+  }
+}
+
+/* Ширина полосы набора: лист без внутренних полей. */
+function pageTextWidth(el, root) {
+  let p = el;
+  try {
+    while (p && p !== root) {
+      if (p.clientWidth > 0 && /docx-frame|docx-pg-flow|docx-page/.test(p.className || '')) break;
+      p = p.parentElement;
+    }
+    if (!p || p === root) return 0;
+    const cs = getComputedStyle(p);
+    return p.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+  } catch (e) { return 0; }
+}
+
+/* Запасной счёт нужной ширины — по шрифту, без опоры на разметку. */
+function twNeedByFont(t) {
+  const need = [];
+  try {
+    const meas = document.createElement('canvas').getContext('2d');
+    Array.prototype.slice.call(t.querySelectorAll('tr')).forEach((tr) => {
+      Array.prototype.slice.call(tr.children).forEach((cell, ci) => {
+        const blocks = Array.prototype.slice.call(cell.querySelectorAll('p, div'));
+        const list = blocks.length ? blocks : [cell];
+        let w = 0;
+        list.forEach((b) => {
+          try {
+            const bs = getComputedStyle(b);
+            meas.font = (bs.fontStyle || 'normal') + ' ' + (bs.fontWeight || '400') + ' '
+              + bs.fontSize + ' ' + bs.fontFamily;
+            /* Небольшой запас: холст мерит чуть у́же, чем строка в разметке. */
+            w = Math.max(w, meas.measureText(b.textContent || '').width * 1.05
+              + (parseFloat(bs.textIndent) || 0));
+          } catch (e) { /* пропускаем абзац */ }
+        });
+        try {
+          const ccs = getComputedStyle(cell);
+          w += (parseFloat(ccs.paddingLeft) || 0) + (parseFloat(ccs.paddingRight) || 0);
+        } catch (e) { /* без отступов */ }
+        if (!need[ci] || w > need[ci]) need[ci] = w;
+      });
+    });
+  } catch (e) { return null; }
+  return need;
+}
+
+/* Подгонка одной таблицы. Все меры приводим к «своим» пикселям макета:
+   на экране лист может стоять уменьшенным, и тогда ширина, снятая с разметки,
+   не совпадает с той, что пишем в стиль. */
+function twFitTable(t, root) {
+  if (!t || t.getAttribute('data-tw')) return true;
+  const st = (t.style && t.style.width) || '';
+  if (st && st !== 'auto' && !/^100\s*%/.test(st)) return true;
+  const cols = Array.prototype.slice.call(t.querySelectorAll('colgroup > col'));
+  if (!cols.length || cols.length > 64) return true;
+  const cellsN = t.querySelectorAll('td,th').length;
+  if (!cellsN || cellsN > 600) return true;
+  const tRect = t.getBoundingClientRect();
+  let tCss = 0;
+  try { tCss = parseFloat(getComputedStyle(t).width) || 0; } catch (e) { tCss = 0; }
+  const scale = (tRect.width > 1 && tCss > 1) ? tRect.width / tCss : 1;
+  /* Пока раскладка и шрифт не готовы, любые меры случайны — просто повторим позже. */
+  let sure = tRect.width > 1;
+  try { if (document.fonts && document.fonts.status !== 'loaded') sure = false; } catch (e) { sure = false; }
+  let want = null;
+  try {
+    const wrap = document.createElement('div');
+    wrap.setAttribute('style', 'position:absolute;visibility:hidden;left:-20000px;top:0;width:max-content;');
+    const cl = t.cloneNode(true);
+    cl.style.tableLayout = 'auto';
+    cl.style.width = 'max-content';
+    Array.prototype.slice.call(cl.querySelectorAll('colgroup > col, td, th')).forEach((c) => {
+      c.style.width = 'auto'; c.style.whiteSpace = 'nowrap';
+    });
+    wrap.appendChild(cl);
+    (t.getRootNode() || document).appendChild(wrap);
+    const cRect = cl.getBoundingClientRect().width;
+    let cCss = 0;
+    try { cCss = parseFloat(getComputedStyle(cl).width) || 0; } catch (e) { cCss = 0; }
+    const cScale = (cRect > 1 && cCss > 1) ? cRect / cCss : 1;
+    if (!(cRect > 1)) sure = false;
+    want = Array.prototype.slice.call(cl.querySelectorAll('colgroup > col'))
+      .map((c) => c.getBoundingClientRect().width / cScale);
+    wrap.remove();
+  } catch (e) { want = null; sure = false; }
+  if (!want || want.length !== cols.length || want.some((w) => !(w > 0))) {
+    want = twNeedByFont(t);
+    if (document.fonts) sure = false;   /* мерили по шрифту — перепроверим после загрузки */
+  }
+  if (!want || want.length !== cols.length || want.some((w) => !(w > 0))) return false;
+  if (!sure) return false;
+  const curCols = cols.map((c) => c.getBoundingClientRect().width / scale);
+  if (!want.some((w, i) => curCols[i] < w - 0.5)) return true;   /* места и так хватает */
+  const sum = want.reduce((a, b) => a + b, 0);
+  const room = Math.max(tRect.width / scale, 0);            /* сколько места уже отведено */
+  const limit = pageTextWidth(t, root);                      /* ширина текста страницы */
+  let target = 0;
+  if (sum <= room + 1) target = room;
+  else if (limit > 8 && sum <= limit + 1) target = sum;
+  else return false;                                         /* места мало — проверим позже */
+  if (!(target > 8)) return false;
+  const k = target / sum;
+  const finals = want.map((w) => Math.max(Math.ceil(w), Math.round(w * k)));
+  t.style.tableLayout = 'fixed';
+  t.style.width = Math.round(finals.reduce((a, b) => a + b, 0) + 1) + 'px';
+  cols.forEach((c, i) => { c.style.width = finals[i] + 'px'; });
+  t.setAttribute('data-tw', '1');
+  return true;
+}
+
+function twQueue(root) {
+  if (!root) return;
+  for (let i = 0; i < twWait.length; i++) if (twWait[i].root === root) return;
+  twWait.push({ root: root, tries: 0 });
+  if (!twTimer) twTimer = setTimeout(twRunWait, 150);
+  /* Как только у листа появятся размеры (его показали) — подгоняем сразу. */
+  try {
+    if (typeof ResizeObserver !== 'undefined') {
+      if (!twObs) twObs = new ResizeObserver(() => { if (!twTimer) twRunWait(); });
+      twObs.observe(root);
+    }
+  } catch (e) { /* без наблюдателя сработают повторы по таймеру */ }
+}
+
+function twRunWait() {
+  twTimer = 0;
+  const list = twWait.splice(0, twWait.length);
+  const again = [];
+  list.forEach((item) => {
+    let ready = false;
+    try { ready = tableWidths(item.root) === true; } catch (e) { ready = false; }
+    if (!ready && item.tries < 60) { item.tries++; again.push(item); }
+  });
+  if (again.length) {
+    twWait.push.apply(twWait, again);
+    twTimer = setTimeout(twRunWait, 400);
+  }
+}
+
 function tableWidths(root) {
   try {
-    const pageTextWidth = (el) => {
-      let p = el;
-      while (p && p !== root) {
-        if (p.clientWidth > 0 && /docx-frame|docx-pg-flow|docx-page/.test(p.className || '')) break;
-        p = p.parentElement;
-      }
-      if (!p || p === root) return 0;
-      try {
-        const cs = getComputedStyle(p);
-        return p.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
-      } catch (e) { return 0; }
-    };
+    /* Лист ещё без размеров (показ готовится в стороне) — отложим подгонку. */
+    if (!(root.getBoundingClientRect().width > 1) || !(root.clientWidth > 1)) {
+      twQueue(root);
+      return false;
+    }
+    let need = false;
     Array.prototype.slice.call(root.querySelectorAll('table')).forEach((t) => {
-      if (t.getAttribute('data-tw')) return;
-      /* Правим только таблицы, у которых ширина не задана жёстко. */
-      const st = (t.style && t.style.width) || '';
-      if (st && st !== 'auto' && !/^100\s*%/.test(st)) return;
-      const cols = Array.prototype.slice.call(t.querySelectorAll('colgroup > col'));
-      if (!cols.length || cols.length > 64) return;
-      const cellsCount = t.querySelectorAll('td,th').length;
-      if (!cellsCount || cellsCount > 600) return;
-      /* Мерим нужную ширину столбцов на копии таблицы, у которой сняты
-         заданные в файле ширины и запрещены переносы: столбцы расходятся
-         по самой длинной строке — так же, как считает Word. */
-      let want = null, need = 0;
-      try {
-        const wrap = document.createElement('div');
-        wrap.setAttribute('style', 'position:absolute;visibility:hidden;left:-20000px;top:0;width:max-content;');
-        const cl = t.cloneNode(true);
-        cl.style.tableLayout = 'auto';
-        cl.style.width = 'max-content';
-        Array.prototype.slice.call(cl.querySelectorAll('colgroup > col, td, th')).forEach((c) => {
-          c.style.width = 'auto'; c.style.whiteSpace = 'nowrap';
-        });
-        wrap.appendChild(cl);
-        (t.getRootNode() || document).appendChild(wrap);
-        need = Math.round(cl.getBoundingClientRect().width);
-        want = Array.prototype.slice.call(cl.querySelectorAll('colgroup > col'))
-          .map((c) => Math.round(c.getBoundingClientRect().width * 10) / 10);
-        wrap.remove();
-      } catch (e) { want = null; }
-      if (!want || want.length !== cols.length || want.some((w) => !(w > 0))) return;
-      /* Нужная ширина остаётся такой же, если для каждой колонки уже хватает
-         места: тогда ничего не трогаем. */
-      const curCols = cols.map((c) => c.getBoundingClientRect().width);
-      if (!want.some((w, i) => curCols[i] < w - 0.5)) return;
-      const sum = want.reduce((s, w) => s + w, 0);
-      const cur = t.getBoundingClientRect().width;
-      const room = Math.max(cur, 0);      /* сколько места уже отведено таблице */
-      const limit = pageTextWidth(t);       /* ширина текста страницы */
-      let target = 0;
-      if (sum <= room + 1) {
-        target = room;                      /* влезает — растягиваем как Word */
-      } else if (limit > 8 && sum <= limit + 1) {
-        target = sum;                      /* не влезает в полосу — ширина своя */
-      } else {
-        return;                            /* места мало — оставляем окну */
-      }
-      if (!(target > 8)) return;
-      const k = target / sum;
-      const finals = want.map((w) => Math.max(Math.ceil(w), Math.round(w * k)));
-      t.style.tableLayout = 'fixed';
-      t.style.width = Math.round(finals.reduce((s, w) => s + w, 0) + 1) + 'px';
-      cols.forEach((c, i) => { c.style.width = finals[i] + 'px'; });
-      t.setAttribute('data-tw', '1');
+      let r = true;
+      try { r = twFitTable(t, root); } catch (e) { r = false; }
+      if (r === false) need = true;
     });
-  } catch (e) { /* без этой подгонки столбцы сжимает окно */ }
+    twSeen(root);
+    if (need) { twQueue(root); return false; }
+    return true;
+  } catch (e) { return true; }
+}
+try {
+  if (typeof document !== 'undefined' && document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => { twRefitAll(); if (twWait.length && !twTimer) twRunWait(); });
+  }
+} catch (e) { /* шрифты подтянутся и без этого */ }
+
+/* Повторная подгонка столбцов, когда листы уже показаны. Зовётся из показа
+   документа: сборка страниц идёт в стороне, и первый заход может остаться
+   без размеров. */
+export function refitDocxTables(host) {
+  const go = () => {
+    try {
+      const sh = host && host.shadowRoot;
+      const body = sh ? (sh.querySelector('.docx-body') || sh) : null;
+      if (body) tableWidths(body);
+    } catch (e) { /* подгонка не обязательна */ }
+  };
+  go();
+  try { if (typeof requestAnimationFrame === 'function') requestAnimationFrame(go); } catch (e) {}
+  [300, 900, 2000, 4000, 7000, 11000].forEach((d) => setTimeout(go, d));
 }
 
 /* Word не добавляет отбивку «после абзаца» у последнего абзаца в клетке:

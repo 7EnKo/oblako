@@ -9,7 +9,7 @@
   import { extOfName, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     quickDocText, renderPlain } from '../lib/docview.js';
-  import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
+  import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions, refitDocxTables } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
   import { humanSize } from '../lib/format.js';
 
@@ -228,6 +228,7 @@
     }
     try { pagesN = paginateDocxHost(pageEl) || 0; } catch (e) { pagesN = 0; }
     setDocxPageRevisions(pageEl, revOn);
+    try { refitDocxTables(pageEl); } catch (e) {}
     note = pagesN > 1 ? '' : 'Показан документ целиком: разбить его на страницы не удалось.';
   }
 
