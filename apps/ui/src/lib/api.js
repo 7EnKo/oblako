@@ -687,6 +687,70 @@ export async function writeChatCopy(chatId, data) {
   } catch (e) { /* копия — дело необязательное */ }
 }
 
+/* ---------- короткая копия списка бесед на устройстве ----------
+   Самый долгий шаг входа — список бесед: левая панель стоит пустой, пока его
+   не принесёт служба. Держим у себя только оглавление этого списка — номер,
+   название и время, без самой переписки, — чтобы панель наполнялась сразу,
+   как только открылась страница. Это не подмена службы: её список всё равно
+   спрашивается следом, а чего в нём нет — из панели уходит. */
+const LIST_CACHE = 'oblako-chatlist-v1';
+const LIST_CACHE_MAX = 30;            /* сколько бесед держим в оглавлении */
+const LIST_CACHE_TTL = 7 * 24 * 3600 * 1000;
+
+function listKey() {
+  return location.origin + '/chat-list/copy';
+}
+
+export async function readChatList() {
+  try {
+    if (typeof caches === 'undefined' || !caches.open) return [];
+    const box = await caches.open(LIST_CACHE);
+    const hit = await box.match(listKey());
+    if (!hit) return [];
+    const data = await hit.json();
+    if (!data || !data.list || !data.list.length) return [];
+    /* Совсем старое оглавление не показываем: за неделю список бесед мог
+       сильно поменяться, и мгновенный показ был бы уже не в помощь. */
+    if (data.savedAt && (Date.now() - data.savedAt) > LIST_CACHE_TTL) {
+      await box.delete(listKey());
+      return [];
+    }
+    return data.list;
+  } catch (e) { return []; }
+}
+
+/* Сколько бесед в оглавлении на устройстве — это показывает панель
+   «Источники», чтобы копия не была для вас невидимой. */
+export async function chatListCopyCount() {
+  try {
+    if (typeof caches === 'undefined' || !caches.open) return -1;
+    const box = await caches.open(LIST_CACHE);
+    const hit = await box.match(listKey());
+    if (!hit) return 0;
+    const d = await hit.json();
+    return (d && d.list && d.list.length) || 0;
+  } catch (e) { return -1; }
+}
+
+export async function writeChatList(list) {
+  try {
+    if (!list || !list.length) return;
+    if (typeof caches === 'undefined' || !caches.open) return;
+    const keep = list
+      .slice()
+      .sort((a, b) => Number(b.at || 0) - Number(a.at || 0))
+      .slice(0, LIST_CACHE_MAX)
+      .map((r) => ({ chatId: String(r.chatId || ''), title: String(r.title || 'Беседа'), at: Number(r.at || 0) }))
+      .filter((r) => r.chatId);
+    if (!keep.length) return;
+    const box = await caches.open(LIST_CACHE);
+    await box.put(listKey(), new Response(
+      JSON.stringify({ list: keep, savedAt: Date.now() }),
+      { headers: { 'Content-Type': 'application/json; charset=utf-8' } }
+    ));
+  } catch (e) { /* копия — дело необязательное */ }
+}
+
 /* Сведения о файлах (размер, дата, картинка-превью) — одним запросом на пачку.
    Один и тот же файл не спрашиваем дважды: держим недолгую память в браузере,
    чтобы предпросмотр открывался сразу. */

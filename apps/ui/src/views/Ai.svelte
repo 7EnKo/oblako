@@ -170,6 +170,9 @@
   let dragDepth = 0;
   let demoTimer = null;
   let pendingChat = '';
+  /* Беседы, показанные из своей копии оглавления. Если служба их не
+     подтвердит — уходят из панели: копия лишь ускоряет показ. */
+  let fromCopyChats = [];
   let hashLock = false;
   let lastChat = null;
 
@@ -403,9 +406,37 @@
     if (demo || loadingHistory) return;
     loadingHistory = true;
     try {
+      /* Сперва — своя копия списка бесед: панель наполняется сразу, как
+         только открылась страница, и вход перестаёт ждать службу. В копии
+         только оглавление — номер, название, время, без переписки. Слово
+         копии — не последнее: следом список спрашивается у службы, и чего
+         в её списке нет, то из панели уходит. */
+      if (!dialogs.filter((d) => d.remote).length) {
+        const copy = await api.readChatList();
+        if (copy.length) {
+          const seeded = [];
+          copy.forEach((r) => {
+            if (dialogs.filter((d) => d.chatId && d.chatId === r.chatId).length) return;
+            seeded.push({
+              id: 's' + r.chatId, chatId: r.chatId, title: r.title || 'Беседа', at: r.at,
+              remote: true, loaded: false, msgs: [], fromCopy: true
+            });
+          });
+          if (seeded.length) {
+            fromCopyChats = seeded.map((s) => s.chatId);
+            dialogs = dialogs.concat(seeded);
+            dialogs = dialogs.slice();
+            /* Оглавление уже есть — открываем беседу из адреса, не
+               дожидаясь ответа службы. */
+            tryOpenPending();
+          }
+        }
+      }
       const records = await api.recordList();
       gate = '';
+      const live = [];
       records.forEach((r) => {
+        live.push(r.chatId);
         const same = dialogs.filter((d) => d.chatId && d.chatId === r.chatId)[0];
         if (same) {
           if (!same.msgs || !same.msgs.length) same.title = r.title || same.title;
@@ -414,12 +445,22 @@
              пометка не дожила до нас от прошлого раза. От неё зависит, откуда
              берутся старые сообщения, поэтому восстанавливаем её здесь. */
           same.remote = true;
+          delete same.fromCopy;
           return;
         }
         dialogs = dialogs.concat([{
           id: 's' + r.chatId, chatId: r.chatId, title: r.title, at: r.at, remote: true, loaded: false, msgs: []
         }]);
       });
+      /* Из копии в панели остаётся только то, что подтвердила служба. */
+      if (fromCopyChats.length) {
+        const alive = new Set(live);
+        dialogs = dialogs.filter((d) => !d.fromCopy || alive.has(d.chatId));
+        fromCopyChats = [];
+      }
+      /* Обновляем свою копию оглавления — на следующий вход панель
+         наполнится из неё. */
+      api.writeChatList(records);
       dialogs = dialogs.slice();
     } catch (e) {
       if (!demo) gate = (e && e.message) ? e.message : 'Не получилось загрузить прошлые беседы';
@@ -5509,6 +5550,7 @@
   let devOpen = false;
   let devCopyN = -1;                 /* сколько файлов ответов лежит в копии на устройстве */
   let devChatN = -1;                 /* сколько бесед лежит в копии на устройстве */
+  let devListN = -1;                 /* сколько бесед в оглавлении на устройстве */
   const SRC_TEXT = {
     device: 'с устройства — своя копия в браузере',
     host: 'из общей копии на нашем сервере',
@@ -5549,13 +5591,14 @@
   }
   async function devCount() {
     try {
-      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; devChatN = -1; return; }
+      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; devChatN = -1; devListN = -1; return; }
       devChatN = await api.chatCopyCount();
+      devListN = await api.chatListCopyCount();
       /* Копий в браузере теперь две — файлы ответов и беседы, поэтому нужную
          открываем по имени, а не «первую попавшуюся». */
       const box = await caches.open('oblako-answers-v1');
       devCopyN = (await box.keys()).length;
-    } catch (e) { devCopyN = -1; devChatN = -1; }
+    } catch (e) { devCopyN = -1; devChatN = -1; devListN = -1; }
   }
   function toggleDev() {
     devOpen = !devOpen;
@@ -5801,7 +5844,7 @@
       <div class="devp">
         <div class="devp-head">
           <span class="devp-t">Панель разработчика: откуда взят каждый ответ</span>
-          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN}</span>
+          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN} · оглавление {devListN < 0 ? '?' : devListN}</span>
           <button class="chip small" on:click={toggleDev}>Скрыть</button>
         </div>
         <div class="devp-body">
