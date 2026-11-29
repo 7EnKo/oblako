@@ -616,7 +616,8 @@ export function marks() { return tm.slice(); }
    слово решает. Файлы ответов берём из своей копии файлов (или из общей
    копии на нашем сервере), поэтому ни адреса, ни подписи в копии переписки
    не нужны. */
-const CHAT_CACHE = 'oblako-chats-v1';
+const CHAT_CACHE = 'oblako-chats-v2';
+const CHAT_CACHE_OLD = 'oblako-chats-v1';
 const CHAT_CACHE_MAX = 30;           /* сколько бесед держим на устройстве */
 const CHAT_CACHE_TTL = 7 * 24 * 3600 * 1000;
 
@@ -624,7 +625,20 @@ function chatKey(id) {
   return location.origin + '/chat-copy/' + encodeURIComponent(String(id));
 }
 
+/* Копию прежнего образца убираем с устройства: она умела держать в себе
+   недописанный ответ и после обновления страницы показывала его как готовый.
+   Читать её нельзя, поэтому просто отпускаем при первом же обращении. */
+let oldDrop = false;
+function dropOldChatCopy() {
+  if (oldDrop) return;
+  oldDrop = true;
+  try {
+    if (typeof caches !== 'undefined' && caches.delete) caches.delete(CHAT_CACHE_OLD);
+  } catch (e) { /* необязательно */ }
+}
+
 export async function readChatCopy(chatId) {
+  dropOldChatCopy();
   try {
     if (!chatId || typeof caches === 'undefined' || !caches.open) return null;
     const box = await caches.open(CHAT_CACHE);
@@ -645,6 +659,7 @@ export async function readChatCopy(chatId) {
 /* Сколько бесед лежит в копии на устройстве — это показывает панель
    «Источники», чтобы копия не была для вас невидимой. */
 export async function chatCopyCount() {
+  dropOldChatCopy();
   try {
     if (typeof caches === 'undefined' || !caches.open) return -1;
     const box = await caches.open(CHAT_CACHE);
@@ -652,7 +667,19 @@ export async function chatCopyCount() {
   } catch (e) { return -1; }
 }
 
+/* Ответ считается законченным, только когда об этом сказала служба (или его
+   отменили). Пока она молчит, сообщение в копию не кладём: после обновления
+   страницы его надо показать заново — с начала и вместе с шагами, — а не как
+   готовое. */
+function finishedCopyMsg(m) {
+  if (!m) return false;
+  if (m.role !== 'ai') return true;
+  return !!(m.canceled || m.over || Number(m.answerTime || 0) > 0
+    || m.status === 'done' || m.status === 'gone');
+}
+
 export async function writeChatCopy(chatId, data) {
+  dropOldChatCopy();
   try {
     if (!chatId || !data || !data.msgs || !data.msgs.length) return;
     if (typeof caches === 'undefined' || !caches.open) return;
@@ -669,7 +696,11 @@ export async function writeChatCopy(chatId, data) {
       });
       return Object.assign({}, m, { attachments: at });
     });
-    const body = JSON.stringify({ title: data.title || '', at: Number(data.at || 0), msgs: msgs, savedAt: Date.now() });
+    let end = msgs.length;
+    while (end > 0 && !finishedCopyMsg(msgs[end - 1])) end--;
+    const keepMsgs = msgs.slice(0, end);
+    if (!keepMsgs.length) return;
+    const body = JSON.stringify({ title: data.title || '', at: Number(data.at || 0), msgs: keepMsgs, savedAt: Date.now() });
     const box = await caches.open(CHAT_CACHE);
     await box.put(chatKey(chatId), new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8' } }));
     /* Копий не должно быть слишком много: отпускаем самые давние записи. */
