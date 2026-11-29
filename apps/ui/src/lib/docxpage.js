@@ -1072,6 +1072,84 @@ function cellPads(root) {
   } catch (e) { /* без внутренних полей — только теснее */ }
 }
 
+/* Ширины столбцов таблицы. Когда ширина таблицы в файле не задана жёстко,
+   Word сам подгоняет столбцы по содержимому: каждому — по самой длинной его
+   строке, и слова не рвутся. Окно же сжимает столбцы до ширины полосы набора
+   и переносит слова там, где в Word они стоят в сроку. Считаем нужную ширину
+   каждого столбца и раздаём ей место: если столбцы влезают в отведённую
+   ширину — растягиваем их так же, как Word; если нет — таблице даём её
+   собственную ширину, как это делает Word. */
+function tableWidths(root) {
+  try {
+    const pageTextWidth = (el) => {
+      let p = el;
+      while (p && p !== root) {
+        if (p.clientWidth > 0 && /docx-frame|docx-pg-flow|docx-page/.test(p.className || '')) break;
+        p = p.parentElement;
+      }
+      if (!p || p === root) return 0;
+      try {
+        const cs = getComputedStyle(p);
+        return p.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+      } catch (e) { return 0; }
+    };
+    Array.prototype.slice.call(root.querySelectorAll('table')).forEach((t) => {
+      if (t.getAttribute('data-tw')) return;
+      /* Правим только таблицы, у которых ширина не задана жёстко. */
+      const st = (t.style && t.style.width) || '';
+      if (st && st !== 'auto' && !/^100\s*%/.test(st)) return;
+      const cols = Array.prototype.slice.call(t.querySelectorAll('colgroup > col'));
+      if (!cols.length || cols.length > 64) return;
+      const cellsCount = t.querySelectorAll('td,th').length;
+      if (!cellsCount || cellsCount > 600) return;
+      /* Мерим нужную ширину столбцов на копии таблицы, у которой сняты
+         заданные в файле ширины и запрещены переносы: столбцы расходятся
+         по самой длинной строке — так же, как считает Word. */
+      let want = null, need = 0;
+      try {
+        const wrap = document.createElement('div');
+        wrap.setAttribute('style', 'position:absolute;visibility:hidden;left:-20000px;top:0;width:max-content;');
+        const cl = t.cloneNode(true);
+        cl.style.tableLayout = 'auto';
+        cl.style.width = 'max-content';
+        Array.prototype.slice.call(cl.querySelectorAll('colgroup > col, td, th')).forEach((c) => {
+          c.style.width = 'auto'; c.style.whiteSpace = 'nowrap';
+        });
+        wrap.appendChild(cl);
+        (t.getRootNode() || document).appendChild(wrap);
+        need = Math.round(cl.getBoundingClientRect().width);
+        want = Array.prototype.slice.call(cl.querySelectorAll('colgroup > col'))
+          .map((c) => Math.round(c.getBoundingClientRect().width * 10) / 10);
+        wrap.remove();
+      } catch (e) { want = null; }
+      if (!want || want.length !== cols.length || want.some((w) => !(w > 0))) return;
+      /* Нужная ширина остаётся такой же, если для каждой колонки уже хватает
+         места: тогда ничего не трогаем. */
+      const curCols = cols.map((c) => c.getBoundingClientRect().width);
+      if (!want.some((w, i) => curCols[i] < w - 0.5)) return;
+      const sum = want.reduce((s, w) => s + w, 0);
+      const cur = t.getBoundingClientRect().width;
+      const room = Math.max(cur, 0);      /* сколько места уже отведено таблице */
+      const limit = pageTextWidth(t);       /* ширина текста страницы */
+      let target = 0;
+      if (sum <= room + 1) {
+        target = room;                      /* влезает — растягиваем как Word */
+      } else if (limit > 8 && sum <= limit + 1) {
+        target = sum;                      /* не влезает в полосу — ширина своя */
+      } else {
+        return;                            /* места мало — оставляем окну */
+      }
+      if (!(target > 8)) return;
+      const k = target / sum;
+      const finals = want.map((w) => Math.max(Math.ceil(w), Math.round(w * k)));
+      t.style.tableLayout = 'fixed';
+      t.style.width = Math.round(finals.reduce((s, w) => s + w, 0) + 1) + 'px';
+      cols.forEach((c, i) => { c.style.width = finals[i] + 'px'; });
+      t.setAttribute('data-tw', '1');
+    });
+  } catch (e) { /* без этой подгонки столбцы сжимает окно */ }
+}
+
 /* Word не добавляет отбивку «после абзаца» у последнего абзаца в клетке:
    иначе каждая клетка выходит выше, чем в оригинале, и таблица ползёт вниз. */
 function cellTail(root) {
@@ -1684,6 +1762,7 @@ export async function renderDocxBody(bytes, el) {
   fixSymbolMarks(h.box);
   monoFonts(h.box);
   calmStyles(h);
+  tableWidths(h.box);
   docxComments(h.box);
   framePage(h);
   fitLineHeights(h.box);
