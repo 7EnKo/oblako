@@ -562,21 +562,36 @@ function lineBoxesIn(b, arTop, lh) {
   return tops;
 }
 
+/* Нумерация строк — свойство раздела: Word показывает номера только там, где
+   её включил сам файл, и считает строки этой же части — соседние части, где
+   номера не показываются, в счёт не идут. Строки внутри таблиц тоже не в счёт,
+   как и в Word. */
 function lineNumbers(box) {
-  const cfg = docxLineNum;
-  if (!cfg) return;
+  const cfgs = docxLineNums;
+  if (!cfgs || !cfgs.length) return;
   let secs = [];
   try { secs = Array.prototype.slice.call(box.querySelectorAll('section.docx')); } catch (e) { return; }
-  const countBy = Math.max(1, cfg.countBy || 1);
-  const start = Math.max(0, cfg.start || 1);
-  const dist = Math.round((cfg.distance || 360) / 15);
-  const continuous = String(cfg.restart || '') === 'continuous';
-  let counter = 0; /* сколько строк уже прошло от начала документа */
+  const cfgOf = (s) => {
+    const i = parseInt(s.getAttribute('data-sec'), 10);
+    return (i >= 0 && i < cfgs.length) ? cfgs[i] : null;
+  };
+  let counter = 0;   /* сколько строк прошло в части с нумерацией */
+  let prevSec = null;
   secs.forEach((s) => {
     if (s.classList.contains('docx-blank')) return;
+    const cfg = cfgOf(s);
+    /* Нет у части нумерации — нет и счёта: строки такой части в счёт не идут. */
+    if (!cfg) return;
+    const countBy = Math.max(1, cfg.countBy || 1);
+    const start = Math.max(0, cfg.start || 1);
+    const dist = Math.round((cfg.distance || 360) / 15);
+    const sid = s.getAttribute('data-sec');
+    const restart = String(cfg.restart || 'continuous');
+    if (restart === 'newPage') counter = 0;
+    else if (restart === 'newSection' && sid !== prevSec) counter = 0;
+    prevSec = sid;
     const art = s.querySelector('article');
     if (!art) return;
-    if (!continuous) counter = 0;
     let ar, cs, sr;
     try { ar = art.getBoundingClientRect(); cs = getComputedStyle(art); sr = s.getBoundingClientRect(); } catch (e) { return; }
     const padL = parseFloat(cs.paddingLeft) || 0;
@@ -595,6 +610,8 @@ function lineNumbers(box) {
       try { col = cols > 1 ? Math.round((b.getBoundingClientRect().left - ar.left - padL) / step) : 0; } catch (e) { col = 0; }
       if (col < 0) col = 0;
       if (col > cols - 1) col = cols - 1;
+      /* Строки таблицы в счёт не идут: Word их не нумерует. */
+      if (b.tagName === 'TABLE') return;
       const tops = lineBoxesIn(b, ar.top, lh);
       let hStep = lh;
       if (tops.length > 1) hStep = (tops[tops.length - 1] - tops[0]) / (tops.length - 1);
@@ -618,12 +635,28 @@ function lineNumbers(box) {
     });
   });
 }
-
 /* Считаем страницы во всех листах документа: файл мог быть разбит разрывами
    на части, и каждую часть мы делим дальше по высоте. */
 function paginate(box) {
   const list = Array.prototype.slice.call(box.querySelectorAll('section.docx'));
   if (!list.length) return 0;
+  /* К какой части файла относится каждый лист сборщика: у частей бывают свои
+     свойства (например, нумерация строк), а лист может быть разбит на
+     страницы — все его страницы должны помнить свою часть. Листов у сборщика
+     может выйти больше, чем частей в файле, поэтому сличаем их по размеру. */
+  try {
+    const sizes = docxSectSizes || [];
+    let si = 0;
+    list.forEach((s) => {
+      const w = Math.round(s.offsetWidth), h = Math.round(s.offsetHeight);
+      let found = -1;
+      for (let j = si; j < sizes.length; j++) {
+        const z = sizes[j];
+        if (z && Math.abs(z[0] - w) <= 8 && Math.abs(z[1] - h) <= 8) { found = j; break; }
+      }
+      if (found >= 0) { si = found; s.setAttribute('data-sec', String(found)); }
+    });
+  } catch (e) { /* без пометки части нумерации строк не будет */ }
   stripNotes(box);
   /* Примечания собираем по всему документу и нумеруем знаки по порядку от
      начала документа — так же, как это делает Word: номера идут подряд,
@@ -1338,7 +1371,9 @@ let docxTblHead = []; /* у каких таблиц файл просит пов
 let docxTblPad = []; /* внутренние поля ячеек каждой таблицы, в точках */
 let docxTblSpace = []; /* интервал абзацев из стиля таблицы: [множитель, отбивка] */
 let docxSectFrames = []; /* рамка листа по каждому разделу: у разных разделов она своя */
-let docxLineNum = null; /* нумерация строк в поле листа, если файл её задал */
+let docxLineNums = []; /* нумерация строк по разделам: у каждой части файла своя */
+let docxSectSizes = []; /* размеры листов по разделам — по ним сличаем листы сборщика */
+let docxLineNum = null; /* нумерация строк включена, если файл её задал */
 let docxFirstHead = false; /* первая страница идёт без шапки */
 let docxFirstFoot = false; /* первая страница идёт без подвала */
 let docxHeadNum = false;   /* в шапке файла стоит поле номера страницы */
@@ -1404,6 +1439,8 @@ function frameFromXml(xml) {
 async function unlinkStyles(bytes) {
   docxFrame = '';
   docxSectFrames = [];
+  docxLineNums = [];
+  docxSectSizes = [];
   docxLineNum = null;
   docxFirstHead = false;
   docxFirstFoot = false;
@@ -1450,19 +1487,35 @@ async function unlinkStyles(bytes) {
         const sects = dtext.match(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/g) || [];
         docxFirstHead = sects.some((s) => /<w:titlePg\b/.test(s) && !/<w:headerReference\b[^>]*w:type="first"/.test(s));
         docxFirstFoot = sects.some((s) => /<w:titlePg\b/.test(s) && !/<w:footerReference\b[^>]*w:type="first"/.test(s));
-        const lnm = /<w:lnNumType\b([^>]*)\/>/.exec(dtext);
-        if (lnm) {
+        /* Нумерация строк — свойство раздела, а не всего документа: она может
+           быть включена у одной части и выключена у остальных. Поэтому читаем
+           её по каждому разделу отдельно и помним ещё размеры листов: у
+           сборщика листов может выйти больше, чем разделов в файле, и тогда
+           сличаем их по размеру. */
+        docxLineNums = sects.map((t) => {
+          const lnm = /<w:lnNumType\b([^>]*)\/>/.exec(t);
+          if (!lnm) return null;
           const num = (k, d) => {
             const r = new RegExp('w:' + k + '="(-?\\d+)"').exec(lnm[1]);
             return r ? parseInt(r[1], 10) : d;
           };
-          docxLineNum = {
+          return {
             countBy: num('countBy', 1) || 1,
             start: num('start', 1) || 1,
             distance: num('distance', 360),
             restart: (/w:restart="([a-zA-Z]+)"/.exec(lnm[1]) || [, 'newPage'])[1]
           };
-        }
+        });
+        docxSectSizes = sects.map((t) => {
+          const sz = /<w:pgSz\b([^>]*)\/>/.exec(t);
+          if (!sz) return null;
+          const w = (/\bw:w="(\d+)"/.exec(sz[1]) || [])[1];
+          const h = (/\bw:h="(\d+)"/.exec(sz[1]) || [])[1];
+          if (!w || !h) return null;
+          /* Твипы — в точки окна: страница шириной 12240 твипов выходит 816 точек. */
+          return [parseInt(w, 10) / 15, parseInt(h, 10) / 15];
+        });
+        docxLineNum = docxLineNums.filter(Boolean)[0] || null;
         docxFrame = docxSectFrames.filter(Boolean)[0] || frameFromXml(dtext);
         docxNoteIds = (dtext.match(/<w:footnoteReference w:id="(-?\d+)"/g) || [])
           .map((s) => (/"(-?\d+)"/.exec(s) || [])[1]);
