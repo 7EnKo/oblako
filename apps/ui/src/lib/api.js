@@ -642,6 +642,16 @@ export async function readChatCopy(chatId) {
   } catch (e) { return null; }
 }
 
+/* Сколько бесед лежит в копии на устройстве — это показывает панель
+   «Источники», чтобы копия не была для вас невидимой. */
+export async function chatCopyCount() {
+  try {
+    if (typeof caches === 'undefined' || !caches.open) return -1;
+    const box = await caches.open(CHAT_CACHE);
+    return (await box.keys()).length;
+  } catch (e) { return -1; }
+}
+
 export async function writeChatCopy(chatId, data) {
   try {
     if (!chatId || !data || !data.msgs || !data.msgs.length) return;

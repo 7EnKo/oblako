@@ -5508,6 +5508,7 @@
      разбор. Открывается кнопкой «Источники» в шапке беседы. */
   let devOpen = false;
   let devCopyN = -1;                 /* сколько файлов ответов лежит в копии на устройстве */
+  let devChatN = -1;                 /* сколько бесед лежит в копии на устройстве */
   const SRC_TEXT = {
     device: 'с устройства — своя копия в браузере',
     host: 'из общей копии на нашем сервере',
@@ -5543,16 +5544,18 @@
     add('вложения', last('порция:вложения'));
     add('ответы', last('порция:ответы прочитаны'));
     add('порция на экране', last('беседа:порция на экране'));
+    add('показ из копии', last('беседа:копия на экране'));
     return parts.join(' · ');
   }
   async function devCount() {
     try {
-      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; return; }
-      const names = await caches.keys();
-      if (!names.length) { devCopyN = 0; return; }
-      const box = await caches.open(names[0]);
+      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; devChatN = -1; return; }
+      devChatN = await api.chatCopyCount();
+      /* Копий в браузере теперь две — файлы ответов и беседы, поэтому нужную
+         открываем по имени, а не «первую попавшуюся». */
+      const box = await caches.open('oblako-answers-v1');
       devCopyN = (await box.keys()).length;
-    } catch (e) { devCopyN = -1; }
+    } catch (e) { devCopyN = -1; devChatN = -1; }
   }
   function toggleDev() {
     devOpen = !devOpen;
@@ -5798,7 +5801,7 @@
       <div class="devp">
         <div class="devp-head">
           <span class="devp-t">Панель разработчика: откуда взят каждый ответ</span>
-          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'}</span>
+          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN}</span>
           <button class="chip small" on:click={toggleDev}>Скрыть</button>
         </div>
         <div class="devp-body">
