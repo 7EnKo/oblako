@@ -659,18 +659,89 @@ function paginate(box) {
   return total;
 }
 
+/* Примечания рецензента: Word выделяет кусок, к которому оставлено примечание,
+   розовой подложкой, обрамляет его тонкими полосками по краям и ставит рядом
+   знак с подписью автора — [Р1]. Сборщик ничего из этого не рисует, поэтому
+   метки в тексте расставляем сами — по разметке файла. */
+function docxComments(box) {
+  if (!box) return;
+  /* Разбиваем текстовые узлы по меткам: каждая метка встаёт на своё место
+     пустой пометкой, а сам знак метки из текста убирается. */
+  const split = (m) => {
+    const re = new RegExp('\u00a7CM' + m + '(\\d+)\u00a7', 'g');
+    const nodes = [];
+    const w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT, null);
+    let n;
+    while ((n = w.nextNode())) if (n.data.indexOf('\u00a7CM' + m) >= 0) nodes.push(n);
+    nodes.forEach((t) => {
+      const parts = t.data.split(re);
+      if (parts.length < 3) return;
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < parts.length; i++) {
+        if (i % 2) {
+          const sp = document.createElement('span');
+          sp.setAttribute('data-cm', m + parts[i]);
+          frag.appendChild(sp);
+        } else if (parts[i]) frag.appendChild(document.createTextNode(parts[i]));
+      }
+      if (t.parentNode) t.parentNode.replaceChild(frag, t);
+    });
+  };
+  split('S');
+  split('E');
+  const ids = [];
+  Array.prototype.slice.call(box.querySelectorAll('[data-cm]')).forEach((sp) => {
+    const k = sp.getAttribute('data-cm').slice(1);
+    if (ids.indexOf(k) < 0) ids.push(k);
+  });
+  const blockOf = (el) => el && el.closest && el.closest('p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote');
+  ids.forEach((id) => {
+    const S = box.querySelector('[data-cm="S' + id + '"]');
+    const E = box.querySelector('[data-cm="E' + id + '"]');
+    if (!S || !E) return;
+    const meta = docxCommentMeta[id] || {};
+    /* Подсвечиваем кусок, когда его начало и конец в одном абзаце — так он
+       размечен в файле и так виден в Word. Разметка через несколько абзацев
+       встречается в книгах; там знак всё равно встанет, а подложки не будет. */
+    if (blockOf(S) && blockOf(S) === blockOf(E)) {
+      try {
+        const r = document.createRange();
+        r.setStartAfter(S);
+        r.setEndBefore(E);
+        const wrap = document.createElement('span');
+        wrap.className = 'docx-comment';
+        wrap.appendChild(r.extractContents());
+        r.insertNode(wrap);
+      } catch (e) { /* без подложки знак всё равно поставим */ }
+    }
+    /* Знак примечания — сразу после куска, как в Word: [Р1]. */
+    const mk = document.createElement('span');
+    mk.className = 'docx-comment-mark';
+    mk.textContent = '[' + (meta.initials || '\u0420') + (meta.n || id) + ']';
+    if (E.parentNode) E.parentNode.insertBefore(mk, E.nextSibling);
+    if (S.parentNode) S.parentNode.removeChild(S);
+    if (E.parentNode) E.parentNode.removeChild(E);
+  });
+}
+
 /* Оформление, которое правим у себя: сборщик оставляет вокруг листа серую
    подложку, а нам нужен чистый лист на фоне окна. Заодно задаём вид правкам
-   рецензента — чтобы страницы Word и упрощённый вид показывали одно и то же. */
+   рецензента — так, как их показывает сам Word: и вставка, и удаление идут
+   красным цветом рецензента, вставка подчёркнута, удаление зачёркнуто,
+   а примечание выделено розовой подложкой с тонкими полосками по краям. */
 function calmStyles(h) {
   const st = document.createElement('style');
   st.textContent = '.docx-wrapper{background:transparent !important;padding:0 !important}' +
     '.docx-wrapper>section.docx{margin:0 auto 12px !important}' +
     '.docx-wrapper>section.docx:last-child{margin-bottom:0 !important}' +
-    'ins{text-decoration:none;background:rgba(61,220,132,.12);border-bottom:1px solid rgba(61,220,132,.55);border-radius:3px}' +
-    'del{color:#e08a84;text-decoration:line-through;opacity:.85}' +
-    '.docx-norev ins{background:none;border-bottom:0}' +
+    'ins{color:#D13438;text-decoration:underline;background:none;border:0}' +
+    'del{color:#D13438;text-decoration:line-through;opacity:1}' +
+    '.docx-comment{background:#F8DCDD;border-left:1px solid #D13438;border-right:1px solid #D13438}' +
+    '.docx-comment-mark{color:#D13438}' +
+    '.docx-norev ins{color:inherit;text-decoration:none}' +
     '.docx-norev del{display:none}' +
+    '.docx-norev .docx-comment{background:none;border:0}' +
+    '.docx-norev .docx-comment-mark{display:none}' +
     '.docx-notes{margin:10px 0 0;padding:7px 0 0 0;border:0;' +
     /* Разделитель сносок в Word — короткая тёмная черта у левого края,
        а не серая линия во всю ширину столбца. */
@@ -1259,6 +1330,7 @@ export function setDocxPageRevisions(el, on) {
    абзаца. Снимаем связку в разобранном файле, сам файл не трогаем. */
 let docxBasePt = 0; /* общий размер буквы документа, если он задан в файле */
 let docxNoteIds = []; /* номера сносок из файла в порядке их знаков в тексте */
+let docxCommentMeta = {}; /* примечания: номер по порядку и подпись автора для знака [Р1] */
 let docxHyphen = false; /* разрешены ли в файле переносы слов */
 let docxCtx = [];  /* стили, между соседними абзацами которых отбивки нет */
 let docxKeep = []; /* стили, которые не отрываются от следующего абзаца */
@@ -1274,6 +1346,10 @@ const COLBRK = '\u00a7CBR\u00a7'; /* метка разрыва колонки (�
 /* Метка знака табуляции: в ней едет список позиций из абзаца — «позиция, вид
    выравнивания, заполнитель» через запятую, позиции через точку с запятой. */
 const TBMARK = '\u00a7TB';
+/* Метка примечания рецензента: сборщик сам примечания не подсвечивает и знак
+   не ставит, поэтому отмечаем в тексте начало и конец выделенного куска
+   и по этим меткам рисуем ту же розовую подложку и знак [Р1], что в Word. */
+const CMMARK = '\u00a7CM';
 /* Виды позиций и заполнители в файле пишут словами — переводим в короткие знаки. */
 const TABVAL = { left: 'l', start: 'l', num: 'l', center: 'c', right: 'r', end: 'r', decimal: 'd', bar: 'b' };
 const TABLEAD = { none: 'n', dot: 'd', hyphen: 'h', underscore: 'u', middleDot: 'm', heavy: 'w' };
@@ -1339,6 +1415,7 @@ async function unlinkStyles(bytes) {
   docxTblPad = [];
   docxTblSpace = [];
   docxNoteIds = [];
+  docxCommentMeta = {};
   docxHyphen = false;
   let colBrkXml = null; /* разобранный файл с метками разрывов колонок */
   try {
@@ -1355,6 +1432,10 @@ async function unlinkStyles(bytes) {
       const m = /<w:autoHyphenation\b([^>]*)\/>/.exec(sx);
       docxHyphen = !!m && !/w:val="(0|false|off)"/.test(m[1]);
     }
+    /* Список примечаний рецензента: из него берём подпись автора — по ней
+       строится знак [Р1] рядом с выделенным куском, как это делает Word. */
+    let cxml = '';
+    try { const cf = zip.file('word/comments.xml'); if (cf) cxml = await cf.async('string'); } catch (e) { cxml = ''; }
     const doc = zip.file('word/document.xml');
     if (doc) {
       try {
@@ -1429,7 +1510,34 @@ async function unlinkStyles(bytes) {
         }
         const dbrk = drepl.replace(/<w:br\b[^>]*w:type="column"[^>]*\/>/g,
           '<w:t xml:space="preserve">' + COLBRK + '</w:t>');
-        if (dbrk !== dtext) colBrkXml = dbrk;
+        /* Примечания рецензента: сборщик не подсвечивает кусок, к которому
+           оставлено примечание, и не ставит знак — его видно только при
+           включённых примечаниях и совсем не так, как в Word. Размечаем
+           начало и конец куска своими метками, а по ним потом подсветим
+           кусок так же, как Word: розовой подложкой и тонкими полосками. */
+        let dcmm = dbrk;
+        if (dcmm.indexOf('<w:commentRange') >= 0) {
+          const order = [];
+          const seen = {};
+          const ridge = /<w:commentRange(?:Start|End) w:id="(\d+)"/g;
+          let rgi;
+          while ((rgi = ridge.exec(dcmm))) {
+            if (!seen[rgi[1]]) { seen[rgi[1]] = 1; order.push(rgi[1]); }
+          }
+          docxCommentMeta = {};
+          order.forEach((id, i) => {
+            const tag = new RegExp('<w:comment\\b[^>]*w:id="' + id + '"').exec(cxml);
+            const ini = tag ? (/\bw:initials="([^"]*)"/.exec(tag[0]) || [])[1] : '';
+            docxCommentMeta[id] = { n: i + 1, initials: (ini || '\u0420') };
+          });
+          dcmm = dcmm.replace(/<w:commentRangeStart w:id="(\d+)"\s*\/>/g, (s, id) =>
+              '<w:r><w:t xml:space="preserve">' + CMMARK + 'S' + id + '\u00a7</w:t></w:r>')
+            .replace(/<w:commentRangeEnd w:id="(\d+)"\s*\/>/g, (s, id) =>
+              '<w:r><w:t xml:space="preserve">' + CMMARK + 'E' + id + '\u00a7</w:t></w:r>')
+            /* Само примечание нам не нужно: место знака знаем по концу куска. */
+            .replace(/<w:commentReference w:id="\d+"\s*\/>/g, '');
+        }
+        if (dcmm !== dtext) colBrkXml = dcmm;
       } catch (e) { docxFrame = ''; docxNoteIds = []; }
     }
     const f = zip.file('word/styles.xml');
@@ -1523,6 +1631,7 @@ export async function renderDocxBody(bytes, el) {
   fixSymbolMarks(h.box);
   monoFonts(h.box);
   calmStyles(h);
+  docxComments(h.box);
   framePage(h);
   fitLineHeights(h.box);
   tabStops(h.box);
