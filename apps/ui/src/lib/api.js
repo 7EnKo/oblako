@@ -609,6 +609,74 @@ export async function answerParts(asset, fresh) {
    чтобы никто снаружи не мог затереть сам список отметок. */
 export function marks() { return tm.slice(); }
 
+/* ---------- копия переписки на устройстве ----------
+   Храним последнюю показанную порцию беседы: её хватает, чтобы нарисовать
+   беседу сразу после обновления страницы, не дожидаясь сети. Копия — не
+   замена службе: показ из неё тут же сверяется с беседой в аккаунте, и её
+   слово решает. Файлы ответов берём из своей копии файлов (или из общей
+   копии на нашем сервере), поэтому ни адреса, ни подписи в копии переписки
+   не нужны. */
+const CHAT_CACHE = 'oblako-chats-v1';
+const CHAT_CACHE_MAX = 30;           /* сколько бесед держим на устройстве */
+const CHAT_CACHE_TTL = 7 * 24 * 3600 * 1000;
+
+function chatKey(id) {
+  return location.origin + '/chat-copy/' + encodeURIComponent(String(id));
+}
+
+export async function readChatCopy(chatId) {
+  try {
+    if (!chatId || typeof caches === 'undefined' || !caches.open) return null;
+    const box = await caches.open(CHAT_CACHE);
+    const hit = await box.match(chatKey(chatId));
+    if (!hit) return null;
+    const data = await hit.json();
+    if (!data || !data.msgs || !data.msgs.length) return null;
+    /* Совсем старую копию не показываем: беседа с тех пор могла сильно
+       измениться, и мгновенный показ из неё был бы уже не в помощь. */
+    if (data.savedAt && (Date.now() - data.savedAt) > CHAT_CACHE_TTL) {
+      await box.delete(chatKey(chatId));
+      return null;
+    }
+    return data;
+  } catch (e) { return null; }
+}
+
+export async function writeChatCopy(chatId, data) {
+  try {
+    if (!chatId || !data || !data.msgs || !data.msgs.length) return;
+    if (typeof caches === 'undefined' || !caches.open) return;
+    const msgs = data.msgs.map((m) => {
+      /* Картинки-вставки к своему файлу берём у службы заново: их адреса со
+         временем перестают открываться, а копия должна показываться и через
+         день. Текст, шаги и адреса файлов ответов менять не нужно — они и так
+         постоянные. */
+      const at = (m.attachments || []).map((a) => {
+        if (!a || !a.preview) return a;
+        const b = Object.assign({}, a);
+        delete b.preview;
+        return b;
+      });
+      return Object.assign({}, m, { attachments: at });
+    });
+    const body = JSON.stringify({ title: data.title || '', at: Number(data.at || 0), msgs: msgs, savedAt: Date.now() });
+    const box = await caches.open(CHAT_CACHE);
+    await box.put(chatKey(chatId), new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8' } }));
+    /* Копий не должно быть слишком много: отпускаем самые давние записи. */
+    const keys = await box.keys();
+    if (keys.length > CHAT_CACHE_MAX) {
+      const infos = [];
+      for (const k of keys) {
+        let t = 0;
+        try { const r = await box.match(k); const d = r ? await r.json() : null; t = (d && d.savedAt) || 0; } catch (e) { t = 0; }
+        infos.push({ k: k, t: t });
+      }
+      infos.sort((a, b) => a.t - b.t);
+      for (let i = 0; i + CHAT_CACHE_MAX < infos.length; i++) await box.delete(infos[i].k);
+    }
+  } catch (e) { /* копия — дело необязательное */ }
+}
+
 /* Сведения о файлах (размер, дата, картинка-превью) — одним запросом на пачку.
    Один и тот же файл не спрашиваем дважды: держим недолгую память в браузере,
    чтобы предпросмотр открывался сразу. */
