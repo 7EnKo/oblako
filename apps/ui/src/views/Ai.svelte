@@ -596,9 +596,10 @@
        в прошлый раз, и листание к началу ленты шло мимо новых сообщений. */
     histCreate = Date.now();
     histPage = 1;
-    /* Показана целая страница — старшие записи почти наверняка есть:
-       тогда кнопку показываем. */
-    histHasMore = snap.length >= HIST_SIZE;
+    /* Про старшие записи копия ничего не говорит: в ней только самое свежее.
+       Поэтому кнопку «Загрузить ещё» по длине копии не прячем — пусть решает
+       служба, её ответ поправит это при первой же сверке. */
+    histHasMore = !!d.chatId;
     d.loaded = true;
     messages = toUi(snap.length > HIST_SIZE ? snap.slice(-HIST_SIZE) : snap);
     api.mark('беседа:копия на экране', performance.now() - openAt, { реплик: messages.length, своя_копия: true });
@@ -638,22 +639,27 @@
          продолжаем показывать с того же места. Спрашивать про это службу
          будем только после свежей сверки — см. ниже. */
     }).catch(() => {});
-    /* И только потом тихо сверяемся с беседой в аккаунте: если там
-       появилось новое, оно допишется к уже показанному. */
-    if (d.chatId) histFill.then(() => {
-      if (currentId !== d.id || busy) return;
-      refreshNewest(d).then(() => {
-        if (currentId !== d.id) return;
-        tailFresh = true;      /* службу спросили — теперь её слово решает */
-        /* К низу тянемся только если читатель и так внизу: иначе тихая
-           сверка выдёргивала вид вниз прямо во время чтения истории. */
-        if (nearLogBottom()) { stickBottom = true; scrollDown(); }
-        /* Ленту НЕ стираем: продолжение ответа соберёт её заново само,
-           а если служба промолчит — останется прежний показ. */
-        maybeRestore(d);
-        liveTakeOver(d);
-        if (!busy) watchTail(d, true);
-      });
+    /* Свежую сверку заводим сразу, не дожидаясь чтения файлов ответов.
+       На беседе с большим ответом именно это ожидание держало экран
+       без идущей генерации и без новых сообщений десятки секунд. */
+    if (d.chatId) freshCheck(d);
+  }
+
+  /* Тихо сверяемся с беседой в аккаунте: если там появилось новое, оно
+     допишется к уже показанному. */
+  function freshCheck(d) {
+    if (currentId !== d.id || busy) return;
+    refreshNewest(d).then(() => {
+      if (currentId !== d.id) return;
+      tailFresh = true;      /* службу спросили — теперь её слово решает */
+      /* К низу тянемся только если читатель и так внизу: иначе тихая
+         сверка выдёргивала вид вниз прямо во время чтения истории. */
+      if (nearLogBottom()) { stickBottom = true; scrollDown(); }
+      /* Ленту НЕ стираем: продолжение ответа соберёт её заново само,
+         а если служба промолчит — останется прежний показ. */
+      maybeRestore(d);
+      liveTakeOver(d);
+      if (!busy) watchTail(d, true);
     });
   }
 
@@ -856,6 +862,12 @@
     let doneN = 0;
     if (onStep) onStep(0, need.length);
     await Promise.all(need.map(async (m) => {
+      /* Ответ, который пишется прямо сейчас, ведёт живой поток: файл ответа его
+         не переписывает, иначе уже показанный ход мог бы откатиться назад. */
+      if (busy && messages.length && messages[messages.length - 1] === m) {
+        doneN++; if (onStep) onStep(doneN, need.length);
+        return;
+      }
       /* У дописывающегося ответа — свежая версия файла, у готового — обычная. */
       try {
         const r = await readAnswer(m.asset, !m.over).catch(() => null);
@@ -1211,10 +1223,6 @@
     }
     if (r.name) d.title = r.name;
     const list = toUi(r.list);
-    /* Ответы всей порции читаем до показа: сообщение появляется на экране
-       целым — текст, шаги и файлы вместе, без промежуточных видов. */
-    await fillListWhole(list);
-    if (currentId !== token) return;
     histCreate = Date.now();
     histPage = 1;
     histHasMore = !!r.hasMore;
@@ -1222,8 +1230,10 @@
     keepLocalTail(list);
     messages = list.length > HIST_SIZE ? list.slice(-HIST_SIZE) : list;
     dialogs = dialogs.slice();
-    /* Показ запоминаем на этой странице: следующее открытие этой же беседы
-       нарисуется из него сразу, а службу спросим вдогонку. */
+    /* Строки беседы показываем сразу, как только они пришли от службы, а не
+       после чтения файлов ответов. Раньше порция ждала все ответы целиком —
+       и на беседе с большим идущим ответом экран оставался пустым десятки
+       секунд, а вместе с ним не было видно и самого хода генерации. */
     storeMsgs(d, messages);
     api.mark('беседа:порция на экране', performance.now() - openAt, { реплик: messages.length, всего_в_порции: list.length });
     tailFresh = true;
@@ -1236,6 +1246,13 @@
     maybeRestore(d);
     liveTakeOver(d);
     if (!busy) watchTail(d, true);
+    /* Тексты, шаги и файлы ответов дочитываем вдогонку — каждый ответ
+       встаёт на своё место, когда готов. */
+    histFill = fillListWhole(list).then(() => {
+      if (currentId !== token) return;
+      /* Слепок беседы обновляем, когда ответы дочитаны. */
+      storeMsgs(d, messages);
+    }).catch(() => {});
   }
 
   async function loadRemote(d, keep) {
@@ -1260,16 +1277,18 @@
       dialogs = dialogs.slice();
       scrollDown();
       if (histHasMore) scheduleOlder(d);
-      histFill = fillAnswers(list);
-      await histFill;
-      if (currentId !== d.id) return;
-      if (histHasMore && !histPrefetch) scheduleOlder(d);
-      /* Полный слепок беседы: текст, вложения и готовые файлы ответов. */
-      storeMsgs(d, messages);
-      scrollDown();
+      /* Живой ход генерации включаем сразу по строкам: тексты и файлы ответов
+         дочитываются вдогонку, не задерживая ни показ, ни присмотр. */
       watchTail(d, true);
       maybeRestore(d);
       liveTakeOver(d);
+      histFill = fillAnswers(list).then(() => {
+        if (currentId !== d.id) return;
+        if (histHasMore && !histPrefetch) scheduleOlder(d);
+        /* Полный слепок беседы: текст, вложения и готовые файлы ответов. */
+        storeMsgs(d, messages);
+        scrollDown();
+      }).catch(() => {});
     } catch (e) {
       /* Беседу уже сменили — в открытую ничего не пишем. */
       if (currentId !== d.id) return;
@@ -1291,6 +1310,10 @@
          обмена — и показ пересобирался без своего сообщения с идущим ответом. */
       const r = await readPage(d.chatId, 1, HIST_SIZE);
       if (currentId !== d.id) return;
+      /* Служба сказала, есть ли записи старше показанной порции: по её слову
+         живёт кнопка «Загрузить ещё». Старше мы ещё не листали (histPage 1) —
+         значит её ответ и есть правда про глубину. */
+      if (histPage <= 1) histHasMore = !!r.hasMore;
       const fresh = r.list || [];
       if (!fresh.length) return;
       const merged = mergeFresh(messages, fresh);
@@ -1845,13 +1868,15 @@
       const older = dropKnown(list);
       if (!older.length) return;
       if (currentId !== d.id) return;
-      /* Ответы всей порции читаем ДО вставки: на экран порция выходит одним
-         куском, целиком, поэтому лента не дёргается, а место чтения стоит. */
-      await fillListWhole(older);
-      if (currentId !== d.id) return;
+      /* Строки старых сообщений встают сразу, а ответы дочитываются в них
+         вдогонку. Раньше порция ждала все свои ответы целиком — и на беседе
+         с большими ответами кнопка «Загрузить ещё» замолкала надолго. */
       await placeOlder(d, older, anchorId);
       if (histHasMore) scheduleOlder(d);
       api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page });
+      fillListWhole(older).then(() => {
+        if (currentId === d.id) storeMsgs(d, messages);
+      }).catch(() => {});
     } catch (e) {
       /* Связь подвела — кнопку не убираем: пусть читатель попробует снова.
          Спрятав её здесь, мы лишали бы его старых сообщений до перезагрузки. */
@@ -1867,9 +1892,18 @@
   function dropKnown(list) {
     const ids = new Set();
     const keys = new Set();
-    messages.forEach((m) => { if (m.messageId) ids.add(m.messageId); const t = String(m.text || '').trim(); if (t.length >= 8) keys.add(sameKey(m)); });
+    messages.forEach((m) => {
+      if (m.messageId) ids.add(m.messageId);
+      /* Узнавать по тексту — только запасной путь, для сообщений без номера.
+         Иначе второй такой же вопрос («продолжай») пропадал из старых порций
+         вместе со своим ответом: его принимали за уже показанное. */
+      else {
+        const t = String(m.text || '').trim();
+        if (t.length >= 8) keys.add(sameKey(m));
+      }
+    });
     return (list || []).filter((m) => {
-      if (m.messageId && ids.has(m.messageId)) return false;
+      if (m.messageId) return !ids.has(m.messageId);
       const t = String(m.text || '').trim();
       if (t.length >= 8 && keys.has(sameKey(m))) return false;
       return true;
@@ -2211,7 +2245,11 @@
       let at = Math.max(0, Math.min(g.at | 0, text.length));
       if (at < pos) at = pos;
       if (at > pos) out.push({ kind: 'text', text: text.slice(pos, at) });
-      out.push({ kind: 'think', group: g, active: !!st.active && i === parts.length - 1 });
+      /* Пометим последний блок ещё не закрытого обмена: его время и
+         счётчик инструментов — пока не итог, и мы показываем это знаком
+         «…», чтобы вид не читался как завершённый. */
+      out.push({ kind: 'think', group: g, active: !!st.active && i === parts.length - 1,
+        open: i === parts.length - 1 && !m.canceled && !m.over && !(Number(m.answerTime || 0) > 0) });
       pos = at;
     }
     if (pos < text.length) out.push({ kind: 'text', text: text.slice(pos) });
@@ -2236,7 +2274,8 @@
         const piece = notes.length ? cutNotes(text, pos, at, notes) : text.slice(pos, at);
         if (String(piece).trim()) out.push({ kind: 'text', text: piece });
       }
-      out.push({ kind: 'think', group: g, active: !!st.active && g === parts[parts.length - 1] });
+      out.push({ kind: 'think', group: g, active: !!st.active && g === parts[parts.length - 1],
+        open: g === parts[parts.length - 1] && !m.canceled && !m.over && !(Number(m.answerTime || 0) > 0) });
       pos = at;
     }
     if (pos < text.length) {
@@ -5935,7 +5974,7 @@
                             {#if seg.active && liveSteps(m)}Обдумываю…{:else}Размышление{/if}
                           </span>
                           <span class="think-meta">
-                            {#if stepsSecs(g, m)}{fmtSecs(stepsSecs(g, m))}{/if}{#if stepsSecs(g, m) && groupTools(g, m)} · {/if}{#if groupTools(g, m)}Вызвано {groupTools(g, m)} {wordTools(groupTools(g, m))}{/if}
+                            {#if stepsSecs(g, m)}{fmtSecs(stepsSecs(g, m))}{#if seg.open && !(seg.active && liveSteps(m))}…{/if}{/if}{#if stepsSecs(g, m) && groupTools(g, m)} · {/if}{#if groupTools(g, m)}Вызвано {groupTools(g, m)} {wordTools(groupTools(g, m))}{/if}
                           </span>
                           <span class="think-caret" class:rot={isThinkOpen(m, si)}>
                             <svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
