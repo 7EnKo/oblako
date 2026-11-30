@@ -1800,7 +1800,7 @@
   /* Ставим порцию старых строк на место и удерживаем место чтения. Строки
      встают сразу, а ответы (текст и файлы) подставляются в них по мере
      чтения — как в официальной ленте. */
-  async function placeOlder(d, older, anchorId) {
+  async function placeOlder(d, older, anchorId, ready) {
     const fix = captureAnchor(anchorId || (messages.length ? messages[0].id : ''));
     messages = older.concat(messages);
     await tick();
@@ -1810,8 +1810,11 @@
     requestAnimationFrame(() => { if (fix) fix(); });
     storeMsgs(d, messages);
     memNote('порция');
-    if (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)
-        || older.some((m) => (m.attachments || []).some((a) => a && !a.preview))) {
+    /* Если порцию уже прочитали целиком перед постановкой (кнопка «Загрузить
+       ещё»), здесь ничего добирать не нужно: иначе сообщения дозаполнялись бы
+       на глазах уже после показа. */
+    if (!ready && (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)
+        || older.some((m) => (m.attachments || []).some((a) => a && !a.preview)))) {
       prefill(older).then(() => { storeMsgs(d, messages); }).catch(() => {});
     }
   }
@@ -1868,15 +1871,16 @@
       const older = dropKnown(list);
       if (!older.length) return;
       if (currentId !== d.id) return;
-      /* Строки старых сообщений встают сразу, а ответы дочитываются в них
-         вдогонку. Раньше порция ждала все свои ответы целиком — и на беседе
-         с большими ответами кнопка «Загрузить ещё» замолкала надолго. */
-      await placeOlder(d, older, anchorId);
+      /* Порцию открываем целиком: сперва дочитываем файлы всех её ответов,
+         и только потом ставим строки одним куском. Показывать строки раньше
+         нельзя — сообщения выходили бы полупустыми и дозаполнялись на глазах
+         у читателя. Ждать приходится по-честному, поэтому на это время кнопка
+         показывает «Загружаем более старые…». */
+      await fillListWhole(older);
+      if (currentId !== d.id) return;
+      await placeOlder(d, older, anchorId, true);
       if (histHasMore) scheduleOlder(d);
       api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page });
-      fillListWhole(older).then(() => {
-        if (currentId === d.id) storeMsgs(d, messages);
-      }).catch(() => {});
     } catch (e) {
       /* Связь подвела — кнопку не убираем: пусть читатель попробует снова.
          Спрятав её здесь, мы лишали бы его старых сообщений до перезагрузки. */
