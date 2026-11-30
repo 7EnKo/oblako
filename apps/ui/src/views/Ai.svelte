@@ -1854,8 +1854,14 @@
       const mine = histPrefetch && histPrefetch.chatId === d.chatId && histPrefetch.dialogId === d.id && histPrefetch.page === page ? histPrefetch : null;
       /* Порция уже в пути: второй раз не просим, а дожидаемся этой же. */
       if (mine && mine.busy) {
+        /* Порция уже в пути. Дожидаемся именно её: раньше ожидание обрывалось
+           через четыре секунды, и следом уходил второй запрос — читатель ждал
+           два ответа службы подряд вместо одного. Свой срок оставляем только
+           как страховку от молчания службы. */
         if (mine.promise) {
-          try { await Promise.race([mine.promise, new Promise((z) => setTimeout(z, 4000))]); } catch (e) { /* ниже попросим заново */ }
+          try {
+            await Promise.race([mine.promise, new Promise((z) => setTimeout(z, 30000))]);
+          } catch (e) { /* ниже попросим заново */ }
         }
         await tick();
         if (currentId !== d.id) return;
@@ -5624,6 +5630,38 @@
      в фоне (сообщения проявляются по мере готовности). «Целиком» — порция
      дочитывается полностью и только потом показывается одним куском.
      Выбор читателя помним на устройстве. */
+  /* Номер открытого выпуска: виден в шапке, чтобы можно было сразу понять,
+     какая сборка работает у читателя. Берём прямо из имени набора страницы. */
+  const buildTag = (() => {
+    try {
+      const src = Array.from(document.querySelectorAll('script[src]')).map((x) => x.src)
+        .filter((x) => /assets\/index-[a-z0-9]+\.js/.test(x))[0] || '';
+      const m = src.match(/index-([a-z0-9]+)\.js/);
+      return m ? m[1].slice(0, 7) : '';
+    } catch (e) { return ''; }
+  })();
+
+  /* Раз в минуту сверяем, не вышел ли новый выпуск: страница в браузере может
+     жить открытой часами, и тогда читатель остаётся на прежней сборке, ничего
+     об этом не зная. Нашли новый — показываем кнопку «Обновить». */
+  let staleBuild = '';
+  async function checkBuild() {
+    try {
+      const url = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
+      const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+      if (!r || !r.ok) return;
+      const t = await r.text();
+      const m = t.match(/assets\/index-([a-z0-9]+)\.js/);
+      const tag = m ? m[1].slice(0, 7) : '';
+      if (tag && buildTag && tag !== buildTag && tag !== staleBuild) staleBuild = tag;
+    } catch (e) { /* не мешаем работе */ }
+  }
+  onMount(() => {
+    const h = setInterval(checkBuild, 60000);
+    const t = setTimeout(checkBuild, 2500);
+    return () => { clearInterval(h); clearTimeout(t); };
+  });
+
   const PARTIAL_KEY = 'tb.ai.showMessages';
   let partialLoad = true;
   try { partialLoad = localStorage.getItem(PARTIAL_KEY) !== 'celikom'; } catch (e) { partialLoad = true; }
@@ -5915,6 +5953,15 @@
         </div>
       </div>
       <div class="head-btns">
+        {#if staleBuild}
+          <button class="chip on" title="На сайте уже новый выпуск: нажмите, чтобы открыть его" on:click={() => location.reload()}>
+            Обновить до {staleBuild}
+          </button>
+        {:else if buildTag}
+          <button class="chip" title="Какая сборка сейчас открыта в браузере. Если номер не меняется после обновления страницы — браузер показывает прежний выпуск" on:click={() => location.reload()}>
+            Сборка {buildTag}
+          </button>
+        {/if}
         <button class="chip" class:on={!partialLoad} title="Как показывать загружаемые сообщения. Сразу: строки видны, как только служба отдала порцию, а ответы и файлы догружаются в фоне. Целиком: порция дочитывается полностью и только потом показывается одним куском" on:click={togglePartial}>
           Сообщения: {partialLoad ? 'сразу' : 'целиком'}
         </button>
