@@ -272,7 +272,7 @@ export function noteChunk(st, o) {
   /* Пошёл текст ответа — текущий блок размышления закрываем: следующее
      размышление начнётся отдельным блоком, как в самом клиенте. */
   const gLast = st.parts[st.parts.length - 1];
-  if (gLast && (gLast.items || []).length) gLast.closed = true;
+  if (gLast) gLast.closed = true;
   const brk = !!st.brk;
   st.brk = false;
   const canMerge = !brk && !!(last && last.at + last.len === at && last.tail === tail
@@ -640,7 +640,7 @@ export function ingestSteps(state, p, ctx) {
   if (type === 'text') {
     const st0 = state ? cloneState(state) : newSteps();
     const gl = st0.parts && st0.parts[st0.parts.length - 1];
-    if (gl && (gl.items || []).length) gl.closed = true;
+    if (gl) gl.closed = true;
     return st0;
   }   /* текст ведём отдельно, в самом сообщении */
   const c = ctx || {};
@@ -785,7 +785,12 @@ export function ingestStepsPayloads(state, payloads, opts) {
         seenLen[id] = str(seenText[id]).length;
       }
       const gl = st.parts && st.parts[st.parts.length - 1];
-      if (has(id) && gl && (gl.items || []).length) gl.closed = true;
+      /* Блок закрываем даже пустым: служба поднимает «блок обдумывания» в
+         самом начале хода и тут же закрывает его без шагов, а слова человеку
+         пишет уже после. Если такой пустой блок не закрыть, следующие за
+         текстом вызовы инструментов попадут в него, и текст нарисуется
+         ПОСЛЕ блока с инструментами вместо «до» него. */
+      if (has(id) && gl) gl.closed = true;
       return;
     }
     const live = !!(opts && opts.live);

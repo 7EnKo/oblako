@@ -209,6 +209,12 @@
   let liveDraftSteps = null;
   let draftFlush = 0;
   let resumeRebuild = false;
+  /* Возврат к своему ответу: служба проигрывает накопленное С НАЧАЛА.
+     resumeBehind — показ пока стоит на месте (человек уже читает этот ответ),
+     resumeLen — сколько знаков проиграл поток с самого начала. Как только
+     поток доходит до показанного места, дальше показываем только новое. */
+  let resumeBehind = false;
+  let resumeLen = 0;
   /* Номера ответа, по которым привязка к потоку уже не удалась: второй раз
      к тому же ответу не ломимся — доводим присмотром за беседой. */
   let failedResume = '';
@@ -226,7 +232,43 @@
      замолчало ли соединение — тогда отпускаем его и добираем ответ из
      беседы, а не ждём вечно. */
   let lastChunkAt = 0;
+  /* Когда от потока последний раз пришёл хоть какой-то байт. Служба шлёт
+     служебные пометки и без нового текста — по ним видно, что связь жива,
+     хотя лента шагов сейчас не растёт. */
+  let lastByteAt = 0;
   let resumeQuiet = 0;
+  /* Пока ответ пишется, поток время от времени замолкает: отдал накопленное
+     и молчит, не закрывая обмен (обычно это долгое раздумье). В такую тишину
+     показ подтягиваем из самой беседы — иначе текст ответа и лента шагов
+     замирают на том, что успело прийти, хотя служба всё это время работает. */
+  let quietPull = 0;
+  const STREAM_QUIET_MS = 5000;
+  const QUIET_PULL_MS = 4000;
+  /* Поток к службе служба закрывает после каждой порчи связи, а новый поток
+     снова отдаёт ход рассуждений. Прежде первый обрыв принимался за
+     окончательный — и лента размышлений замирала до самого конца ответа, хотя
+     служба работала и кнопка «Остановить» горела. Отсюда две отметки: сколько
+     поток может молчать, прежде чем сочтём связь мёртвой, и как часто вообще
+     позволено переподключаться (чтобы не было бури из соединений). */
+  /* Сколько терпеть без новых шагов ответа, прежде чем перечитать хвост
+     заново. Служба отдаёт накопленное при каждом подключении, а сама по
+     ходу шлёт далеко не всё: без этой докачки лента догоняла бы вершину
+     раз в полминуты, а то и реже. */
+  const STREAM_REFRESH_MS = 12000;
+  const STREAM_ATTACH_MS = 8000;
+  /* Свежий ход размышлений после закрытия связи служба отдаёт только при
+     новом подключении (там весь ответ с начала). Ходить за ним часто — дорого,
+     редко — лента отстаёт. Поэтому шаг выбирается сам: если за прошлое
+     подключение вершина ответа продвинулась, следующее берём скоро; если нет —
+     ждём дольше. Так лента не отстаёт, когда ответ пишется, и не гоняет его
+     зря, когда он стоит. */
+  const STREAM_QUICK_MS = 8000;
+  const STREAM_SLOW_MS = 30000;
+  let streamSilentTarget = STREAM_SLOW_MS;
+  let streamOpenedAt = 0;
+  let tipAtRenew = -1;
+  let lastStreamAttachAt = 0;
+  let streamAttachTries = 0;
   /* Присмотр за ответом, который остался недописанным после перезагрузки:
      один путь догона — пока живой поток ведёт ответ, слушаем поток; поток
      отвалился — читаем файл ответа до слова службы «ответ закончен». */
@@ -776,6 +818,10 @@
            уже собрана, а сами события хранить незачем. */
         events: over ? [] : (m.events || (old && old.events) || []),
         thinkOpen: (old && typeof old.thinkOpen === 'boolean') ? old.thinkOpen : undefined,
+        /* Какие блоки размышления человек раскрыл, а какие нет. Без переноса
+           этой отметки пересборка реплики (сверка с беседой, возврат к потоку)
+           снова сжимала уже раскрытый блок — он сворачивался на глазах. */
+        thinkParts: (old && old.thinkParts) ? Object.assign({}, old.thinkParts) : undefined,
         /* Секунды, что мы считаем сами, пока ответ дописывается после
            перезагрузки: настоящего хода рассуждений ещё нет. */
         thinkSecs: Number((old && old.thinkSecs) || 0),
@@ -1461,6 +1507,9 @@
         /* События ответа переносим вместе с лентой: из них она собирается,
            когда сообщение перестраивается (например, после сверки с беседой). */
         if (m.events && m.events.length && !(next.events && next.events.length)) next.events = m.events;
+        /* Раскрытые блоки размышления переносим вместе с лентой: иначе при
+           пересборке реплики по беседе они снова сжимались. */
+        if (m.thinkParts && !next.thinkParts) next.thinkParts = m.thinkParts;
         if (m.docModify) next.docModify = true;
         if (m.meituModify) next.meituModify = true;
         /* Считаем реплику найденной всегда: иначе она попадёт в список
@@ -2004,6 +2053,7 @@
   /* ---------- ответ ---------- */
   function closeStream() {
     stopQuietResume();
+    stopQuietPull();
     if (stream) { stream.cancel(); stream = null; }
   }
 
@@ -2193,9 +2243,17 @@
   /* Группы ленты в безопасном виде: без пустышек и без чужих полей. */
   function okParts(st) {
     const raw = (st && Array.isArray(st.parts)) ? st.parts : [];
+    /* Каждому блоку даём устойчивое имя по порядку его появления. Блоки
+       добавляются только в конец, поэтому это имя не меняется, когда лента
+       строится заново, и раскрытость блока не съезжает на соседний блок.
+       Прежняя примета — номер места в собранной ленте — как раз съезжала:
+       при новом событии хвостовой блок то появлялся, то пропадал, и места
+       всех блоков сдвигались. */
     return raw
-      .filter((g) => g && typeof g === 'object')
-      .map((g) => (Array.isArray(g.items) ? g : Object.assign({}, g, { items: partItems(g) })))
+      .map((g, i) => (g && typeof g === 'object')
+        ? Object.assign({}, g, { bid: 'g' + i, items: partItems(g) })
+        : null)
+      .filter(Boolean)
       .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
   }
 
@@ -2275,14 +2333,21 @@
     let pos = 0;
     for (let i = 0; i < parts.length; i++) {
       const g = parts[i];
-      if (!partItems(g).length) continue;
+      /* Пустой блок размышления (в нём ни одного шага) прежде не рисовался
+         вовсе — и слова вставали самым верхом, без пометки о том, что
+         размышление закончилось. В самом клиенте пометка есть. Оставляем такой
+         блок, если после него идут слова, и рисуем у него одну пометку. */
+      const its = partItems(g);
+      const bare = !its.length && !!g.closed && (Number(g.at) || 0) < text.length;
+      if (!its.length && !bare) continue;
       let at = Math.max(0, Math.min(g.at | 0, text.length));
       if (at < pos) at = pos;
       if (at > pos) out.push({ kind: 'text', text: text.slice(pos, at) });
       /* Пометим последний блок ещё не закрытого обмена: его время и
          счётчик инструментов — пока не итог, и мы показываем это знаком
          «…», чтобы вид не читался как завершённый. */
-      out.push({ kind: 'think', group: g, active: !!st.active && i === parts.length - 1,
+      out.push({ kind: 'think', group: g, bid: g.bid || ('g' + i), bare: bare,
+        active: !!st.active && i === parts.length - 1,
         open: i === parts.length - 1 && !m.canceled && !m.over && !(Number(m.answerTime || 0) > 0) });
       pos = at;
     }
@@ -2297,7 +2362,12 @@
     const notes = noteRanges(m);
     const tail = all.length ? all[all.length - 1] : null;
     const live = liveSteps(m);
-    const parts = all.filter((g) => partItems(g).length || (g === tail && st.active && live));
+    /* Пустой блок размышления (в нём ни одного шага) прежде не рисовался вовсе:
+       слова вставали самым верхом, без пометки о том, что размышление
+       закончилось, — а в самом клиенте такая пометка есть. Оставляем такой блок
+       в ленте, если после него идут слова, и рисуем у него одну пометку. */
+    const parts = all.filter((g) => partItems(g).length || (g === tail && st.active && live)
+      || (!partItems(g).length && !!g.closed && (Number(g.at) || 0) < text.length));
     const out = [];
     let pos = 0;
     for (let i = 0; i < parts.length; i++) {
@@ -2308,7 +2378,9 @@
         const piece = notes.length ? cutNotes(text, pos, at, notes) : text.slice(pos, at);
         if (String(piece).trim()) out.push({ kind: 'text', text: piece });
       }
-      out.push({ kind: 'think', group: g, active: !!st.active && g === parts[parts.length - 1],
+      const bare = !partItems(g).length;
+      out.push({ kind: 'think', group: g, bid: g.bid || ('g' + i), bare: bare && !(g === tail && st.active && live),
+        active: !!st.active && g === parts[parts.length - 1],
         open: g === parts[parts.length - 1] && !m.canceled && !m.over && !(Number(m.answerTime || 0) > 0) });
       pos = at;
     }
@@ -2565,13 +2637,13 @@
 
   /* "Развернуть всё" / "Свернуть всё" — раскрыть или сжать сразу все блоки. */
   function anyThinkClosed() {
-    return messages.some((m) => m.steps && hasParts(m.steps) && answerSegments(m).some((seg, si) => seg.kind === 'think' && !isThinkOpen(m, si)));
+    return messages.some((m) => m.steps && hasParts(m.steps) && answerSegments(m).some((seg) => seg.kind === 'think' && !isThinkOpen(m, seg.bid)));
   }
   function toggleThinkAll() {
     const open = anyThinkClosed();
     messages.forEach((m) => { if (m.steps && (hasParts(m.steps) || (m.steps.active || (m.steps.items && m.steps.items.length)))) patch(m.id, (x) => {
       const map = {};
-      answerSegments(x).forEach((seg, si) => { if (seg.kind === 'think') map[si] = open; });
+      answerSegments(x).forEach((seg) => { if (seg.kind === 'think') map[seg.bid] = open; });
       if (!Object.keys(map).length) map['0'] = open;
       x.thinkParts = Object.assign({}, x.thinkParts || {}, map);
       x.thinkOpen = undefined;
@@ -2754,10 +2826,14 @@
   function watchQuietResume(token) {
     stopQuietResume();
     lastChunkAt = Date.now();
+    /* Отдельная отметка для этого сторожа: lastChunkAt — это когда поток
+       в последний раз что-то принёс, и подменять его нельзя, иначе догон
+       тихого потока (см. startQuietPull) посчитает поток живым. */
+    let mark = Date.now();
     const step = async () => {
       resumeQuiet = 0;
       if (currentId !== token || !busy) return;
-      if (Date.now() - lastChunkAt > QUIET_MS) {
+      if (Date.now() - Math.max(lastChunkAt, mark) > QUIET_MS) {
         /* Молчание — это чаще всего раздумье, а не обрыв. Спросим службу:
            если ответ ещё идёт, ждём дальше и поток не трогаем. */
         const d0 = liveDlg();
@@ -2771,7 +2847,7 @@
         if (currentId !== token || !busy) return;
         if (going) {
           dbg('тишина:ответ ещё идёт, ждём дальше');
-          lastChunkAt = Date.now();
+          mark = Date.now();
           resumeQuiet = setTimeout(step, 8000);
           return;
         }
@@ -2779,6 +2855,8 @@
         closeStream();
         busy = false;
         resumeRebuild = false;
+        resumeBehind = false;
+        resumeLen = 0;
         /* Привязка замолчала — ждать больше нечего: гасим показ вместе с
            «Обдумываю…», ответ доберётся обычным путём, из беседы. */
         endRecover();
@@ -2799,6 +2877,48 @@
 
   function stopQuietResume() {
     if (resumeQuiet) { clearTimeout(resumeQuiet); resumeQuiet = 0; }
+  }
+
+  /* Догон тихого потока: пока ответ идёт, а поток молчит, читаем беседу и
+     свежий файл ответа сами. Пока поток говорит — не мешаем ему: тогда и
+     тексты, и лента шагов идут от него. */
+  function stopQuietPull() {
+    if (quietPull) { clearTimeout(quietPull); quietPull = 0; }
+  }
+  function startQuietPull(token) {
+    stopQuietPull();
+    const step = () => {
+      quietPull = 0;
+      if (currentId !== token || !busy) return;
+      if (Date.now() - lastChunkAt >= STREAM_QUIET_MS) {
+        const d = liveDlg();
+        if (d && d.chatId) refreshNewest(d).then(() => pullNewestAnswerFile()).catch(() => {});
+      }
+      quietPull = setTimeout(step, QUIET_PULL_MS);
+    };
+    quietPull = setTimeout(step, QUIET_PULL_MS);
+  }
+
+  /* Свежий файл последнего ответа: служба дописывает его на глазах, а поток к
+     этому времени может уже молчать. Читаем файл и подтягиваем показ — текст
+     и лента шагов не отстают от службы. Показанное назад не откатываем. */
+  async function pullNewestAnswerFile() {
+    const m = tailAi();
+    if (!m || m.role !== 'ai' || !m.asset || m.canceled) return;
+    if (m.over || Number(m.answerTime || 0) > 0) return;
+    try {
+      const r = await readAnswer(m.asset, true);
+      if (r.empty) return;
+      patch(m.id, (x) => {
+        if (String(r.text || '').length >= String(x.text || '').length) x.text = r.text;
+        if (r.blocks && r.blocks.length) x.blocks = r.blocks;
+        if (r.src) { x.src = r.src; x.stat = r.stat; }
+        applyEvents(x, r.payloads, false, true);
+        x.note = '';
+        x.enriched = !!(x.blocks && x.blocks.length);
+        if (r.done) x.done = true;
+      }, false);
+    } catch (e) { /* файл ещё не открывается — заглянем позже */ }
   }
 
   /* ---------- показ ответа, оборванного перезагрузкой ---------- */
@@ -2911,6 +3031,14 @@
        (в том числе и мы): ни живого вида, ни присмотра. */
     const svcClosed = (m) => !!m && (m.canceled || m.over || Number(m.answerTime || 0) > 0);
 
+    /* Насколько далеко продвинулась «вершина» ответа: по её росту видно,
+       принесло ли очередное подключение свежий ход, или ответ стоит на месте. */
+    const tipLen = () => {
+      const c = messages.filter((x) => x.id === mid)[0];
+      if (!c) return 0;
+      return String(c.text || '').length + ((c.blocks && c.blocks.length) ? c.blocks.length * 40 : 0);
+    };
+
     const take = () => { if (!own) { dbg('присмотр:беру на себя', mid); own = true; busy = true; stickBottom = true; beginRecoverLook(mid); syncCurrent(); } };
     const release = () => {
       dbg('присмотр:отпускаю', { был: own });
@@ -2977,11 +3105,20 @@
          номера настоящие, из беседы. */
       const cur = messages.filter((x) => x.id === mid)[0];
       if (!cur || !cur.queryId || !cur.messageId) { dbg('привязка:без номеров'); return false; }
-      /* По этим номерам привязка уже не удалась — второй раз не ломимся,
-         ответ доделаем присмотром за беседой. */
-      if (failedResume && failedResume === cur.queryId + '/' + cur.messageId) return false;
+      /* Привязка могла не удаться в этот раз — но это не повод бросать ответ:
+         обрыв связи и неудача привязки — не одно и то же, а новый поток снова
+         отдаёт ход рассуждений. Пробуем заново, но не чаще раза в 8 с и не
+         больше 40 раз подряд; и совсем не подключаемся к закрытому обмену —
+         это проверяет признак у самого вызова. */
+      if (Date.now() - lastStreamAttachAt < STREAM_ATTACH_MS) return false;
+      if (streamAttachTries >= 200) { dbg('привязка:попытки исчерпаны'); return false; }
       attached = true;
+      lastStreamAttachAt = Date.now();
+      streamAttachTries++;
       dbg('привязка:пошла', { qid: cur.queryId.slice(-6), mid: cur.messageId.slice(-6) });
+      lastByteAt = Date.now();
+      streamOpenedAt = Date.now();
+      tipAtRenew = tipLen();
       busy = true;
       stickBottom = true;
       gotText = false;
@@ -2994,6 +3131,8 @@
       }
       inflightText = question;
       resumeRebuild = true;
+      resumeBehind = true;
+      resumeLen = 0;
       livePaintText = null;
       setInflight(d);
       syncCurrent();
@@ -3154,7 +3293,15 @@
       lastLen = len;
       tries++;
       const job = (d.chatId ? Promise.resolve(true) : findChat())
-        .then(() => (stream ? refreshNewest(d) : pull().then(() => refreshNewest(d))));
+        .then(() => {
+          /* Пока поток говорит — он сам несёт и текст, и файлы, и ленту
+             шагов, и дёргать службу чтением беседы незачем. Но поток бывает
+             и тихим: отдал накопленное и замолчал, не закрыв обмен. В тишине
+             читаем беседу и файл ответа сами — иначе показ замирает на том,
+             что успело прийти, хотя ответ идёт. */
+          if (stream && (Date.now() - lastChunkAt) < STREAM_QUIET_MS) return true;
+          return pull().then(() => refreshNewest(d));
+        });
       job.then(() => {
         if (currentId !== token) { release(); return; }
         let m2 = messages.filter((x) => x.id === mid)[0];
@@ -3218,11 +3365,43 @@
               return;
             }
           }
+          if (stream && (Date.now() - Math.max(lastByteAt, lastChunkAt) > streamSilentTarget
+                         || Date.now() - lastChunkAt > STREAM_REFRESH_MS)
+              && (svc.state === 'running' || svc.state === 'queued')) {
+            /* Выбираем шаг до следующего подключения: продвинулась ли вершина
+               за это подключение. Продвинулась — скоро вернёмся; стоит — ждём
+               дольше, чтобы не гонять один и тот же ответ по кругу. */
+            const tipNow = tipLen();
+            const grew = tipNow > tipAtRenew;
+            tipAtRenew = tipNow;
+            streamSilentTarget = grew ? STREAM_QUICK_MS
+              : Math.min(STREAM_SLOW_MS, Math.max(STREAM_QUICK_MS, streamSilentTarget + 6000));
+            /* Связь висит и совсем ничего не шлёт, а служба ведёт ответ:
+               считаем её мёртвой (такое бывает при полуоборванном канале —
+               ошибки нет, а данных нет) и снимаем — на следующем круге заведём
+               заново. Пока из потока идут хоть какие-то байты, связь жива:
+               лента шагов может стоять и без новых шагов, это не зависание. */
+            dbg('поток:молчит — снимаю', { молчит_с: Math.round((Date.now() - Math.max(lastByteAt, lastChunkAt)) / 1000), новый_ход: grew ? 'есть' : 'нет', дальше_с: Math.round(streamSilentTarget / 1000) });
+            try { stream.cancel(); } catch (e) { /* без последствий */ }
+            stream = null;
+            /* Снятую связь считаем несосавшейся: без этой отметки запрет
+               «уже привязывались» остался бы в силе и на следующем круге
+               привязка не завелась бы заново — лента так и стояла бы. */
+            attached = false;
+          }
           if (!stream) {
             /* Живого потока нет — показываем ход рассуждений сами, а если у
                ответа уже есть номера, привязываемся к потоку. */
             if (!own) take(); else if (m2) beginRecoverLook(mid);
-            if (m2) attach();
+            /* Но подключаемся к потоку ТОЛЬКО ради идущего ответа. Если служба
+               уже назвала ответ готовым, а равно если сама беседа помечена
+               закрытой или отменённой, подключение к потоку — это обращение к
+               закрытому обмену: служба заводит по нему в беседе лишнюю пару
+               (вопрос и ответ), которой человек не задавал. Такой ответ молча
+               добираем из беседы, без потока. */
+            const closedNow = !m2 || m2.canceled || svcClosed(m2) || svc.state === 'done';
+            if (m2 && !closedNow) attach();
+            else if (m2) dbg('привязка:не подключаюсь — обмен закрыт', { состояние: svc.state });
             /* Пока служба говорит, что ответ идёт, ждём дольше: не бросаем
                работу, которую она ещё ведёт. */
             /* Пока служба ведёт ответ, присмотр не бросаем и живой вид не
@@ -3301,9 +3480,16 @@
   function makeHandlers(first, resume) {
     const token = currentId;
     return {
+      onBytes: () => {
+        if (currentId !== token) return;
+        lastByteAt = Date.now();
+      },
       onMeta: (meta) => {
         if (currentId !== token) return;
         lastChunkAt = Date.now();
+        /* Связь поднялась и заговорила — счёт попыток начинаем заново: иначе
+           длинный ответ (десятки минут) исчерпал бы их и лента снова замерла. */
+        streamAttachTries = 0;
         if (meta.chatId) chatId = meta.chatId;
         if (meta.queryId) queryId = meta.queryId;
         if (meta.messageId) messageId = meta.messageId;
@@ -3317,6 +3503,8 @@
       onStep: (payload) => {
         if (currentId !== token) return;
         lastChunkAt = Date.now();
+        /* Связь жива — счёт попыток подъёма начинаем заново. */
+        streamAttachTries = 0;
         const lastM = messages.length ? messages[messages.length - 1] : null;
         const mid = lastM ? lastM.id : '';
         if (!mid) return;
@@ -3329,17 +3517,35 @@
       onText: (chunk) => {
         if (currentId !== token) return;
         lastChunkAt = Date.now();
+        streamAttachTries = 0;
         disarmRestoreGuard();
         restoreStash = null;
         gotText = true;
         const _m = messages.length ? messages[messages.length - 1] : null;
         if (!_m) return;
         const _shown = liveShownText(_m.id, _m.text);
-        /* Служба и перезапускает поток с самого начала, и повторяет уже
-           присланные куски. Склеиваем по общему месту: то, что уже показано,
-           второй раз не выводим. */
-        const _merged = resumeRebuild ? String(chunk || '') : glueChunk(_shown, chunk);
-        resumeRebuild = false;
+        const _chunk = String(chunk || '');
+        let _merged;
+        if (resumeBehind) {
+          /* Возврат к своему ответу: служба проигрывает накопленное С НАЧАЛА.
+             Показывать заново то, что человек уже читает, нельзя — показ от
+             этого прыгал бы назад и перерисовывал уже прочитанное. Стоим на
+             месте, пока поток не дойдёт до показанного места, а дальше
+             показываем только новое. */
+          resumeLen += _chunk.length;
+          if (resumeLen <= _shown.length) return;
+          resumeBehind = false;
+          resumeRebuild = false;
+          _merged = glueChunk(_shown, _chunk.slice(Math.max(0, _chunk.length - (resumeLen - _shown.length))));
+        } else if (resumeRebuild) {
+          _merged = _chunk;
+          resumeRebuild = false;
+        } else {
+          /* Служба и перезапускает поток с самого начала, и повторяет уже
+             присланные куски. Склеиваем по общему месту: то, что уже показано,
+             второй раз не выводим. */
+          _merged = glueChunk(_shown, _chunk);
+        }
         if (_merged === _shown) return;
         livePaintText = _merged;
         paintLive(_m.id, (m) => {
@@ -3364,6 +3570,8 @@
         disarmRestoreGuard();
         gotText = true;
         resumeRebuild = false;
+        resumeBehind = false;
+        resumeLen = 0;
         const _rl = messages.length ? messages[messages.length - 1] : null;
         if (!_rl) return;
         livePaintText = String(full == null ? '' : full);
@@ -3379,6 +3587,8 @@
         disarmRestoreGuard();
         restoreStash = null;
         resumeRebuild = false;
+        resumeBehind = false;
+        resumeLen = 0;
         failedResume = '';
         closeStream();
         const d = liveDlg();
@@ -3436,6 +3646,8 @@
            перезагрузки, оставляем на экране, а остальное доберётся из беседы. */
         closeStream();
         resumeRebuild = false;
+        resumeBehind = false;
+        resumeLen = 0;
         unStash(currentId);
         patchLast((m) => {
           if (!String(m.text || '').trim()) { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
@@ -3635,12 +3847,18 @@
     }
     if (demo) { demoAnswer(text); return true; }
 
+    lastByteAt = Date.now();
+    streamOpenedAt = Date.now();
+    tipAtRenew = 0;
     stream = api.agentStream(Object.assign({
       chatId: chatId,
       isFirst: first || !chatId,
       text: text,
       attachments: sent
     }, makeHandlers(first, false)));
+    /* Ответ пишем сами — держим подстраховку на случай, если поток замолчит:
+       пока он молчит, показ подтягивается из беседы и файла ответа. */
+    startQuietPull(currentId);
     return true;
   }
 
@@ -3925,6 +4143,8 @@
     messageId = mid;
     inflightText = question;
     resumeRebuild = !!draft;
+    resumeBehind = !!draft;
+    resumeLen = 0;
     livePaintText = null;
     stickBottom = true;
     dbg('сторож:с номерами', { qid: qid.slice(-6), mid: mid.slice(-6), черновик: !!draft });
@@ -3935,6 +4155,8 @@
        ответе. Черновик уже даёт настоящую ленту, тогда только оживляем её. */
     beginRecoverLook(bubble.id);
 
+    lastByteAt = Date.now();
+    streamOpenedAt = Date.now();
     stream = api.agentStream(Object.assign({
       resume: true,
       chatId: chatId,
@@ -5589,31 +5811,33 @@
       },
       toggle: () => {
         msgOpen = !msgOpen;
-        /* Панель открыли вручную — если в прошлый раз просмотр не удался,
-           даём ему ещё попытку. */
-        if (msgOpen) refreshCount(true);
+        /* Панель открыли — вот теперь и собираем список. Если прошлый просмотр
+           дошёл до начала беседы, второй раз не читаем; если не удался — даём
+           ему ещё попытку. */
+        if (msgOpen) queueCount(!mineScan.done);
       },
       hide: () => { msgOpen = false; }
     });
   }
   $: publishNav(ordered, currentId, msgOpen, base, countDone, busy, finishTimer);
 
-  /* После открытия беседы просматриваем её — один раз, не мешая чтению
-     ответов. */
-  /* Просмотр начинаем, только когда ответы уже показаны: иначе он отбирает
-     время у самих сообщений, и всё грузится заметно медленнее. */
+  /* После открытия беседы просмотр не запускаем: он читает всю беседу
+     страница за страницей, и раньше это была самая большая нагрузка на службу —
+     десятки чтений на каждое открытие, даже когда список «мои сообщения» человек
+     и не собирался открывать. Теперь просмотр начинаем по делу — когда список
+     открыли (см. кнопку панели), — а здесь только закрываем его.
+
+     Просмотр при этом всё равно стартует не мгновенно: даём странице сначала
+     показать саму беседу, чтобы просмотр не отбирал время у сообщений. */
   let countTimer = 0;
-  function queueCount() {
-    if (countTimer || countDone || counting || mineScan.chat) return;
+  function queueCount(force) {
+    if (countTimer || counting) return;
     countTimer = setTimeout(() => {
       countTimer = 0;
       if (!currentId) return;
-      refreshCount();
-    }, 600);
+      refreshCount(!!force);
+    }, 250);
   }
-  /* Список своих сообщений собираем при каждом открытии беседы: переключились
-     на беседу — список собран заново. Ничего из прошлой беседы не переносим. */
-  $: if (currentId && !histBusy && !countDone && messages.length) queueCount();
 
   /* Вид списка файлов ответа: «без повторов» (обычный) или «как в
      оригинале» — ровно так, как перечисляет служба. Выбор запоминаем. */
@@ -6049,48 +6273,50 @@
             <div class="bubble-wrap">
               <div class="bubble">
                 {#if m.role === 'ai' && hasParts(m.steps)}
-                  {#each answerSegments(m) as seg, si (si)}
+                  {#each answerSegments(m) as seg, si (seg.kind === 'think' ? 't' + seg.bid : 'x' + si)}
                     {#if seg.kind === 'text'}
                       {@html niceText(seg.text)}
                     {:else}
                       {@const g = seg.group}
-                      <div class="think" class:on={isThinkOpen(m, si)}>
-                        <button class="think-head" on:click={() => toggleThink(m.id, si)}>
+                      <div class="think" class:on={isThinkOpen(m, seg.bid)}>
+                        <button class="think-head" class:plain={seg.bare} on:click={() => { if (!seg.bare) toggleThink(m.id, seg.bid); }}>
                           <span class="think-ic" class:busy={seg.active && liveSteps(m)}>
                             {#if seg.active && liveSteps(m)}<span class="think-spin"></span>{:else}
                               <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 2.2a5.8 5.8 0 1 1-4.1 1.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path><path d="M8 5.4 9.3 8 8 10.6 6.7 8 8 5.4Z" fill="currentColor"></path></svg>
                             {/if}
                           </span>
                           <span class="think-title">
-                            {#if seg.active && liveSteps(m)}Обдумываю…{:else}Размышление{/if}
+                            {#if seg.active && liveSteps(m)}Обдумываю…{:else if seg.bare}Размышление завершено{:else}Размышление{/if}
                           </span>
                           <span class="think-meta">
                             {#if stepsSecs(g, m)}{fmtSecs(stepsSecs(g, m))}{#if seg.open && !(seg.active && liveSteps(m))}…{/if}{/if}{#if stepsSecs(g, m) && groupTools(g, m)} · {/if}{#if groupTools(g, m)}Вызвано {groupTools(g, m)} {wordTools(groupTools(g, m))}{/if}
                           </span>
-                          <span class="think-caret" class:rot={isThinkOpen(m, si)}>
+                          {#if !seg.bare}
+                          <span class="think-caret" class:rot={isThinkOpen(m, seg.bid)}>
                             <svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                           </span>
+                          {/if}
                         </button>
-                        {#if isThinkOpen(m, si)}
+                        {#if isThinkOpen(m, seg.bid) && !seg.bare}
                           <div class="think-body">
                             {#if groupAlt(g, m)}<div class="think-sub">{groupAlt(g, m)}</div>{/if}
                             {#each partItems(g) as s, sj (sj)}
                               {@const sd = s.d || {}}
-                              <div class="think-step" class:done={s.done} class:note={s.kind === 'note'} class:open={stepMore(s) && isStepOpen(m, si, sj)}>
+                              <div class="think-step" class:done={s.done} class:note={s.kind === 'note'} class:open={stepMore(s) && isStepOpen(m, seg.bid, sj)}>
                                 <span class="think-dot" class:busy={!s.done}></span>
                                 <div class="think-step-main">
-                                  <div class="think-step-head" class:tappable={stepMore(s)} title={stepMore(s) ? (isStepOpen(m, si, sj) ? 'Свернуть подробности' : 'Показать подробности') : ''} on:click={() => { if (stepMore(s)) toggleStep(m.id, si, sj); }} on:keydown={(e) => { if (stepMore(s) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(m.id, si, sj); } }} role={stepMore(s) ? 'button' : undefined} tabindex={stepMore(s) ? 0 : undefined}>
+                                  <div class="think-step-head" class:tappable={stepMore(s)} title={stepMore(s) ? (isStepOpen(m, seg.bid, sj) ? 'Свернуть подробности' : 'Показать подробности') : ''} on:click={() => { if (stepMore(s)) toggleStep(m.id, seg.bid, sj); }} on:keydown={(e) => { if (stepMore(s) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(m.id, seg.bid, sj); } }} role={stepMore(s) ? 'button' : undefined} tabindex={stepMore(s) ? 0 : undefined}>
                                     <span class="think-step-title">{stepTitle(s, stepLang)}</span>
                                     {#if sd.model}<span class="think-step-sec">{sd.model}</span>{/if}
                                     {#if s.secs && s.secs > 0}<span class="think-step-sec">{fmtSecs(s.secs)}</span>{:else if !s.done}<span class="think-step-sec live">идёт</span>{/if}
                                     {#if stepMore(s)}
-                                      <span class="think-more" class:rot={isStepOpen(m, si, sj)}>
+                                      <span class="think-more" class:rot={isStepOpen(m, seg.bid, sj)}>
                                         <svg width="11" height="11" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                                       </span>
                                     {/if}
                                   </div>
                                   {#if stepAlt(s, stepLang)}<div class="think-sub">{stepAlt(s, stepLang)}</div>{/if}
-                                  {#if isStepOpen(m, si, sj)}
+                                  {#if isStepOpen(m, seg.bid, sj)}
                                   {#if (s.kind === 'reasoning' || s.kind === 'note') && s.text}<div class="think-step-text" class:note={s.kind === 'note'}>{s.text}</div>{/if}
                                   {#if stepBody(s)}
                                     <div class="think-detail">

@@ -1310,6 +1310,7 @@ export function agentStream(opts) {
     if (h.queryId) body.query_id = h.queryId;
     if (h.messageId) body.id = h.messageId;
   }
+  /* ended взводится только сбоем связи: отдельного «конца» у потока нет. */
   let ended = false;
   let shown = '';                       /* текст, который уже на экране */
   const takeText = (t, isDelta) => {
@@ -1347,7 +1348,6 @@ export function agentStream(opts) {
     if (ev.kind === 'text') { takeText(ev.text, ev.delta); return; }
     if (ev.kind === 'files') { if (ev.groups && ev.groups.length && h.onFiles) h.onFiles(ev.groups); return; }
     if (ev.kind === 'fail') { ended = true; throw new Error(ev.text || 'Связь с агентом прервалась'); }
-    if (ev.kind === 'end') ended = true;
   };
   fetch('/ai/proxy/agent/stream?' + enc({ language: 'ru', client_source: 1, clienttype: 0 }), {
     method: 'POST',
@@ -1373,10 +1373,17 @@ export function agentStream(opts) {
       dataLines = [];
       if (frame) frameEvents(frame).forEach(take);
     };
+    /* Цикл выходит либо по обрыву связи (ended), либо когда соединение
+       действительно закрылось (step.done). Ни то, ни другое не считается
+       концом ответа: конец определяет беседа. */
     while (!ended) {
       const step = await rd.read();
       if (step.done) break;
       buf += dec.decode(step.value, { stream: true });
+      /* Любой байт из потока — признак живой связи. Служба шлёт и служебные
+         пометки без нового текста: по ним видно, что поток жив, хотя лента
+         шагов сейчас не растёт. Это и есть настоящий признак молчания. */
+      if (h.onBytes) { try { h.onBytes(step.value.length); } catch (e) { /* пусть */ } }
       const lines = buf.split('\n');
       buf = lines.pop();
       lines.forEach((line0) => {
@@ -1465,7 +1472,10 @@ function frameEvents(frame) {
     }
     fileGroupsFromEvent(box).forEach((g) => out.push({ kind: 'files', groups: [g] }));
   }
-  if (name === 'done' || name === 'end') out.push({ kind: 'end' });
+  /* Отдельного события «конец» у потока нет: служба его не присылает и
+     соединение не закрывает. Молчание потока — не конец ответа. Закрыт ли
+     обмен, видно только по самой беседе, и решает по ней обработчик конца
+     потока (onDone). */
   return out;
 }
 

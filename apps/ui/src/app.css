@@ -496,6 +496,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .think.on{background:rgba(77,132,255,.08)}
 .think-head{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;background:none;border:0;color:var(--text-2);font:inherit;font-size:12.5px;cursor:pointer;text-align:left}
 .think-head:hover{color:var(--text)}
+.think-head.plain{cursor:default}
+.think-head.plain:hover{color:var(--text-2)}
 .think-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;color:#7ea6ff;flex:none}
 .think-ic svg{color:#7ea6ff}
 .think-spin{width:13px;height:13px;border-radius:50%;border:2px solid rgba(126,166,255,.28);border-top-color:#7ea6ff;animation:thspin .8s linear infinite;display:inline-block}
