@@ -1228,6 +1228,11 @@
     histHasMore = !!r.hasMore;
     d.loaded = true;
     keepLocalTail(list);
+    /* Выбран показ целиком — дочитываем файлы ответов до показа строк. */
+    if (!partialLoad) {
+      await fillListWhole(list);
+      if (currentId !== token) return;
+    }
     messages = list.length > HIST_SIZE ? list.slice(-HIST_SIZE) : list;
     dialogs = dialogs.slice();
     /* Строки беседы показываем сразу, как только они пришли от службы, а не
@@ -1269,6 +1274,11 @@
       const r = await readPage(d.chatId, 1, HIST_SIZE, histCreate);
       if (currentId !== d.id) return;
       const list = toUi(r.list, keep ? messages : []);
+      /* Выбран показ целиком — дочитываем файлы ответов до показа строк. */
+      if (!partialLoad) {
+        await fillListWhole(list);
+        if (currentId !== d.id) return;
+      }
       if (r.name) d.title = r.name;
       d.loaded = true;
       histHasMore = !!r.hasMore;
@@ -1800,7 +1810,7 @@
   /* Ставим порцию старых строк на место и удерживаем место чтения. Строки
      встают сразу, а ответы (текст и файлы) подставляются в них по мере
      чтения — как в официальной ленте. */
-  async function placeOlder(d, older, anchorId) {
+  async function placeOlder(d, older, anchorId, ready) {
     const fix = captureAnchor(anchorId || (messages.length ? messages[0].id : ''));
     messages = older.concat(messages);
     await tick();
@@ -1810,8 +1820,9 @@
     requestAnimationFrame(() => { if (fix) fix(); });
     storeMsgs(d, messages);
     memNote('порция');
-    if (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)
-        || older.some((m) => (m.attachments || []).some((a) => a && !a.preview))) {
+    /* Порцию уже прочитали целиком перед показом — добирать нечего. */
+    if (!ready && (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)
+        || older.some((m) => (m.attachments || []).some((a) => a && !a.preview)))) {
       prefill(older).then(() => { storeMsgs(d, messages); }).catch(() => {});
     }
   }
@@ -1875,15 +1886,25 @@
          показывает «Загружаем более старые…». */
       await fillListWhole(older);
       if (currentId !== d.id) return;
-      /* Строки порции встают на экран сразу, а файлы ответов и вложения
-         дочитываются в них в фоне — так показ ни на мгновение не ждёт чтения
-         и сообщения проявляются у читателя частично, по мере готовности. */
-      await placeOlder(d, older, anchorId);
-      if (histHasMore) scheduleOlder(d);
-      api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page });
-      fillListWhole(older).then(() => {
-        if (currentId === d.id) storeMsgs(d, messages);
-      }).catch(() => {});
+      if (partialLoad) {
+        /* «Сразу»: строки встают на экран, а файлы ответов и вложения
+           дочитываются в них в фоне — показ ни на мгновение не ждёт чтения,
+           сообщения проявляются по мере готовности. */
+        await placeOlder(d, older, anchorId);
+        if (histHasMore) scheduleOlder(d);
+        api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page, показ: 'сразу' });
+        fillListWhole(older).then(() => {
+          if (currentId === d.id) storeMsgs(d, messages);
+        }).catch(() => {});
+      } else {
+        /* «Целиком»: сперва дочитываем файлы всех ответов и вложения, и только
+           потом ставим строки одним куском. */
+        await fillListWhole(older);
+        if (currentId !== d.id) return;
+        await placeOlder(d, older, anchorId, true);
+        if (histHasMore) scheduleOlder(d);
+        api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page, показ: 'целиком' });
+      }
     } catch (e) {
       /* Связь подвела — кнопку не убираем: пусть читатель попробует снова.
          Спрятав её здесь, мы лишали бы его старых сообщений до перезагрузки. */
@@ -5597,6 +5618,19 @@
   const FILE_VIEW_KEY = 'ai.files.orig';
   let origFiles = false;
   try { origFiles = localStorage.getItem(FILE_VIEW_KEY) === '1'; } catch (e) { origFiles = false; }
+
+  /* Как показывать загружаемые сообщения. «Сразу» — строки выходят на экран,
+     как только служба отдала порцию, а файлы ответов и вложения дочитываются
+     в фоне (сообщения проявляются по мере готовности). «Целиком» — порция
+     дочитывается полностью и только потом показывается одним куском.
+     Выбор читателя помним на устройстве. */
+  const PARTIAL_KEY = 'tb.ai.showMessages';
+  let partialLoad = true;
+  try { partialLoad = localStorage.getItem(PARTIAL_KEY) !== 'celikom'; } catch (e) { partialLoad = true; }
+  function togglePartial() {
+    partialLoad = !partialLoad;
+    try { localStorage.setItem(PARTIAL_KEY, partialLoad ? 'srazu' : 'celikom'); } catch (e) { /* необязательно */ }
+  }
   let fileViews = new WeakMap();
 
   function toggleFileView() {
@@ -5881,6 +5915,9 @@
         </div>
       </div>
       <div class="head-btns">
+        <button class="chip" class:on={!partialLoad} title="Как показывать загружаемые сообщения. Сразу: строки видны, как только служба отдала порцию, а ответы и файлы догружаются в фоне. Целиком: порция дочитывается полностью и только потом показывается одним куском" on:click={togglePartial}>
+          Сообщения: {partialLoad ? 'сразу' : 'целиком'}
+        </button>
         <button class="chip" class:on={devOpen} title="Панель разработчика: откуда взят каждый ответ беседы и сколько это заняло" on:click={toggleDev}>
           Источники
         </button>
