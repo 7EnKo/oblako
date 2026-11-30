@@ -67,6 +67,10 @@
   let histPage = 1;
   let histHasMore = false;
   let histBusy = false;
+  /* Пока порция собирается, строки стоят в вёрстке, но скрыты от глаз: так мы
+     снимаем их высоты до показа, а читатель видит уже сложенную порцию. */
+  let hidingPortion = false;
+  let hideCount = 0;
   let histCreate = 0;
   let histPrefetch = null;
   let histFill = Promise.resolve();
@@ -1800,6 +1804,21 @@
   /* Ставим порцию старых строк на место и удерживаем место чтения. Строки
      встают сразу, а ответы (текст и файлы) подставляются в них по мере
      чтения — как в официальной ленте. */
+  /* Мерки высот порции. Строки к этому мгновению уже собраны вёрсткой —
+     просто скрыты, поэтому замер точный: та же ширина, тот же шрифт, те же
+     состояния блоков. Никаких запомненных высот: считаем каждый раз заново. */
+  function measurePortion(older) {
+    const rows = logEl ? Array.from(logEl.querySelectorAll('.msg')).slice(0, older.length) : [];
+    let total = 0;
+    const each = [];
+    rows.forEach((r, i) => {
+      const h = r.offsetHeight || 0;
+      total += h;
+      each.push({ кто: (older[i] && older[i].role) === 'user' ? 'вопрос' : 'ответ', высота: h });
+    });
+    return { строк: rows.length, высота: Math.round(total), строки: each };
+  }
+
   async function placeOlder(d, older, anchorId, ready) {
     const fix = captureAnchor(anchorId || (messages.length ? messages[0].id : ''));
     messages = older.concat(messages);
@@ -1878,7 +1897,18 @@
          показывает «Загружаем более старые…». */
       await fillListWhole(older);
       if (currentId !== d.id) return;
+      /* Собираем порцию скрытно, снимаем её мерки, закрепляем место чтения —
+         и только потом открываем глазам. Так сообщения встают сразу на свои
+         места, ничего не «устаивается» на глазах у читателя. */
+      hidingPortion = true;
+      hideCount = older.length;
       await placeOlder(d, older, anchorId, true);
+      await tick();
+      await new Promise((z) => requestAnimationFrame(() => z()));
+      const mk = measurePortion(older);
+      api.mark('старые:мерки порции сняты', performance.now() - tOlder, mk);
+      hidingPortion = false;
+      await tick();
       if (histHasMore) scheduleOlder(d);
       api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page });
     } catch (e) {
@@ -1886,6 +1916,9 @@
          Спрятав её здесь, мы лишали бы его старых сообщений до перезагрузки. */
       histPrefetch = null;
     } finally {
+      /* Что бы ни случилось, строки не остаются скрытыми. */
+      hidingPortion = false;
+      hideCount = 0;
       histBusy = false;
     }
   }
@@ -5956,8 +5989,8 @@
             {/if}
           </div>
         {/if}
-        {#each messages as m (m.id)}
-          <div class="msg {m.role}" data-mid={m.id}>
+        {#each messages as m, mi (m.id)}
+          <div class="msg {m.role}" data-mid={m.id} style={hidingPortion && mi < hideCount ? 'visibility: hidden;' : null}>
             {#if m.role === 'ai'}<div class="av">AI</div>{/if}
             <div class="bubble-wrap">
               <div class="bubble">
