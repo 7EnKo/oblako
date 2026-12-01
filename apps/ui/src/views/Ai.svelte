@@ -4449,13 +4449,25 @@
   /* ---------- показ документов ----------
      Разметку, страницу и файл Word собираем здесь же, в окне: файл берём у
      службы как есть. Так видно сам документ, а не только его текст. */
+  /* Веб-страницу (html/htm/xhtml) показываем отдельно от простого текста: её
+     открываем как страницу, а исходный код оставляем по кнопке. */
+  const HTML_NAMES = ['html', 'htm', 'xhtml'];
+  function isHtmlName(name) {
+    const nm = String(name || '').toLowerCase();
+    const dot = nm.lastIndexOf('.');
+    if (dot < 0) return false;
+    const e = nm.slice(dot + 1).split('?')[0].split('#')[0];
+    return HTML_NAMES.indexOf(e) >= 0;
+  }
   function formText(fname, text) {
     const mode = docKind(fname);
     pvMode = mode;
     pvFull = false;
-    /* Своя разметка — только у разметки (md); Word собирается отдельно. Всё
-       остальное показываем простым текстом, как есть. */
-    pvHtml = mode === 'md' ? renderMarkdown(text) : '';
+    /* Своя разметка — у разметки (md), страница — у веб-страницы (html);
+       Word собирается отдельно. Всё остальное показываем простым текстом. */
+    if (mode === 'md') pvHtml = renderMarkdown(text);
+    else if (isHtmlName(fname)) { pvMode = 'html'; pvHtml = String(text == null ? '' : text); }
+    else pvHtml = '';
   }
 
 
@@ -4733,8 +4745,11 @@
   async function readDocForm(fname, raw, token, entry, pre) {
     let mode = docKind(entry || fname);
     let buf = pre || null;
+    /* Веб-страница — тоже простой текст, но показываем её страницей: забираем
+       её здесь же, не дожидаясь разбора на помощнике. */
+    const showHtml = mode === 'text' && isHtmlName(entry || fname);
     if (!buf) {
-      if (mode === 'text' || !raw) return false;
+      if ((mode === 'text' && !showHtml) || !raw) return false;
       const url = api.blobUrl(raw, fname, entry || '', false);
       try {
         const res = await fetch(url, { credentials: 'same-origin' });
@@ -4953,7 +4968,7 @@
       pvSize = Number(data.size) || 0;
       /* Если текст пришёл от помощника, размечаем его тем же правилом:
          так разметка и код выглядят одинаково на любом пути. */
-      if (pvText && docKind(fname) !== 'text') formText(fname, pvText); else { pvHtml = ''; pvMode = ''; }
+      if (pvText && (docKind(fname) !== 'text' || isHtmlName(fname))) formText(fname, pvText); else { pvHtml = ''; pvMode = ''; }
       if (pvMore && pvHtml) { pvMore = null; }      /* разметить можно только целый текст */
       pvNote = pvText ? '' : 'Пустой файл.';
       /* Документ Word так показывать не годится: если он дошёл только текстом,
@@ -4966,7 +4981,7 @@
       if (pv !== token) return;
       if (text !== null) {
         pvText = text;
-        if (docKind(fname) !== 'text') formText(fname, text);
+        if (docKind(fname) !== 'text' || isHtmlName(fname)) formText(fname, text);
         pvNote = text ? '' : 'Пустой файл.';
         if (text && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
       }
@@ -5070,7 +5085,7 @@
       const data = await res.json();
       if (pv !== token) return;
       pvText = (data && data.text) || 'Эту запись не покажем — её можно скачать.';
-      if (data && data.text && docKind(name) !== 'text') formText(name, pvText); else { pvHtml = ''; pvMode = ''; }
+      if (data && data.text && (docKind(name) !== 'text' || isHtmlName(name))) formText(name, pvText); else { pvHtml = ''; pvMode = ''; }
     } catch (e) {
       if (pv === token) pvText = 'Запись не открылась.';
     }
@@ -6801,6 +6816,10 @@
             <button class="chip small" title="Показать документ с разметкой или его исходный текст"
                     on:click={() => (pvFull = !pvFull)}>{pvFull ? 'С разметкой' : 'Исходник'}</button>
           {/if}
+          {#if pvHtml && pvMode === 'html'}
+            <button class="chip small" title="Показать страницу или её исходный код"
+                    on:click={() => (pvFull = !pvFull)}>{pvFull ? 'Страница' : 'Исходник'}</button>
+          {/if}
           {#if pvBytes && pvMode === 'docx'}
             <button class="chip small" title="Показать документ разметкой или страницами — как он свёрстан в файле"
                     on:click={switchDocxView}>{pvPageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
@@ -6845,7 +6864,9 @@
                 <div class="doc-view" class:docx class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {/if}
             {:else if pvText || pvHtml}
-              {#if pvHtml && !pvFull}
+              {#if pvMode === 'html' && !pvFull}
+                <iframe class="doc-frame" sandbox="" srcdoc={pvHtml} title={pvName()}></iframe>
+              {:else if pvHtml && !pvFull}
                 <div class="doc-view" bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {:else}
                 <pre class="code-view">{pvText}</pre>
@@ -6864,6 +6885,7 @@
           {:else if pvHtml || pvText}
             {#if pvMode === 'html' && !pvFull}
               <iframe class="doc-frame" sandbox="" srcdoc={pvHtml} title={pvName()}></iframe>
+              <div class="mini" style="margin:8px 10px 10px">Страница показана как есть: скрипты внутри не выполняются.</div>
             {:else if pvHtml && !pvFull}
               <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
             {:else}
