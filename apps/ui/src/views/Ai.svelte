@@ -311,7 +311,7 @@
   const uid = () => 'm' + Date.now() + '-' + (++n);
 
   const aiMsg = (text, status) => ({ id: uid(), role: 'ai', text: text || '', status: status || 'done' });
-  const userMsg = (text, atts) => ({ id: uid(), role: 'user', text: text, status: 'done', attachments: (atts && atts.length) ? atts : [] });
+  const userMsg = (text, atts) => ({ id: uid(), role: 'user', text: text, status: 'done', src: 'typed', attachments: (atts && atts.length) ? atts : [] });
 
   let openAt = 0;
 
@@ -784,6 +784,7 @@
          оставался «остановленным», да ещё и с живым видом над ним. */
       const isCanceled = !!m.canceled;
       const over = isCanceled || !!m.over || Number(m.answerTime || 0) > 0;
+      const role = m.role || (old && old.role) || 'ai';
       const gone = isGone(m) || (idx < lastAiIdx && !hasAny);
       if (isCanceled && !hasAny) status = 'stopped';
       else if (hasAny) status = 'done';
@@ -794,7 +795,7 @@
       else status = 'loading';
       return {
         id: (old && old.id) || uid(),
-        role: m.role || (old && old.role) || 'ai',
+        role: role,
         text: text,
         status: status,
         asset: m.asset || (old && old.asset) || '',
@@ -829,8 +830,9 @@
         over: over,
         canceled: isCanceled,
         saved: !!(m.asset || (old && old.asset)),
-        /* Откуда взят файл ответа и сколько заняли чтение с разбором. */
-        src: (old && old.src) || '',
+        /* Откуда взято сообщение: ответ — из кэша/копий/хранилища, своё —
+           из беседы в аккаунте (пришло от службы). */
+        src: (role === 'user') ? 'service' : ((old && old.src) || ''),
         stat: (old && old.stat) || null
       };
     });
@@ -6097,7 +6099,9 @@
     host: 'из общей копии на нашем сервере',
     storage: 'из хранилища — на сервере копии ещё не было',
     live: 'идёт ответ — копии не трогаем',
-    net: 'обычный запрос — пометок нет'
+    net: 'обычный запрос — пометок нет',
+    service: 'из беседы в аккаунте — пришло от службы',
+    typed: 'набрано здесь — ещё не подтверждено службой'
   };
   /* Ответ, показанный из копии беседы на устройстве: его текст и вложения уже
      лежат в браузере, поэтому файл ответа заново не читался — источника
@@ -6105,6 +6109,7 @@
   function srcOf(m) {
     const s = (m && m.src) || '';
     if (s) return { dot: s, text: SRC_TEXT[s] || s };
+    if (m && m.role === 'user') return { dot: 'typed', text: SRC_TEXT.typed };
     if (m && m.snapText) return { dot: 'snap', text: 'текст из копии беседы на устройстве — файл не читался' };
     return { dot: '', text: 'ещё не читался' };
   }
@@ -6115,17 +6120,21 @@
   $: devRowsNow = devOpen ? devRows(messages, devTick) : [];
   $: devFootNow = devOpen ? devSteps(devTick) : '';
   function devRows(list, tick) {
-    let n = 0;
-    return (list || []).filter((m) => m && m.role === 'ai').map((m) => {
-      n++;
+    /* В панели показываем и ответы, и свои сообщения — и у тех и у других
+       видно, откуда они взяты. Номера считаем отдельно: «Вопрос 1», «Ответ 1». */
+    let na = 0, nu = 0;
+    return (list || []).filter((m) => m && (m.role === 'ai' || m.role === 'user')).map((m) => {
+      const isUser = m.role === 'user';
+      const n = isUser ? ++nu : ++na;
       const st = m.stat || null;
       const s = srcOf(m);
       return {
         id: m.id,
         n: n,
+        kind: isUser ? 'Вопрос' : 'Ответ',
         dot: s.dot,
         srcText: s.text,
-        meta: st ? (st.кб + ' КБ · чтение ' + st.чтение + ' мс · разбор ' + st.разбор + ' мс' + (st.поток ? ' (в отдельном потоке №' + st.поток + ')' : '')) : '',
+        meta: (isUser || !st) ? '' : (st.кб + ' КБ · чтение ' + st.чтение + ' мс · разбор ' + st.разбор + ' мс' + (st.поток ? ' (в отдельном потоке №' + st.поток + ')' : '')),
         cut: String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 70)
       };
     });
@@ -6423,7 +6432,7 @@
     {#if devOpen}
       <div class="devp">
         <div class="devp-head">
-          <span class="devp-t">Панель разработчика: откуда взят каждый ответ</span>
+          <span class="devp-t">Панель разработчика: откуда взято каждое сообщение</span>
           <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN} · оглавление {devListN < 0 ? '?' : devListN} · сведений о файлах {devInfoN < 0 ? '?' : devInfoN} · строк беседы в копии {devCopyRows < 0 ? '?' : devCopyRows}</span>
           <button class="chip small" on:click={toggleDev}>Скрыть</button>
         </div>
@@ -6431,14 +6440,14 @@
           {#each devRowsNow as r (r.id)}
             <div class="devp-row">
               <span class="devp-dot {r.dot}"></span>
-              <span class="devp-n">Ответ {r.n}</span>
+              <span class="devp-n">{r.kind} {r.n}</span>
               <span class="devp-src">{r.srcText}</span>
               <span class="devp-meta">{r.meta}</span>
               <span class="devp-cut">{r.cut}</span>
             </div>
           {/each}
           {#if !devRowsNow.length}
-            <div class="devp-row"><span class="devp-src">Ответов в беседе пока нет.</span></div>
+            <div class="devp-row"><span class="devp-src">Сообщений в беседе пока нет.</span></div>
           {/if}
         </div>
         <div class="devp-foot">{devFootNow || 'отметок времени пока нет'}</div>

@@ -729,6 +729,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .devp-dot.live{background:var(--muted)}
 .devp-dot.snap{background:transparent;border:1.5px solid var(--muted)}
 .devp-dot.net{background:var(--danger)}
+.devp-dot.service{background:#4f8cff}
+.devp-dot.typed{background:transparent;border:1.5px solid #4f8cff}
 .devp-n{color:var(--muted);flex:none;min-width:54px}
 .devp-src{color:var(--text-2);flex:none}
 .devp-meta{color:var(--muted);flex:none}
