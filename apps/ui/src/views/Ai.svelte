@@ -24,8 +24,15 @@
   /* Порция истории — 10 сообщений (примерно пять ваших реплик с ответами),
      как в официальной ленте: короткие порции приезжают и читаются плавно. */
   const HIST_SIZE = 10;
-  /* Сколько всего сообщений держим в слепке беседы на своём устройстве. */
-  const MAX_SNAP = 20;
+  /* Сколько всего сообщений держим в слепке беседы на своём устройстве.
+     Раньше здесь стояло двадцать: старшие строки нигде не сохранялись, и
+     каждое открытие беседы читало их у службы заново. Теперь копия держит
+     куда больше строк — сколько помещается по числу и по объёму. */
+  const MAX_SNAP = 800;
+  const MAX_SNAP_BYTES = 3000000;
+  /* Сколько строк копии показываем сразу при открытии. Старшие строки ждут в
+     запасе и подаются кнопкой «Загрузить ещё» без похода в сеть. */
+  const SHOW_SNAP = 40;
   /* Сколько копий бесед держим в памяти за сессию. Возврат в недавно
      открытую беседу рисуется из своей копии сразу, поэтому копий нужно
      несколько; но память не должна расти с каждой посещённой беседой, и
@@ -402,17 +409,52 @@
       || m.status === 'done' || m.status === 'gone');
   }
 
+  /* Обрезаем список строк до предела по числу и по объёму. Объём считаем по
+     строкам сразу, одним проходом: прежде каждая примерка пересобирала весь
+     оставшийся список целиком, и на длинной беседе это занимало время. */
+  function trimRows(rows, maxRows, maxBytes) {
+    let arr = rows || [];
+    if (arr.length > maxRows) arr = arr.slice(-maxRows);
+    if (!arr.length) return arr;
+    let total = 0;
+    let cut = arr.length - 1;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      let one = 0;
+      try { one = JSON.stringify(arr[i]).length + 1; } catch (e) { one = 0; }
+      if (total + one > maxBytes && i < arr.length - 1) break;
+      total += one;
+      cut = i;
+    }
+    return cut > 0 ? arr.slice(cut) : arr;
+  }
+
   function storeMsgs(d, list) {
     if (!d) return;
-    const all = (list || []).map(copyMsg).slice(-MAX_SNAP);
-    /* Незаконченный хвост отрезаем: в копии остаётся только то, что служба
-       уже закрыла. Вопрос пользователя закончен всегда, поэтому он останется
-       в копии — и после обновления страницы видно, о чём был ответ. */
+    /* К уже показанному добавляем запас копии: он старше показанного и ещё
+       не стоит на экране, но из копии на устройстве никуда уходить не должен.
+       Иначе каждая запись копии оставляла бы в ней только показанное, и
+       запас таял бы с каждым открытием беседы. */
+    const older = (d.copyOlder && d.copyOlder.length) ? d.copyOlder : [];
+    let all = older.concat((list || []).map(copyMsg));
+    /* Держим сколько помещается: отпускаем самые давние строки. */
+    all = trimRows(all, MAX_SNAP, MAX_SNAP_BYTES);
+    /* Самые свежие строки — целиком, у более старых оставляем основу: тогда
+       в копию помещается не два десятка строк, а сотни. */
+    all = all.map((m, i, arr) => (i >= arr.length - api.COPY_FULL_ROWS ? m : api.slimCopyRow(m)));
     let end = all.length;
     while (end > 0 && !finishedMsg(all[end - 1])) end--;
     d.msgs = all.slice(0, end);
-    /* Когда копию трогали в последний раз: по этому времени отпускаем самые
-       давние копии, если бесед собралось больше, чем мы держим. */
+    /* Точка, с которой служба продолжит отдавать старшие порции: тот же
+       отсчёт времени и тот же номер следующей страницы, что и в этой сессии.
+       По ней листание к началу ленты продолжается ровно там, где оборвалось. */
+    if (end && d.id === currentId) {
+      d.cursor = histCreate;
+      d.page = histPage;
+      d.hasMore = histHasMore;
+    }
+    /* Незаконченный хвост уже отрезан выше: в копии остаётся только то, что
+       служба закрыла. Вопрос пользователя закончен всегда, поэтому он
+       останется в копии — и после обновления страницы видно, о чём был ответ. */
     d.snapAt = Date.now();
     saveChatCopy(d);
   }
@@ -429,7 +471,7 @@
       copySave.delete(id);
       const cur = dialogs.filter((x) => x.chatId === id)[0];
       if (!cur || !cur.msgs || !cur.msgs.length) return;
-      api.writeChatCopy(id, { title: cur.title, at: cur.at, msgs: cur.msgs }).catch(() => {});
+      api.writeChatCopy(id, { title: cur.title, at: cur.at, msgs: cur.msgs, cursor: cur.cursor || 0, page: cur.page || 1, hasMore: cur.hasMore !== false }).catch(() => {});
     }, 2500);
     copySave.set(id, t);
   }
@@ -633,17 +675,20 @@
      показанному, либо заменяет его целиком. Пока сверки не было, живой вид
      не включается — иначе над старым ответом загорится «идёт». */
   function showSnap(d, snap) {
-    /* Отсчёт для старых порций — от текущего времени, а не из прошлого
-       раза: прежняя отметка оставалась с того момента, когда беседу открыли
-       в прошлый раз, и листание к началу ленты шло мимо новых сообщений. */
-    histCreate = Date.now();
-    histPage = 1;
-    /* Про старшие записи копия ничего не говорит: в ней только самое свежее.
-       Поэтому кнопку «Загрузить ещё» по длине копии не прячем — пусть решает
-       служба, её ответ поправит это при первой же сверке. */
-    histHasMore = !!d.chatId;
+    /* Продолжение чтения — то же самое, что было при сохранении копии: тот
+       же отсчёт времени и тот же номер следующей страницы. Тогда старшие
+       строки подходят строго следом за сохранёнными, без пропусков и
+       повторов. Копия прежней сборки этих отметок не знает: для неё считаем
+       от текущего времени, как было. */
+    histCreate = Number(d.cursor || 0) || Date.now();
+    histPage = Number(d.page || 0) || 1;
+    /* Сколько строк показываем сразу, а сколько уходит в запас кнопке: в копии
+       теперь лежит куда больше строк, чем нужно на один экран. */
+    const shown = snap.length > SHOW_SNAP ? snap.slice(-SHOW_SNAP) : snap;
+    d.copyOlder = snap.length > shown.length ? snap.slice(0, snap.length - shown.length) : [];
+    histHasMore = d.copyOlder.length > 0 || (d.hasMore !== false && !!d.chatId);
     d.loaded = true;
-    messages = toUi(snap.length > HIST_SIZE ? snap.slice(-HIST_SIZE) : snap);
+    messages = toUi(shown);
     /* Текст и вложения этих ответов взяты из копии беседы на устройстве: файл
        ответа заново не читался. В панели «Источники» это показано отдельной
        строкой, а не как «ещё не читался». */
@@ -722,6 +767,10 @@
     if (currentId !== d.id) return;              /* беседу уже сменили */
     if (copy && copy.msgs && copy.msgs.length) {
       d.msgs = copy.msgs;
+      /* Отметки продолжения из копии: по ним старшие сообщения подходят следом. */
+      d.cursor = Number(copy.cursor || 0);
+      d.page = Number(copy.page || 0) || 1;
+      d.hasMore = copy.hasMore !== false;
       d.snapAt = Date.now();
       if (copy.title && (!d.title || d.title === 'Новый диалог')) d.title = copy.title;
       showSnap(d, d.msgs);
@@ -1186,6 +1235,9 @@
 
   async function prefetchOlder(d, gate) {
     if (demo || !d || !d.chatId || !histHasMore) return;
+    /* В запаснике копии ещё есть строки — они подаются мгновенно, и просить
+       у службы ту же порцию раньше времени незачем. */
+    if (d.copyOlder && d.copyOlder.length) return;
     const page = histPage + 1;
     if (histPrefetch && histPrefetch.chatId === d.chatId && histPrefetch.page === page) return;
     histPrefetch = { chatId: d.chatId, dialogId: d.id, page: page, createTime: histCreate, list: null, hasMore: false, busy: true, promise: null };
@@ -1894,6 +1946,29 @@
     histBusy = true;
     const anchorId = messages.length ? messages[0].id : '';
     try {
+      /* Сперва отдаём строки из запасника копии: они лежат на устройстве,
+         значит порция встаёт на экран мгновенно, без запроса к службе. */
+      if (d.copyOlder && d.copyOlder.length) {
+        const take = d.copyOlder.slice(-HIST_SIZE);
+        d.copyOlder = d.copyOlder.slice(0, d.copyOlder.length - take.length);
+        const rows = toUi(take);
+        if (currentId !== d.id) return;
+        const older = dropKnown(rows);
+        if (older.length) {
+          await placeOlder(d, older, anchorId, true);
+          api.mark('старые:порция из копии', performance.now() - tOlder, { реплик: older.length, осталось: d.copyOlder.length });
+          /* Строки из копии — только основа. Картинки, лента шагов и разбор
+             ответов собираются заново из копии файлов ответов: это быстро и
+             идёт вслед за показом, не задерживая его. */
+          fillListWhole(older).then(() => {
+            if (currentId === d.id) storeMsgs(d, messages);
+          }).catch(() => {});
+        }
+        /* Запас кончился, и служба сказала, что старше ничего нет — прячем
+           кнопку; иначе она остаётся ждать следующего нажатия. */
+        if (!d.copyOlder.length && d.hasMore === false) histHasMore = false;
+        return;
+      }
       /* Старшие записи читаем у службы — порцией целиком, как при открытии
          беседы. У беседы, начатой здесь, старше ничего нет. */
       if (!d.chatId) { histHasMore = false; return; }
@@ -6033,6 +6108,7 @@
   let devCopyN = -1;                 /* сколько файлов ответов лежит в копии на устройстве */
   let devChatN = -1;                 /* сколько бесед лежит в копии на устройстве */
   let devListN = -1;                 /* сколько бесед в оглавлении на устройстве */
+  let devInfoN = -1;                 /* сколько сведений о файлах лежит на устройстве */
   const SRC_TEXT = {
     device: 'с устройства — своя копия в браузере',
     host: 'из общей копии на нашем сервере',
@@ -6090,14 +6166,15 @@
   }
   async function devCount() {
     try {
-      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; devChatN = -1; devListN = -1; return; }
+      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; devChatN = -1; devListN = -1; devInfoN = -1; return; }
       devChatN = await api.chatCopyCount();
       devListN = await api.chatListCopyCount();
+      devInfoN = await api.fileInfoCount();
       /* Копий в браузере теперь две — файлы ответов и беседы, поэтому нужную
          открываем по имени, а не «первую попавшуюся». */
       const box = await caches.open('oblako-answers-v1');
       devCopyN = (await box.keys()).length;
-    } catch (e) { devCopyN = -1; devChatN = -1; devListN = -1; }
+    } catch (e) { devCopyN = -1; devChatN = -1; devListN = -1; devInfoN = -1; }
   }
   function devStop() { if (devTimer) { clearInterval(devTimer); devTimer = 0; } }
   function toggleDev() {
@@ -6363,7 +6440,7 @@
       <div class="devp">
         <div class="devp-head">
           <span class="devp-t">Панель разработчика: откуда взят каждый ответ</span>
-          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN} · оглавление {devListN < 0 ? '?' : devListN}</span>
+          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN} · оглавление {devListN < 0 ? '?' : devListN} · сведений о файлах {devInfoN < 0 ? '?' : devInfoN}</span>
           <button class="chip small" on:click={toggleDev}>Скрыть</button>
         </div>
         <div class="devp-body">

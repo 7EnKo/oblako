@@ -6,7 +6,7 @@
    ============================================================ */
 
 import { DEMO_FILES, DEMO_QUOTA, DEMO_USER, DEMO_SEARCH } from './demo.js';
-import { parseAnswer, mergeFiles, dedupeGroups, fileGroupsFromEvent } from './aiAttach.js';
+import { parseAnswer, mergeFiles, dedupeGroups, fileGroupsFromEvent, kindOf } from './aiAttach.js';
 
 let demoToggle = false;
 export function setDemo(v) { demoToggle = !!v; }
@@ -768,6 +768,59 @@ const CHAT_CACHE = 'oblako-chats-v2';
 const CHAT_CACHE_OLD = 'oblako-chats-v1';
 const CHAT_CACHE_MAX = 30;           /* сколько бесед держим на устройстве */
 const CHAT_CACHE_TTL = 7 * 24 * 3600 * 1000;
+/* Сколько строк беседы лежит в копии. Раньше копия хранила только последнюю
+   показанную часть (двадцать строк), и старшие сообщения при каждом открытии
+   читались у службы заново. Теперь копия держит куда больше — сколько
+   помещается, — а предел задан и числом строк, и объёмом. */
+const CHAT_COPY_ROWS = 800;
+const CHAT_COPY_BYTES = 3000000;
+/* Сколько самых свежих строк копия хранит целиком — примерно один экран.
+   У остальных остаётся только основа: кто, что сказал, когда, какие файлы;
+   картинки, лента шагов и разбор ответов собираются заново из копии файлов
+   ответов — это быстро и идёт вслед за показом. Полные двадцать строк весили
+   почти мегабайт — на одной только ленте шагов было больше тридцати килобайт
+   на строку, и старших строк в копию помещалось всего два-три десятка. */
+export const COPY_FULL_ROWS = 10;
+
+export function slimCopyRow(m) {
+  if (!m) return m;
+  const out = Object.assign({}, m);
+  out.steps = null;
+  out.blocks = [];
+  out.pageThumbs = [];
+  out.enriched = false;
+  out.snapText = false;
+  delete out.events;
+  delete out.payloads;
+  out.attachments = (m.attachments || []).map((a) => {
+    if (!a) return a;
+    const b = Object.assign({}, a);
+    delete b.preview;
+    delete b.raw;
+    delete b.pageThumbs;
+    return b;
+  });
+  return out;
+}
+
+/* Обрезаем список строк до предела по числу и по объёму. Считаем объём по
+   строкам сразу, одним проходом: прежде каждая примерка пересобирала весь
+   оставшийся список целиком, и на большой беседе это занимало заметное время. */
+function trimCopyRows(rows, maxRows, maxBytes) {
+  let arr = rows || [];
+  if (arr.length > maxRows) arr = arr.slice(-maxRows);
+  if (!arr.length) return arr;
+  let total = 0;
+  let cut = arr.length - 1;
+  for (let i = arr.length - 1; i >= 0; i--) {
+    let one = 0;
+    try { one = JSON.stringify(arr[i]).length + 1; } catch (e) { one = 0; }
+    if (total + one > maxBytes && i < arr.length - 1) break;
+    total += one;
+    cut = i;
+  }
+  return cut > 0 ? arr.slice(cut) : arr;
+}
 
 function chatKey(id) {
   return location.origin + '/chat-copy/' + encodeURIComponent(String(id));
@@ -848,7 +901,17 @@ export async function writeChatCopy(chatId, data) {
     while (end > 0 && !finishedCopyMsg(msgs[end - 1])) end--;
     const keepMsgs = msgs.slice(0, end);
     if (!keepMsgs.length) return;
-    const body = JSON.stringify({ title: data.title || '', at: Number(data.at || 0), msgs: keepMsgs, savedAt: Date.now() });
+    /* Держим сколько помещается: отпускаем самые давние строки. */
+    const rows = trimCopyRows(keepMsgs, CHAT_COPY_ROWS, CHAT_COPY_BYTES)
+      .map((m, i, arr) => (i >= arr.length - COPY_FULL_ROWS ? m : slimCopyRow(m)));
+    /* cursor и page — та самая точка, с которой служба продолжала отдавать
+       старшие порции: отсчёт времени и номер следующей страницы. Без них
+       после перезагрузки листание к началу ленты пошло бы либо мимо строк,
+       либо по уже показанным. */
+    const body = JSON.stringify({
+      title: data.title || '', at: Number(data.at || 0), msgs: rows, savedAt: Date.now(),
+      cursor: Number(data.cursor || 0), page: Number(data.page || 0) || 1, hasMore: data.hasMore !== false
+    });
     const box = await caches.open(CHAT_CACHE);
     await box.put(chatKey(chatId), new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8' } }));
     /* Копий не должно быть слишком много: отпускаем самые давние записи. */
@@ -980,31 +1043,131 @@ function textFromDetail(detail) {
   return out.join('\n\n').trim();
 }
 
-export async function fileDetails(docIds, fresh) {
+/* ---------- копия сведений о файлах на устройстве ----------
+   Сведения о вложении (вид, размер, дата, картинка-превью) от показа к показу
+   не меняются. Раньше они жили только в памяти: отпускались через десять минут
+   и при сорока файлах, — и каждая новая загрузка беседы спрашивала их у службы
+   заново, порой по десять секунд на пачку. Теперь они лежат на устройстве, как
+   копия беседы и копия ответов. */
+const INFO_CACHE = 'oblako-fileinfo-v1';
+const INFO_CACHE_TTL = 7 * 24 * 3600 * 1000;
+const INFO_CACHE_MAX = 800;          /* предохранитель от безмерного роста */
+const INFO_ROW_MAX = 120000;          /* в сведениях бывают картинки-превью страниц */
+
+let infoBox = null;
+async function infoStore() {
+  if (typeof caches === 'undefined' || !caches.open) return null;
+  if (!infoBox) { try { infoBox = await caches.open(INFO_CACHE); } catch (e) { infoBox = null; } }
+  return infoBox;
+}
+function infoKey(id) { return location.origin + '/filedetail/' + id; }
+
+async function infoFromDevice(id) {
+  const box = await infoStore();
+  if (!box) return null;
+  try {
+    const hit = await box.match(infoKey(id));
+    if (!hit) return null;
+    const rec = await hit.json();
+    if (!rec || !rec.info) return null;
+    const at = Number(rec.at || 0);
+    if (at && (Date.now() - at) > INFO_CACHE_TTL) { await box.delete(infoKey(id)); return null; }
+    return { info: rec.info, at: at };
+  } catch (e) { return null; }
+}
+
+async function infoToDevice(id, info) {
+  if (!id || !info) return;
+  const box = await infoStore();
+  if (!box) return;
+  try {
+    /* Тяжёлое в копию не кладём. Сам файл служба отдаёт прямо в сведениях,
+       но открываем мы его отдельным запросом; полный текст документа —
+       по просьбе. Для показа в беседе хватает вида, размера, дат и картинки. */
+    const light = Object.assign({}, info);
+    light.content = '';
+    light.text = '';
+    if (light.pageImages && light.pageImages.length && (light.pageImages.join('').length > INFO_ROW_MAX / 2 || JSON.stringify(light).length > INFO_ROW_MAX)) light.pageImages = [];
+    if (JSON.stringify(light).length > INFO_ROW_MAX) { light.pageImages = []; light.preview = ''; light.raw = ''; }
+    await box.put(infoKey(id), new Response(JSON.stringify({ at: Date.now(), info: light }), { headers: { 'Content-Type': 'application/json; charset=utf-8' } }));
+    const keys = await box.keys();
+    if (keys.length > INFO_CACHE_MAX) {
+      for (let i = 0; i + INFO_CACHE_MAX < keys.length; i++) await box.delete(keyTextLike(keys[i]));
+    }
+  } catch (e) { /* копия — дело необязательное */ }
+}
+
+function keyTextLike(x) { return typeof x === 'string' ? x : String((x && x.url) || ''); }
+
+/* Сколько вложений лежит в копии — это показывает панель «Источники»,
+   чтобы копия не была для вас невидимой. */
+export async function fileInfoCount() {
+  const box = await infoStore();
+  if (!box) return -1;
+  try { return (await box.keys()).length; } catch (e) { return -1; }
+}
+
+export async function fileDetails(docIds, fresh, opt) {
   const ids = Array.from(new Set((docIds || []).filter(Boolean)));
   if (!ids.length) return {};
   const now = Date.now();
   const known = {};
   const need = [];
+  /* Свежий запрос — это просьба «спроси у службы заново». Но когда свежей
+     нужна только ссылка на вложение, годится и запись из копии на устройстве
+     не старше указанного срока: так одна и та же пачка не спрашивается по
+     нескольку раз при одной загрузке. */
+  const freshOk = Number((opt && opt.staleMs) || 0);
   ids.forEach((id) => {
     const hit = detailMemory.get(id);
-    if (!fresh && hit && now - hit.at < DETAIL_TTL) known[id] = hit.info;
-    else { if (hit) detailMemory.delete(id); need.push(id); }
+    if (!fresh && hit && now - hit.at < DETAIL_TTL) { known[id] = hit.info; return; }
+    if (hit) detailMemory.delete(id);
+    need.push(id);
   });
-  if (!need.length) return known;
+  /* Копия на устройстве: то, что уже известно, у службы не спрашиваем. */
+  let rest = need;
+  if (need.length) {
+    const recs = await Promise.all(need.map((id) => infoFromDevice(id)));
+    rest = [];
+    need.forEach((id, i) => {
+      const rec = recs[i];
+      const ok = rec && (!fresh || (freshOk > 0 && (now - rec.at) < freshOk));
+      if (ok) {
+        known[id] = rec.info;
+        detailMemory.set(id, { info: rec.info, at: rec.at || now });
+      } else rest.push(id);
+    });
+  }
+  if (!rest.length) return known;
   const map = Object.assign({}, known);
   const tAll = performance.now();
-  /* Спрашиваем пачками — если файлов много, один запрос их не вмещает. */
+  /* Спрашиваем пачками — если файлов много, один запрос их не вмещает. Пачки
+     идут враз, а не по очереди: каждая отвечает по нескольку секунд, и это
+     ожидание друг за другом и было главным тормозом. */
   const CHUNK = 20;
-  for (let i = 0; i < need.length; i += CHUNK) {
-    const part = need.slice(i, i + CHUNK);
+  const chunks = (arr) => { const out = []; for (let i = 0; i < arr.length; i += CHUNK) out.push(arr.slice(i, i + CHUNK)); return out; };
+  /* Полный вид (с картинкой-превью) просим только там, где картинка нужна, —
+     у изображений, видео и звука. У остальных файлов содержимое в беседе не
+     показывается вовсе, и тянуть его незачем: для подписи хватает краткого
+     вида — вид, размер и даты. */
+  const mediaSet = (opt && opt.media instanceof Set) ? opt.media : null;
+  const fullIds = [];
+  const lightIds = [];
+  rest.forEach((id) => {
+    if (mediaSet ? mediaSet.has(id) : !!fresh) fullIds.push(id);
+    else lightIds.push(id);
+  });
+  const jobs = chunks(fullIds).map((part) => ({ part: part, detail: 'true' }))
+    .concat(chunks(lightIds).map((part) => ({ part: part, detail: 'false' })));
+  await Promise.all(jobs.map(async (job) => {
+    const part = job.part;
     const tChunk = performance.now();
     let data = null;
     /* Одного сбоя достаточно, чтобы часть файлов осталась без сведений,
        поэтому повторяем запрос пачки один раз. */
     for (let attempt = 0; attempt < 2 && !data; attempt++) {
       try {
-        data = await call('/ai/proxy/file/detaillist', { client_source: 1, need_detail: 'true', doc_ids: part.join(',') });
+        data = await call('/ai/proxy/file/detaillist', { client_source: 1, need_detail: job.detail, doc_ids: part.join(',') });
       } catch (e) { data = null; }
       if (!data) await new Promise((r) => setTimeout(r, 300));
     }
@@ -1042,6 +1205,8 @@ export async function fileDetails(docIds, fresh) {
         raw: pic
       };
       map[it.show_doc_id] = info;
+      /* В копию на устройстве — чтобы следующий показ не спрашивал заново. */
+      infoToDevice(it.show_doc_id, info).catch(() => {});
       detailMemory.delete(it.show_doc_id);
       /* Очень большие вставки в память не кладём — только отдаём тому, кто
          спросил сейчас. */
@@ -1050,9 +1215,9 @@ export async function fileDetails(docIds, fresh) {
         while (detailMemory.size > DETAIL_MAX) detailMemory.delete(detailMemory.keys().next().value);
       }
     });
-    mark('сведения о файлах', performance.now() - tChunk, { спрошено: part.length, получено: items.length });
-  }
-  mark('сведения о файлах (итог)', performance.now() - tAll, { файлов: need.length });
+    mark('сведения о файлах', performance.now() - tChunk, { спрошено: part.length, получено: items.length, вид: job.detail === 'true' ? 'полный' : 'краткий' });
+  }));
+  mark('сведения о файлах (итог)', performance.now() - tAll, { файлов: rest.length, полных: fullIds.length, кратких: lightIds.length });
   return map;
 }
 
@@ -1083,12 +1248,31 @@ export async function enrichFiles(groups) {
 
 /* Дополняем файлы ссылкой на превью и размером — одним запросом на все doc_id. */
 /* Сведения о файлах ответа: спрашиваем только то, чего ещё нет. */
-async function fillDetails(lists, force) {
+/* Ясно ли, что файл — НЕ картинка, НЕ видео и НЕ звук. Решаем тем же
+   правилом, каким беседа выбирает, как файл показать: если он не выходит ни
+   картинкой, ни проигрывателем, то содержимое ему в ленте не нужно. */
+function isPlainFile(f) {
+  if (!f) return false;
+  try { return kindOf(f) === 'file'; } catch (e) { return false; }
+}
+
+async function fillDetails(lists, force, opt) {
   const need = [];
-  lists.forEach((fs) => (fs || []).forEach((f) => { if (f.doc_id && (force || !f.preview || f.size == null || f.pages == null)) need.push(f.doc_id); }));
+  const media = new Set();
+  lists.forEach((fs) => (fs || []).forEach((f) => {
+    if (!f.doc_id) return;
+    if (force || !f.preview || f.size == null || f.pages == null) {
+      need.push(f.doc_id);
+      /* Краткий вид — только для тех файлов, у которых в беседе не бывает ни
+         картинки, ни проигрывателя. Полный вид тянет за собой содержимое
+         файла: на вашей вложенной сборке он весит 636 КБ и отвечает до
+         двенадцати секунд, а краткий — 4 КБ и полторы секунды. */
+      if (!isPlainFile(f)) media.add(f.doc_id);
+    }
+  }));
   if (!need.length) return 0;
   let map = {};
-  try { map = await fileDetails(need, force); } catch (e) { map = {}; }
+  try { map = await fileDetails(need, force, { media: media, staleMs: (opt && opt.staleMs) || 0 }); } catch (e) { map = {}; }
   lists.forEach((fs) => (fs || []).forEach((f) => {
     const info = f.doc_id ? map[f.doc_id] : null;
     if (!info) return;
@@ -1120,7 +1304,10 @@ async function fillDetails(lists, force) {
    остались старые записи. */
 export async function enrichAttachments(items) {
   const list = (items || []).map((a) => Object.assign({}, a));
-  await fillDetails([list], true);
+  /* Свежий вид нужен только ради ссылки на файл — она со временем перестаёт
+     открываться. Записи из копии на устройстве моложе десяти минут для этого
+     годятся: так одна и та же пачка не спрашивается при каждой загрузке. */
+  await fillDetails([list], true, { staleMs: DETAIL_TTL });
   return list;
 }
 
@@ -1364,6 +1551,18 @@ export async function rawUrlOf(f, ctx) {
     const map = await fileDetails([id]);
     const info = map[id] || {};
     f.raw = info.raw || '';
+    /* В ленте сведения читаются кратко (там не нужны ни содержимое, ни
+       снимки страниц), поэтому ссылки может не оказаться. Просим полный вид —
+       но только для того файла, который человек открыл, а не для всей ленты. */
+    if (!f.raw) {
+      const full = await fileDetails([id], true);
+      const fi = full[id] || {};
+      f.raw = fi.raw || '';
+      if (fi.pages && !f.pages) f.pages = fi.pages;
+      if (fi.pageImages && fi.pageImages.length && !f.pageThumbs) f.pageThumbs = fi.pageImages;
+      if (fi.text && !f.docText) f.docText = fi.text;
+      if (fi.size != null && f.size == null) f.size = fi.size;
+    }
   } catch (e) { /* оставим пусто */ }
   /* Сведений о файле не хватило — спрашиваем ссылку на скачивание: по ней
      файл тоже открывается. Для вложений из беседы передаём её номера и
