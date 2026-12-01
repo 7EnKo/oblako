@@ -364,6 +364,9 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .pv-count{font-size:11.5px;color:var(--muted)}
 .pv-tools{display:flex;align-items:center;gap:6px;flex:0 0 auto}
 .pv-body{flex:1;overflow:auto;padding:14px 16px;min-height:0;overflow-anchor:none}
+/* Потолок ширины в 560 точек из общего оформления здесь не нужен: он не давал
+   картинке или видео занять всю ширину панели, как её ни расширяй. Шрифт при
+   этом нигде не подкручивается: дополнительная ширина уходит самому файлу. */
 .pv-body.center{display:grid;place-items:center;max-width:none}
 .pv-media{max-width:100%;max-height:calc(100vh - 130px);border-radius:12px;border:1px solid var(--line)}
 .pv-doc{width:100%;height:calc(100vh - 150px);border:1px solid var(--line);border-radius:12px;background:#fff}
@@ -440,27 +443,6 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .doc-view.docx>*{content-visibility:auto;contain-intrinsic-size:auto 64px}
 .doc-frame{width:100%;height:calc(100vh - 150px);min-height:360px;border:1px solid var(--line);
            border-radius:12px;background:#fff}
-
-/* ---------- содержимое просмотра растёт вместе с шириной панели ----------
-   Ширина панели задаёт общий масштаб: во сколько раз панель шире обычной,
-   во столько же крупнее показываются сами файлы — картинки и видео, страница
-   сайта, текст с разметкой, исходник, документ разметкой. Обычная ширина даёт
-   единицу, то есть вид остаётся прежним, а сужение панели ничего не ужимает.
-   Высоты, отсчитанные от высоты окна, делим на тот же масштаб: иначе крупная
-   картинка или рамка вылезала бы за нижний край и появлялась бы лишняя
-   прокрутка. Увеличенные поля и отступы при этом сами собой растут вместе
-   с содержимым — это часть того же увеличения. */
-.pv-body .doc-view,
-.pv-body .code-view,
-.pv-body .doc-frame,
-.pv-body .pv-doc,
-.pv-body .pv-media,
-.pv-body .pv-audio,
-.pv-body .zip-head,
-.pv-body .zip-row{zoom:var(--pv-z,1)}
-.pv-body .pv-media{max-height:calc((100vh - 130px) * var(--pv-zi,1))}
-.pv-body .pv-doc{height:calc((100vh - 150px) * var(--pv-zi,1))}
-.pv-body .doc-frame{height:calc((100vh - 150px) * var(--pv-zi,1))}
 .chip.small{padding:3px 9px;font-size:12px}
 
 /* Список своих сообщений в беседе. */

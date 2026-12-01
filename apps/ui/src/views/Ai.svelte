@@ -4326,16 +4326,7 @@
     const vw = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1200;
     return Math.max(PV_W_MIN + 60, vw - 90);
   }
-  /* Насколько панель шире обычной — во столько же крупнее показываем сам файл.
-     Обычная ширина (PV_Z_BASE) — единица: вид остаётся прежним, и ничто не
-     уменьшается. Значение уходит в оформление двумя числами: масштабом и
-     обратным к нему — обратный нужен там, где высота отсчитана от высоты окна. */
-  const PV_Z_BASE = 600;
-  const PV_Z_MAX = 2.2;
-  $: pvZoom = Math.max(1, Math.min(PV_Z_MAX, (pvWidth || PV_Z_BASE) / PV_Z_BASE));
-  $: pvWidthStyle = (pvWidth ? ('width:' + Math.round(pvWidth) + 'px;') : '')
-    + '--pv-z:' + (Math.round(pvZoom * 1000) / 1000)
-    + ';--pv-zi:' + (Math.round((1 / pvZoom) * 1000000) / 1000000);
+  $: pvWidthStyle = pvWidth ? ('width:' + Math.round(pvWidth) + 'px') : '';
   try { const saved = Number(localStorage.getItem(PV_W_KEY) || 0); if (saved >= PV_W_MIN) pvWidth = saved; } catch (e) { /* необязательно */ }
   function pvSaveWidth() { try { localStorage.setItem(PV_W_KEY, String(Math.round(pvWidth))); } catch (e) { /* необязательно */ } }
   /* Потянули за левый край панели: новую ширину считаем по месту указателя. */
@@ -4711,9 +4702,9 @@
     const w = shown ? shown / cur : 0;
     const avail = (pvBody ? pvBody.clientWidth : 0) - 26;
     if (!w || avail <= 0) { pvPageBox.style.zoom = ''; return; }
-    /* Страница ложится по ширине окна: и узкая панель её ужимает, и широкая
-       увеличивает — во столько же, во сколько сама стала шире. */
-    const k = Math.min(2.2, Math.max(0.3, avail / w));
+    /* Страница ложится по ширине окна, но никогда не крупнее самой себя:
+       узкая панель её ужимает, широкая показывает в настоящем размере. */
+    const k = Math.min(1, Math.max(0.3, avail / w));
     pvPageBox.style.zoom = String(Math.round(k * 1000) / 1000);
   }
 
