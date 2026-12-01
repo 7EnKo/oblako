@@ -4261,6 +4261,7 @@
   let pvHtml = '';      // тот же текст, но уже размеченный для показа
   let pvMode = '';      // как его показываем: разметка, страница, код, Word
   let pvFull = false;   // «как есть» вместо разметки
+  let pvSnap = false;   // снимок веб-страницы, у которого не хватает частей
   let pvNote = '';      // пояснение, если посмотреть нельзя
 
   /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
@@ -4355,8 +4356,25 @@
   /* Имя файла вместе с расширением: у вложений из ответа расширение лежит не
      в самом имени, а в поле вида файла. Без него разметку, подсветку и файлы
      Word показать нельзя — они не узнаются по имени. */
+  /* Служба сама называет вид файла. Для снимков веб-страницы имя приходит
+     обрезанным: у файла «….docx.mhtml» в имени остаётся «….docx», а вид
+     служба пишет html. Такой файл показываем страницей, а не документом Word. */
+  const PAGE_EXTS = ['html', 'htm', 'mhtml', 'mht'];
+  const DOC_EXTS = ['docx', 'doc', 'xls', 'xlsx', 'ppt', 'pptx'];
+  function servedKind(f) {
+    return String((f && (f.content_type || f.file_type || f.ext)) || '')
+      .toLowerCase().replace(/^\./, '').replace(/[^a-z0-9]/g, '');
+  }
+  /* Имя говорит «документ», а служба — «страница»: настоящее расширение в имени
+     обрезано, и показывать файл надо страницей. */
+  function pageByName(f) {
+    return PAGE_EXTS.indexOf(servedKind(f)) >= 0 && DOC_EXTS.indexOf(extOf(f)) >= 0;
+  }
+  function shownExtOf(f) { return pageByName(f) ? 'html' : extOf(f); }
+
   function docNameFor(f) {
     const base = String(nameOfFile(f) || '');
+    if (pageByName(f)) return base.replace(/\.[A-Za-z0-9]{1,8}$/, '') + '.html';
     if (/\.([A-Za-z0-9]{1,8})$/.test(base)) return base;
     const e = String(extOf(f) || '').replace(/[^A-Za-z0-9]/g, '');
     return e ? base + '.' + e : base;
@@ -4466,8 +4484,13 @@
     /* Своя разметка — у разметки (md), страница — у веб-страницы (html);
        Word собирается отдельно. Всё остальное показываем простым текстом. */
     if (mode === 'md') pvHtml = renderMarkdown(text);
-    else if (isHtmlName(fname)) { pvMode = 'html'; pvHtml = String(text == null ? '' : text); }
-    else pvHtml = '';
+    else if (isHtmlName(fname)) {
+      pvMode = 'html'; pvHtml = String(text == null ? '' : text);
+      /* Снимок веб-страницы, сохранённый одним файлом (mhtml), без своих
+         составных частей не рисуется: в нём остались только ссылки на них.
+         Такой снимок показываем исходным текстом и говорим об этом прямо. */
+      if (/cid:|multipart\/related/i.test(pvHtml)) { pvFull = true; pvSnap = true; }
+    } else pvHtml = '';
   }
 
 
@@ -4797,7 +4820,9 @@
     if (text.indexOf(' ') >= 0) return false;
     pvText = text; pvMore = null; pvSize = buf.byteLength;
     formText(entry || fname, text);
-    pvNote = '';
+    pvNote = pvSnap
+      ? 'Это снимок веб-страницы, сохранённый одним файлом: его составные части в файл не попали, поэтому страница не рисуется — показываю исходный текст.'
+      : '';
     return true;
   }
 
@@ -4873,7 +4898,7 @@
     if (!pv) return;
     const f = pv.cur || pv.items[pv.index];
     if (!f) return;
-    pvText = ''; pvHtml = ''; pvMode = ''; pvFull = false;
+    pvText = ''; pvHtml = ''; pvMode = ''; pvFull = false; pvSnap = false;
     releaseDocImages(docUrls); docImgs = []; pvDocEl = null;
     dropWord();
     pvBytes = null; pvPageEl = null;
@@ -6469,7 +6494,7 @@
                     {#each m.attachments as a (a.doc_id + '|' + a.title)}
                       <div class="file-row">
                         <div class="file-info">
-                          <span class="file-ext">{extOf(a).toUpperCase().slice(0, 4)}</span>
+                          <span class="file-ext">{shownExtOf(a).toUpperCase().slice(0, 4)}</span>
                           <div class="file-main">
                             <div class="file-title">{a.title}</div>
                             <div class="file-sub">{fileSub(a)}</div>
@@ -6498,7 +6523,7 @@
                     {#each m.attachments as f, ai (String(f.doc_id || f.url || f.title) + '|' + ai)}
                       <div class="file-row">
                         <div class="file-info">
-                          <span class="file-ext">{extOf(f).toUpperCase().slice(0, 4)}</span>
+                          <span class="file-ext">{shownExtOf(f).toUpperCase().slice(0, 4)}</span>
                           <div class="file-main">
                             <div class="file-title">{f.title || 'Файл'}</div>
                             <div class="file-sub">{fileSub(f)}</div>
@@ -6561,7 +6586,7 @@
                           {#each (b.files || []) as f, fi}
                             <div class="image-thumbnail" role="button" tabindex="0" title={f.filename || 'Открыть'} on:click={() => openPreview(b.media, b.files, fi, { queryId: m.queryId })} on:keydown={(e) => e.key === 'Enter' && openPreview(b.media, b.files, fi, { queryId: m.queryId })}>
                               {#if badImg[f.doc_id || f.filename || fi]}
-                                <div class="image-thumbnail__img img-fallback">{(extOf(f) || 'файл').toUpperCase().slice(0, 4)}</div>
+                                <div class="image-thumbnail__img img-fallback">{(shownExtOf(f) || 'файл').toUpperCase().slice(0, 4)}</div>
                               {:else}
                                 <img class="image-thumbnail__img" src={api.toLocal(f.url || f.preview || '')} alt={f.filename || 'Вложение'} loading="lazy" on:error={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
                               {/if}
@@ -6583,7 +6608,7 @@
                             <div class="file-row audio-item">
                               <div class="file-top">
                                 <div class="file-info">
-                                  <span class="file-ext">{extOf(f).toUpperCase().slice(0, 4)}</span>
+                                  <span class="file-ext">{shownExtOf(f).toUpperCase().slice(0, 4)}</span>
                                   <div class="file-main">
                                     <div class="file-title">{f.filename || 'Запись'}</div>
                                     <div class="file-sub">{fileSub(f)}</div>
@@ -6610,7 +6635,7 @@
                           {#each (b.files || []) as f}
                             <div class="file-row">
                               <div class="file-info">
-                                <span class="file-ext">{extOf(f).toUpperCase().slice(0, 4)}</span>
+                                <span class="file-ext">{shownExtOf(f).toUpperCase().slice(0, 4)}</span>
                                 <div class="file-main">
                                   <div class="file-title">{f.filename || 'Файл'}</div>
                                   <div class="file-sub">{fileSub(f)}</div>
@@ -6644,7 +6669,7 @@
                       {#each vw.service as f, si (String(f.doc_id || f.url || f.filename || f.title || '') + '|' + si)}
                         <div class="file-row">
                           <div class="file-info">
-                            <span class="file-ext">{extOf(f).toUpperCase().slice(0, 4)}</span>
+                            <span class="file-ext">{shownExtOf(f).toUpperCase().slice(0, 4)}</span>
                             <div class="file-main">
                               <div class="file-title">{f.filename || f.title || 'Файл'}</div>
                               <div class="file-sub">{fileSub(f)}</div>
@@ -6697,7 +6722,7 @@
           <div class="attach-chips">
             {#each attach as a (a.doc_id)}
               <span class="att-chip" title={a.title}>
-                <span class="att-ext">{extOf(a).toUpperCase().slice(0, 4) || 'ФАЙЛ'}</span>
+                <span class="att-ext">{shownExtOf(a).toUpperCase().slice(0, 4) || 'ФАЙЛ'}</span>
                 <span class="att-name">{a.title}</span>
                 <button class="att-x" title="Убрать" aria-label="Убрать" on:click={() => delAtt(a)}>×</button>
               </span>
@@ -6869,6 +6894,7 @@
               {:else if pvHtml && !pvFull}
                 <div class="doc-view" bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {:else}
+                {#if pvSnap}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
                 <pre class="code-view">{pvText}</pre>
               {/if}
             {/if}
@@ -6889,9 +6915,10 @@
             {:else if pvHtml && !pvFull}
               <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
             {:else}
+              {#if pvSnap}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
               <pre class="code-view">{pvText || pvHtml}</pre>
             {/if}
-            {#if pvNote}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
+            {#if pvNote && !pvSnap}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
             {#if pvMore}
               <div class="mini" style="margin:8px 10px 4px">
                 Прогружено {sizeText(pvMore)}{#if pvSize} из {sizeText(pvSize)}{/if}{#if pv.moreBusy} · догружаем…{:else} · дальше подгрузится само при прокрутке вниз{/if}
