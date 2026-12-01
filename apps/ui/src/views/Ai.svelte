@@ -5,6 +5,7 @@
   import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups, mergeFiles, withoutCopies, originalsOf, splitAttachments } from '../lib/aiAttach.js';
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
+  import * as copyClient from '../lib/copyclient.js';
   import { esc, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     parseDocxOffThread, mountDocImages, releaseDocImages,
@@ -40,6 +41,9 @@
   const SNAP_KEEP = 3;
   /* Намеченные записи копии на устройстве: одна на беседу. */
   const copySave = new Map();
+  /* Поток копии сообщил новое (сколько старших строк в запасе, строк в копии,
+     первая реплика беседы) — строки в списке бесед пересобираем. */
+  copyClient.onState(() => { try { dialogs = dialogs.slice(); } catch (e) { /* необязательно */ } });
 
   const GREET = 'Здравствуйте! Я ваш помощник. Напишите вопрос или задачу — отвечу по делу.\n\nЕсли нужен план, список идей или разбор текста, просто скажите, что нужно.';
   const SUGGEST = [
@@ -430,6 +434,29 @@
 
   function storeMsgs(d, list) {
     if (!d) return;
+    /* Отдельный поток копии в работе: тяжёлая часть — облегчение старших
+       строк, подсчёт объёма, запись на устройство — идёт там, а поток
+       отображения только отдаёт строки. Точку продолжения чтения
+       запоминаем здесь же: она нужна и листанию, и потоку. */
+    if (copyClient.copyThreadReady() && d.chatId) {
+      if (d.id === currentId) {
+        d.cursor = histCreate;
+        d.page = histPage;
+        d.hasMore = histHasMore;
+      }
+      d.snapAt = Date.now();
+      copyClient.copyPush(d.chatId, list || messages, {
+        title: d.title, at: d.at,
+        cursor: d.cursor || histCreate, page: d.page || histPage,
+        hasMore: d.hasMore !== false
+      });
+      return;
+    }
+    storeMsgsLocal(d, list);
+  }
+
+  function storeMsgsLocal(d, list) {
+    if (!d) return;
     /* К уже показанному добавляем запас копии: он старше показанного и ещё
        не стоит на экране, но из копии на устройстве никуда уходить не должен.
        Иначе каждая запись копии оставляла бы в ней только показанное, и
@@ -644,7 +671,7 @@
        беседу тоже больше не ждёт сети. Службу спрашиваем следом и тихо: её
        свежая порция либо дописывается к показанному, либо заменяет его
        целиком, поэтому на экране всегда правда службы. */
-    const snap = (d.msgs && d.msgs.length) ? d.msgs : null;
+    const snap = (copyClient.copyThreadReady() && d.chatId) ? null : ((d.msgs && d.msgs.length) ? d.msgs : null);
 
     /* Копии в памяти нет. У беседы из аккаунта может быть копия на
        устройстве — она даёт мгновенный показ и после обновления страницы. */
@@ -674,7 +701,7 @@
      после неё мы тихо спрашиваем службу, и её порция либо дописывается к
      показанному, либо заменяет его целиком. Пока сверки не было, живой вид
      не включается — иначе над старым ответом загорится «идёт». */
-  function showSnap(d, snap) {
+  function showSnap(d, snap, olderInCopy, firstUser) {
     /* Продолжение чтения — то же самое, что было при сохранении копии: тот
        же отсчёт времени и тот же номер следующей страницы. Тогда старшие
        строки подходят строго следом за сохранёнными, без пропусков и
@@ -686,7 +713,11 @@
        теперь лежит куда больше строк, чем нужно на один экран. */
     const shown = snap.length > SHOW_SNAP ? snap.slice(-SHOW_SNAP) : snap;
     d.copyOlder = snap.length > shown.length ? snap.slice(0, snap.length - shown.length) : [];
-    histHasMore = d.copyOlder.length > 0 || (d.hasMore !== false && !!d.chatId);
+    /* Сколько старших строк лежит в запасе копии на устройстве: их подаёт
+       кнопка «Загрузить ещё» без похода в службу. */
+    const olderLeft = (olderInCopy === undefined) ? d.copyOlder.length : olderInCopy;
+    if (firstUser) d.firstUser = firstUser;
+    histHasMore = olderLeft > 0 || (d.hasMore !== false && !!d.chatId);
     d.loaded = true;
     messages = toUi(shown);
     /* Текст и вложения этих ответов взяты из копии беседы на устройстве: файл
@@ -762,6 +793,24 @@
        содержимое другой беседы. */
     messages = [];
     dialogs = dialogs.slice();
+    /* Копию читает отдельный поток: разбор большого сохранения и подготовка
+       строк — не дело потока отображения. */
+    if (copyClient.copyThreadReady()) {
+      const res = await copyClient.copyOpen(d.chatId);
+      if (currentId !== d.id) return;            /* беседу уже сменили */
+      if (res && res.shown && res.shown.length) {
+        d.msgs = res.shown;
+        d.cursor = Number(res.cursor || 0);
+        d.page = Number(res.page || 0) || 1;
+        d.hasMore = res.hasMore !== false;
+        d.snapAt = Date.now();
+        if (res.title && (!d.title || d.title === 'Новый диалог')) d.title = res.title;
+        showSnap(d, res.shown, res.olderN, res.firstUser);
+        return;
+      }
+      loadTailFresh(d);
+      return;
+    }
     let copy = null;
     try { copy = await api.readChatCopy(d.chatId); } catch (e) { copy = null; }
     if (currentId !== d.id) return;              /* беседу уже сменили */
@@ -1237,7 +1286,7 @@
     if (demo || !d || !d.chatId || !histHasMore) return;
     /* В запаснике копии ещё есть строки — они подаются мгновенно, и просить
        у службы ту же порцию раньше времени незачем. */
-    if (d.copyOlder && d.copyOlder.length) return;
+    if (copyClient.copyThreadReady() ? (copyClient.copyOlderLeft(d.chatId) > 0) : (d.copyOlder && d.copyOlder.length)) return;
     const page = histPage + 1;
     if (histPrefetch && histPrefetch.chatId === d.chatId && histPrefetch.page === page) return;
     histPrefetch = { chatId: d.chatId, dialogId: d.id, page: page, createTime: histCreate, list: null, hasMore: false, busy: true, promise: null };
@@ -1533,12 +1582,16 @@
     const older = mine.filter((m) => m.messageId && !ids[m.messageId]);
     const local = mine.filter((m) => !m.messageId);
     const taken = list.map(() => false);
-    const at = local.map(() => -1);      /* -1 — своё и своего места в аккаунте нет */
+    const at = local.map(() => -1);      /* >=0 — своё сообщение нашлось в беседе */
+    const place = local.map(() => -1);   /* >=0 — поставить сразу после реплики беседы с этим номером */
     local.forEach((m, i) => {
       if (m.role !== 'user') return;
       const t = String(m.text || '').trim();
       if (!t) return;
-      for (let k = 0; k < list.length; k++) {
+      /* Ищем с конца: у повторов («продолжай», «дальше») своё сообщение должно
+         сойтись с самой свежей его копией в беседе, а не с прежней — иначе
+         ответ привязывался бы не к тому вопросу и лента переставлялась. */
+      for (let k = list.length - 1; k >= 0; k--) {
         if (taken[k] || list[k].role !== 'user') continue;
         if (String(list[k].text || '').trim() !== t) continue;
         taken[k] = true;
@@ -1573,24 +1626,41 @@
         at[i] = prev + 1;
         return;
       }
-      if (!String(m.text || '').trim()) at[i] = -2;
+      /* Ответа в беседе ещё нет: свою реплику ставим сразу за своим
+         вопросом, а не в конец ленты — иначе два вопроса вставали рядом,
+         а ответ уезжал далеко вниз. */
+      place[i] = prev;
     });
     /* Свои реплики, которым в беседе места не нашлось (приветствие и любой
        местный текст), возвращаем туда же, где они и стояли. Иначе после
        сверки с беседой приветствие уезжало в конец и оказывалось позже
        ответа — а ещё перекрывало собой «самый свежий ответ», из-за чего тот
        перестал дожидаться. */
+    /* Сборка: реплики беседы по порядку, а сразу за каждой — свои, что к ней
+       встали. Так ответ не отрывается от своего вопроса. */
+    const afterAt = {};
+    local.forEach((m, i) => {
+      if (place[i] < 0) return;
+      if (!afterAt[place[i]]) afterAt[place[i]] = [];
+      afterAt[place[i]].push(m);
+    });
+    const merged = [];
+    for (let k = 0; k < list.length; k++) {
+      merged.push(list[k]);
+      const own = afterAt[k];
+      if (own) for (const m of own) merged.push(m);
+    }
     let firstAnchor = -1;
     local.forEach((m, i) => { if (at[i] >= 0 && firstAnchor < 0) firstAnchor = i; });
     const before = [];
     const after = [];
     local.forEach((m, i) => {
-      if (at[i] >= 0) return;
-      const kept = (at[i] === -2) ? Object.assign({}, m, { wait: true, text: '' }) : m;
+      if (at[i] >= 0 || place[i] >= 0) return;
+      const kept = (m.role === 'ai' && !String(m.text || '').trim()) ? Object.assign({}, m, { wait: true, text: '' }) : m;
       if (firstAnchor < 0 || i < firstAnchor) before.push(kept);
       else after.push(kept);
     });
-    return older.concat(before, list, after);
+    return older.concat(before, merged, after);
   }
 
   let recheckTimer = 0;
@@ -1948,7 +2018,23 @@
     try {
       /* Сперва отдаём строки из запасника копии: они лежат на устройстве,
          значит порция встаёт на экран мгновенно, без запроса к службе. */
-      if (d.copyOlder && d.copyOlder.length) {
+      if (copyClient.copyThreadReady()) {
+        /* Отдельный поток копии: он один знает, что ещё лежит в запасе. */
+        const fromCopy = await copyClient.copyTakeOlder(d.chatId, HIST_SIZE);
+        if (currentId !== d.id) return;
+        if (fromCopy && fromCopy.length) {
+          const older = dropKnown(toUi(fromCopy));
+          if (older.length) {
+            await placeOlder(d, older, anchorId, true);
+            api.mark('старые:порция из копии', performance.now() - tOlder, { реплик: older.length, осталось: copyClient.copyOlderLeft(d.chatId) });
+            fillListWhole(older).then(() => {
+              if (currentId === d.id) storeMsgs(d, messages);
+            }).catch(() => {});
+          }
+          if (!copyClient.copyOlderLeft(d.chatId) && d.hasMore === false) histHasMore = false;
+          return;
+        }
+      } else if (d.copyOlder && d.copyOlder.length) {
         const take = d.copyOlder.slice(-HIST_SIZE);
         d.copyOlder = d.copyOlder.slice(0, d.copyOlder.length - take.length);
         const rows = toUi(take);
@@ -2120,6 +2206,8 @@
     if (ev && ev.stopPropagation) ev.stopPropagation();
     const d = dialogs.filter((x) => x.id === id)[0];
     dialogs = dialogs.filter((x) => x.id !== id);
+    /* Беседу убрали — убираем и её копию на устройстве. */
+    if (d && d.chatId) copyClient.copyDrop(d.chatId);
     if (d && d.chatId && !demo) await api.aiDelete(d.chatId);
     if (currentId === id) {
       closeStream();
@@ -5980,6 +6068,12 @@
 
   /* Список бесед показываем в левой панели приложения. */
   function lineOf(d) {
+    /* Из копии на устройстве знаем и первую реплику беседы: строки копии
+       готовит отдельный поток, и он же говорит, чем беседа начиналась. */
+    if (copyClient.copyThreadReady() && d.chatId) {
+      const st = copyClient.copyState(d.chatId);
+      if (st && st.firstUser) return firstLine(st.firstUser);
+    }
     const u = (d.msgs || []).filter((m) => m.role === 'user')[0];
     if (u && u.text) return firstLine(u.text);
     return d.remote ? 'из аккаунта' : 'новый диалог';
@@ -6109,6 +6203,7 @@
   let devChatN = -1;                 /* сколько бесед лежит в копии на устройстве */
   let devListN = -1;                 /* сколько бесед в оглавлении на устройстве */
   let devInfoN = -1;                 /* сколько сведений о файлах лежит на устройстве */
+  let devCopyRows = -1;              /* сколько строк беседы лежит в копии на устройстве */
   const SRC_TEXT = {
     device: 'с устройства — своя копия в браузере',
     host: 'из общей копии на нашем сервере',
@@ -6166,15 +6261,17 @@
   }
   async function devCount() {
     try {
-      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; devChatN = -1; devListN = -1; devInfoN = -1; return; }
+      if (typeof caches === 'undefined' || !caches.keys) { devCopyN = -1; devChatN = -1; devListN = -1; devInfoN = -1; devCopyRows = -1; return; }
       devChatN = await api.chatCopyCount();
       devListN = await api.chatListCopyCount();
       devInfoN = await api.fileInfoCount();
+      const inf = await copyClient.copyInfo(chatId);
+      devCopyRows = inf ? (inf.rows || 0) : -1;
       /* Копий в браузере теперь две — файлы ответов и беседы, поэтому нужную
          открываем по имени, а не «первую попавшуюся». */
       const box = await caches.open('oblako-answers-v1');
       devCopyN = (await box.keys()).length;
-    } catch (e) { devCopyN = -1; devChatN = -1; devListN = -1; devInfoN = -1; }
+    } catch (e) { devCopyN = -1; devChatN = -1; devListN = -1; devInfoN = -1; devCopyRows = -1; }
   }
   function devStop() { if (devTimer) { clearInterval(devTimer); devTimer = 0; } }
   function toggleDev() {
@@ -6440,7 +6537,7 @@
       <div class="devp">
         <div class="devp-head">
           <span class="devp-t">Панель разработчика: откуда взят каждый ответ</span>
-          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN} · оглавление {devListN < 0 ? '?' : devListN} · сведений о файлах {devInfoN < 0 ? '?' : devInfoN}</span>
+          <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN} · оглавление {devListN < 0 ? '?' : devListN} · сведений о файлах {devInfoN < 0 ? '?' : devInfoN} · строк беседы в копии {devCopyRows < 0 ? '?' : devCopyRows}</span>
           <button class="chip small" on:click={toggleDev}>Скрыть</button>
         </div>
         <div class="devp-body">
