@@ -174,7 +174,8 @@ function later(ses) {
   ses.saveT = setTimeout(() => { ses.saveT = null; writeNow(ses); }, SAVE_GAP);
 }
 
-async function openCopy(chatId) {
+async function openCopy(chatId, showN) {
+  const want = Number(showN) || SHOW_SNAP;
   let ses = sessions.get(chatId);
   if (!ses) {
     const data = await readCopy(chatId);
@@ -186,16 +187,21 @@ async function openCopy(chatId) {
     ses.title = (data && data.title) || '';
     ses.at = (data && data.at) || 0;
     /* Строки копии сразу делим на показанные и запас кнопки «Загрузить
-       ещё»: старое показываем, остальное ждёт в запасе. */
-    const n = ses.rows.length;
-    const shownN = Math.min(n, SHOW_SNAP);
-    ses.screen = ses.rows.slice(n - shownN);
-    ses.older = ses.rows.slice(0, n - shownN);
+       ещё»: показываем одну порцию, остальное ждёт в запасе. */
+    const n0 = ses.rows.length;
+    const shown0 = Math.min(n0, want);
+    ses.screen = ses.rows.slice(n0 - shown0);
+    ses.older = ses.rows.slice(0, n0 - shown0);
   } else {
     hold(ses);
   }
+  /* Показываем всегда ровно одну порцию: экран копии — зеркало последней
+     присланной порции и может быть куда длиннее, но при открытии на экран
+     и в память встаёт только выбранное число строк. */
+  const n = ses.rows.length;
+  const shownN = Math.min(n, want);
   return {
-    shown: ses.screen.slice(), count: ses.rows.length, olderN: ses.older.length,
+    shown: ses.rows.slice(n - shownN), count: n, olderN: n - shownN,
     cursor: ses.cursor, page: ses.page, hasMore: ses.hasMore,
     title: ses.title, at: ses.at, kb: Math.round(bytesOf(ses) / 1024),
     firstUser: firstUserOf(ses)
@@ -272,7 +278,7 @@ self.onmessage = async (ev) => {
   const id = d.id;
   try {
     let res = null;
-    if (d.t === 'open') res = await openCopy(d.chatId);
+    if (d.t === 'open') res = await openCopy(d.chatId, d.showN);
     else if (d.t === 'push') res = await pushCopy(d);
     else if (d.t === 'older') res = takeOlder(d.chatId, d.n);
     else if (d.t === 'info') res = await info(d.chatId);

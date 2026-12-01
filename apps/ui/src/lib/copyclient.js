@@ -90,11 +90,12 @@ export function copyOlderLeft(chatId) {
 /* Поток копии сообщил новое — об этом стоит сказать тому, кто показывает. */
 export function onState(cb) { onStateCb = cb; }
 
-/* Открыть беседу: что показать сразу и сколько старшего ждёт в запасе. */
-export async function copyOpen(chatId) {
+/* Открыть беседу: что показать сразу и сколько старшего ждёт в запасе.
+   showN — сколько строк показать сразу (одна порция беседы по умолчанию). */
+export async function copyOpen(chatId, showN) {
   if (!chatId) return null;
   sent.delete(chatId);        /* экран соберётся заново: прежние отпечатки не годятся */
-  return await ask({ t: 'open', chatId: chatId }, chatId, 4000);
+  return await ask({ t: 'open', chatId: chatId, showN: Number(showN) || 0 }, chatId, 4000);
 }
 
 /* Что изменилось с прошлой присылки. Сравниваем отпечатки — сами строки

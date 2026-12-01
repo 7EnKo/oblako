@@ -32,11 +32,19 @@
   const MAX_SNAP = 800;
   const MAX_SNAP_BYTES = 3000000;
   /* Сколько строк копии показываем сразу при открытии. Одна порция беседы —
-     столько же, сколько и от службы (HIST_SIZE): показывать больше нечего,
-     иначе после перезагрузки на экран и в память вставало всё, что когда-то
-     было пролистано. Старшие строки ждут в запасе и подаются кнопкой
-     «Загрузить ещё» без похода в сеть. */
-  const SHOW_SNAP = 10;
+     столько же, сколько даёт и служба (HIST_SIZE): 10 строк — это 5 вопросов
+     и 5 ответов. Больше строк сразу — больше памяти под картинки и тексты
+     ответов, поэтому число выбирает сам читатель, а выбор помним на
+     устройстве. Старшее ждёт в запасе и подаётся кнопкой «Загрузить ещё». */
+  const SHOW_WAYS = [10, 20, 40, 6];
+  const SHOW_KEY = 'tb.ai.showRows';
+  let showRows = 10;
+  try { const v = Number(localStorage.getItem(SHOW_KEY) || 0); if (SHOW_WAYS.indexOf(v) >= 0) showRows = v; } catch (e) { showRows = 10; }
+  function toggleShowRows() {
+    const i = SHOW_WAYS.indexOf(showRows);
+    showRows = SHOW_WAYS[(i + 1) % SHOW_WAYS.length];
+    try { localStorage.setItem(SHOW_KEY, String(showRows)); } catch (e) { /* необязательно */ }
+  }
   /* Сколько копий бесед держим в памяти за сессию. Возврат в недавно
      открытую беседу рисуется из своей копии сразу, поэтому копий нужно
      несколько; но память не должна расти с каждой посещённой беседой, и
@@ -714,7 +722,7 @@
     histPage = Number(d.page || 0) || 1;
     /* Сколько строк показываем сразу, а сколько уходит в запас кнопке: в копии
        теперь лежит куда больше строк, чем нужно на один экран. */
-    const shown = snap.length > SHOW_SNAP ? snap.slice(-SHOW_SNAP) : snap;
+    const shown = snap.length > showRows ? snap.slice(-showRows) : snap;
     d.copyOlder = snap.length > shown.length ? snap.slice(0, snap.length - shown.length) : [];
     /* Сколько старших строк лежит в запасе копии на устройстве: их подаёт
        кнопка «Загрузить ещё» без похода в службу. */
@@ -799,7 +807,7 @@
     /* Копию читает отдельный поток: разбор большого сохранения и подготовка
        строк — не дело потока отображения. */
     if (copyClient.copyThreadReady()) {
-      const res = await copyClient.copyOpen(d.chatId);
+      const res = await copyClient.copyOpen(d.chatId, showRows);
       if (currentId !== d.id) return;            /* беседу уже сменили */
       if (res && res.shown && res.shown.length) {
         d.msgs = res.shown;
@@ -6511,6 +6519,9 @@
             Сборка {buildTag}
           </button>
         {/if}
+        <button class="chip" title="Сколько строк беседы показывать сразу после перезагрузки: 5 вопросов и 5 ответов (по умолчанию), больше или меньше. Больше — сразу видно больше, но и памяти под ответы занимает больше; остальное ждёт в запасе под кнопкой «Загрузить ещё»" on:click={toggleShowRows}>
+          Показ: {showRows} строк
+        </button>
         <button class="chip" class:on={!partialLoad} title="Как показывать загружаемые сообщения. Сразу: строки видны, как только служба отдала порцию, а ответы и файлы догружаются в фоне. Целиком: порция дочитывается полностью и только потом показывается одним куском" on:click={togglePartial}>
           Сообщения: {partialLoad ? 'сразу' : 'целиком'}
         </button>
