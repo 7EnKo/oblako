@@ -4488,7 +4488,8 @@
       pvMode = 'html'; pvHtml = String(text == null ? '' : text);
       /* Снимок веб-страницы, сохранённый одним файлом (mhtml), без своих
          составных частей не рисуется: в нём остались только ссылки на них.
-         Такой снимок показываем исходным текстом и говорим об этом прямо. */
+         Такой снимок показываем исходным текстом и говорим об этом прямо.
+         Скрипты самой страницы при показе выполняются — рамка изолированная. */
       if (/cid:|multipart\/related/i.test(pvHtml)) { pvFull = true; pvSnap = true; }
     } else pvHtml = '';
   }
@@ -6890,7 +6891,7 @@
               {/if}
             {:else if pvText || pvHtml}
               {#if pvMode === 'html' && !pvFull}
-                <iframe class="doc-frame" sandbox="" srcdoc={pvHtml} title={pvName()}></iframe>
+                <iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pvHtml} title={pvName()}></iframe>
               {:else if pvHtml && !pvFull}
                 <div class="doc-view" bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {:else}
@@ -6910,8 +6911,8 @@
             {/if}
           {:else if pvHtml || pvText}
             {#if pvMode === 'html' && !pvFull}
-              <iframe class="doc-frame" sandbox="" srcdoc={pvHtml} title={pvName()}></iframe>
-              <div class="mini" style="margin:8px 10px 10px">Страница показана как есть: скрипты внутри не выполняются.</div>
+              <iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pvHtml} title={pvName()}></iframe>
+              <div class="mini" style="margin:8px 10px 10px">Страница показана как есть. Она открыта в отдельной изолированной рамке: до самой программы и ваших данных ей не добраться.</div>
             {:else if pvHtml && !pvFull}
               <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
             {:else}
