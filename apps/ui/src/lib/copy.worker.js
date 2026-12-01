@@ -16,12 +16,13 @@ import { copyRow, slimCopyRow, finishedRow, printRow, keyRow, trimRows, rowBytes
 
 const CACHE = 'oblako-chats-v2';
 const KEEP = 30;                       /* сколько бесед держим на устройстве */
-const SES_KEEP = 3;                    /* сколько копий держим в памяти */
+const SES_KEEP = 1;                    /* в памяти держим только КЭКРАН открытой беседы */
 const TTL = 7 * 24 * 3600 * 1000;      /* старше этого копия не нужна */
 const SAVE_GAP = 2500;                 /* запись на устройство — не чаще */
 
-/* Состояние по беседам. older — старшие строки копии (они ещё не на экране),
-   screen — то, что сейчас на экране: по нему главный поток присылает правки. */
+/* Состояние по беседам. screen — то, что сейчас на экране: по нему главный
+   поток присылает правки. Старший запас в памяти НЕ держим: он лежит только
+   на устройстве и поднимается оттуда, когда нужен. */
 const sessions = new Map();
 /* Строки, которые уже облегчены: повторно их не пересобираем — иначе на
    каждой записи копии объём считался бы заново. */
@@ -33,8 +34,8 @@ function keyOf(id) {
 
 function fresh(chatId) {
   const ses = {
-    chatId: chatId, older: [], screen: [], byPrint: new Map(),
-    cursor: 0, page: 1, hasMore: true, title: '', at: 0, saveT: null, rows: []
+    chatId: chatId, older: [], screen: [], byPrint: new Map(), hand: new Set(),
+    cursor: 0, page: 1, hasMore: true, title: '', at: 0, saveT: null, loaded: false
   };
   hold(ses);
   return ses;
@@ -49,26 +50,19 @@ function hold(ses) {
   while (sessions.size > SES_KEEP) sessions.delete(sessions.keys().next().value);
 }
 
-/* Копии беседы нет в памяти — поднимаем её с устройства, чтобы запас старших
-   строк не пропал. Строки, которые уже стоят на экране, в запас не берём: их
-   пришлёт главный поток. */
-async function adopt(chatId, rows) {
-  const data = await readCopy(chatId);
-  const ses = fresh(chatId);
-  ses.rows = (data && data.msgs) || [];
-  ses.cursor = (data && data.cursor) || 0;
-  ses.page = (data && data.page) || 1;
-  ses.hasMore = !data || data.hasMore !== false;
-  ses.title = (data && data.title) || '';
-  ses.at = (data && data.at) || 0;
-  const onScreen = new Set((rows || []).map(keyRow).filter((k) => !!k));
-  let cut = ses.rows.length;
-  for (let i = 0; i < ses.rows.length; i++) {
-    const k = keyRow(ses.rows[i]);
+/* Старшие строки копии — всё, что на устройстве лежит ВЫШЕ первой строки,
+   которая уже стоит на экране. Отданные (но ещё не вернувшиеся на экран)
+   строки тоже не отдаём второй раз. В памяти запас не держим. */
+function olderOf(stored, screen, hand) {
+  const onScreen = new Set(closed(screen).map(keyRow).filter((k) => !!k));
+  let cut = stored.length;
+  for (let i = 0; i < stored.length; i++) {
+    const k = keyRow(stored[i]);
     if (k && onScreen.has(k)) { cut = i; break; }
   }
-  ses.older = ses.rows.slice(0, cut);
-  return ses;
+  const kept = stored.slice(0, cut);
+  if (!hand || !hand.size) return kept;
+  return kept.filter((m) => { const k = keyRow(m); return !k || !hand.has(k); });
 }
 
 function ready(chatId) {
@@ -119,15 +113,14 @@ function view(ses) {
   return trimRows(arr, COPY_ROWS, COPY_BYTES);
 }
 
-function firstUserOf(ses) {
-  const all = ses.older.concat(ses.screen);
-  for (const m of all) if (m && m.role === 'user' && m.text) return String(m.text).slice(0, 120);
+function firstUserOf(rows) {
+  for (const m of (rows || [])) if (m && m.role === 'user' && m.text) return String(m.text).slice(0, 120);
   return '';
 }
 
-function bytesOf(ses) {
+function bytesOf(rows) {
   let total = 0;
-  for (const m of ses.rows) total += rowBytes(m);
+  for (const m of (rows || [])) total += rowBytes(m);
   return total;
 }
 
@@ -146,10 +139,18 @@ async function readCopy(chatId) {
 
 async function writeNow(ses) {
   ses.saveT = null;
-  if (!ses.chatId || !ses.rows.length) return;
+  if (!ses.chatId) return;
   if (typeof caches === 'undefined' || !caches.open) return;
+  /* Строки не храним в памяти: перед записью собираем их заново — старшие
+     берём с устройства, на экране — из зеркала показа. Собираем, записываем
+     и сразу отпускаем. */
+  const rec = await readCopy(ses.chatId);
+  ses.older = olderOf((rec && rec.msgs) || [], ses.screen, ses.hand);
+  const rows = view(ses);
+  ses.older = [];
+  if (!rows.length) return;
   const body = JSON.stringify({
-    title: ses.title || '', at: Number(ses.at || 0), msgs: ses.rows, savedAt: Date.now(),
+    title: ses.title || '', at: Number(ses.at || 0), msgs: rows, savedAt: Date.now(),
     cursor: Number(ses.cursor || 0), page: Number(ses.page || 0) || 1, hasMore: ses.hasMore !== false
   });
   try {
@@ -177,34 +178,28 @@ function later(ses) {
 async function openCopy(chatId, showN) {
   const want = Number(showN) || SHOW_SNAP;
   let ses = sessions.get(chatId);
-  if (!ses) {
-    const data = await readCopy(chatId);
-    ses = fresh(chatId);
-    ses.rows = (data && data.msgs) || [];
-    ses.cursor = (data && data.cursor) || 0;
-    ses.page = (data && data.page) || 1;
-    ses.hasMore = !data || data.hasMore !== false;
-    ses.title = (data && data.title) || '';
-    ses.at = (data && data.at) || 0;
-    /* Строки копии сразу делим на показанные и запас кнопки «Загрузить
-       ещё»: показываем одну порцию, остальное ждёт в запасе. */
-    const n0 = ses.rows.length;
-    const shown0 = Math.min(n0, want);
-    ses.screen = ses.rows.slice(n0 - shown0);
-    ses.older = ses.rows.slice(0, n0 - shown0);
-  } else {
-    hold(ses);
+  if (!ses) ses = fresh(chatId); else hold(ses);
+  const rec = await readCopy(chatId);
+  if (!ses.loaded) {
+    ses.cursor = (rec && rec.cursor) || 0;
+    ses.page = (rec && rec.page) || 1;
+    ses.hasMore = !rec || rec.hasMore !== false;
+    ses.title = (rec && rec.title) || '';
+    ses.at = (rec && rec.at) || 0;
+    ses.loaded = true;
   }
-  /* Показываем всегда ровно одну порцию: экран копии — зеркало последней
-     присланной порции и может быть куда длиннее, но при открытии на экран
-     и в память встаёт только выбранное число строк. */
-  const n = ses.rows.length;
+  /* Запас поднимаем с устройства — в памяти его не держим. */
+  ses.older = olderOf((rec && rec.msgs) || [], ses.screen, ses.hand);
+  const rows = view(ses);
+  ses.older = [];
+  /* Показываем всегда ровно одну порцию. */
+  const n = rows.length;
   const shownN = Math.min(n, want);
   return {
-    shown: ses.rows.slice(n - shownN), count: n, olderN: n - shownN,
+    shown: rows.slice(n - shownN), count: n, olderN: n - shownN,
     cursor: ses.cursor, page: ses.page, hasMore: ses.hasMore,
-    title: ses.title, at: ses.at, kb: Math.round(bytesOf(ses) / 1024),
-    firstUser: firstUserOf(ses)
+    title: ses.title, at: ses.at, kb: Math.round(bytesOf(rows) / 1024),
+    firstUser: firstUserOf(rows)
   };
 }
 
@@ -212,13 +207,14 @@ async function pushCopy(d) {
   let ses = sessions.get(d.chatId);
   let askFull = false;
   if (!ses) {
-    /* Копии этой беседы в памяти нет — поднимаем её с устройства и просим
-       прислать экран целиком: иначе правка легла бы мимо. */
-    ses = await adopt(d.chatId, d.rows || []);
+    /* Копии этой беседы в памяти нет — заводим её и просим прислать экран
+       целиком: иначе правка легла бы мимо. */
+    ses = fresh(d.chatId);
     askFull = true;
   } else {
     hold(ses);
   }
+  if (!ses.hand) ses.hand = new Set();
   const take = ready(d.chatId);
   const from = Math.max(0, Math.min(Number(d.from || 0) || 0, ses.screen.length));
   const drop = Math.max(0, Math.min(Number(d.oldLen || 0) || 0, ses.screen.length - from));
@@ -229,38 +225,52 @@ async function pushCopy(d) {
   ses.cursor = Number(d.cursor || 0);
   ses.page = Number(d.page || 0) || 1;
   ses.hasMore = d.hasMore !== false;
-  ses.rows = view(ses);
-  /* Запас для кнопки — строки копии, которых нет на экране. Считаем их по
-     опознанию, а не по числу: облегчённая и полная версии одной строки —
-     это одна строка, и запас от этого не тает. */
-  const onScreen = new Set(closed(ses.screen).map(keyRow).filter((k) => !!k));
-  ses.older = ses.rows.filter((m) => { const k = keyRow(m); return !k || !onScreen.has(k); });
-  later(ses);
-  return { count: ses.rows.length, olderN: ses.older.length, kb: Math.round(bytesOf(ses) / 1024), firstUser: firstUserOf(ses), needFull: askFull };
+  /* Старший запас читаем с устройства и в памяти не держим: он живёт только
+     там. Строки, уже стоящие на экране, в запас не идут. */
+  const rec = await readCopy(d.chatId);
+  ses.older = olderOf((rec && rec.msgs) || [], ses.screen, ses.hand);
+  const rows = view(ses);
+  ses.older = [];
+  /* Отданные строки, которые уже вернулись на экран, больше не придерживаем. */
+  if (ses.hand.size) {
+    const onScreen = new Set(closed(ses.screen).map(keyRow).filter((k) => !!k));
+    for (const k of Array.from(ses.hand)) if (onScreen.has(k)) ses.hand.delete(k);
+  }
+  /* Строк в памяти не держим: запись соберёт их заново с устройства. */
+  later(ses);  return { count: rows.length, olderN: rows.length - closed(ses.screen).length, kb: Math.round(bytesOf(rows) / 1024), firstUser: firstUserOf(rows), needFull: askFull };
 }
 
-function takeOlder(chatId, n) {
+async function takeOlder(chatId, n) {
   const ses = sessions.get(chatId);
-  if (!ses || !ses.older.length) return { rows: [], olderN: 0, count: ses ? ses.rows.length : 0 };
-  const take = ses.older.slice(-Math.max(1, Number(n || 10)));
-  /* Из запаса их убираем: на экран их подаёт главный поток, и он же пришлёт
-     их назад — уже как часть показа. */
-  ses.older = ses.older.slice(0, ses.older.length - take.length);
-  later(ses);
-  return { rows: take, olderN: ses.older.length, count: ses.rows.length, kb: Math.round(bytesOf(ses) / 1024) };
+  if (!ses) return { rows: [], olderN: 0, count: 0 };
+  if (!ses.hand) ses.hand = new Set();
+  /* Запас — на устройстве: поднимаем его оттуда и сразу отпускаем. */
+  const rec = await readCopy(chatId);
+  const stored = (rec && rec.msgs) || [];
+  const stock = olderOf(stored, ses.screen, ses.hand);
+  if (!stock.length) return { rows: [], olderN: 0, count: stored.length };
+  const want = Math.max(1, Number(n || 10));
+  const take = stock.slice(-want);
+  /* Отданные помечаем: пока главный поток не пришлёт их назад как часть
+     показа, второй раз те же строки не отдаём. */
+  for (const m of take) { const k = keyRow(m); if (k) ses.hand.add(k); }
+  return { rows: take, olderN: stock.length - take.length, count: stored.length, kb: Math.round(bytesOf(stored) / 1024) };
 }
 
 async function info(chatId) {
-  const ses = sessions.get(chatId);
   let copies = -1;
   try {
     if (typeof caches !== 'undefined' && caches.open) copies = (await (await caches.open(CACHE)).keys()).length;
   } catch (e) { copies = -1; }
+  /* Сколько строк лежит в копии этой беседы — спрашиваем устройство, а не
+     память: в памяти копия не живёт. */
+  const rec = chatId ? await readCopy(chatId) : null;
+  const rows = (rec && rec.msgs) || [];
   return {
     copies: copies,
-    rows: ses ? ses.rows.length : 0,
-    olderN: ses ? ses.older.length : 0,
-    kb: ses ? Math.round(bytesOf(ses) / 1024) : 0
+    rows: rows.length,
+    olderN: 0,
+    kb: Math.round(bytesOf(rows) / 1024)
   };
 }
 
@@ -280,7 +290,7 @@ self.onmessage = async (ev) => {
     let res = null;
     if (d.t === 'open') res = await openCopy(d.chatId, d.showN);
     else if (d.t === 'push') res = await pushCopy(d);
-    else if (d.t === 'older') res = takeOlder(d.chatId, d.n);
+    else if (d.t === 'older') res = await takeOlder(d.chatId, d.n);
     else if (d.t === 'info') res = await info(d.chatId);
     else if (d.t === 'drop') { await drop(d.chatId); res = { ok: true }; }
     self.postMessage({ id: id, ok: true, res: res });
