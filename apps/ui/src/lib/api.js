@@ -571,6 +571,72 @@ async function toFileCopy(url, raw) {
   } catch (e) { /* копия — дело необязательное */ }
 }
 
+/* ---------- разбор ответа в отдельном потоке ----------
+   Разбор файла ответа — работа тяжёлая и целиком зависит только от самого
+   файла: ни сети, ни состояния страницы ему не нужно. Поэтому уводим её в
+   отдельный поток, а окно в это время остаётся свободным — большая беседа
+   больше не подвешивает страницу на время разбора.
+
+   Поток заводим один на заход и держим: заводить его на каждый ответ дороже,
+   чем разбирать. Если поток не завёлся или почему-то не ответил — разбираем
+   на месте, как раньше: разбор — дело нужное, а не обязательное. */
+const PARSE_WAIT = 8000;      /* сколько ждём ответа потока, мс */
+let answerW = null;
+let answerWOff = false;
+let answerWSeq = 0;
+const answerWait = new Map();
+
+function answerThreadStop(why) {
+  answerWOff = true;
+  try { if (answerW) answerW.terminate(); } catch (e) { /* уже мёртв */ }
+  answerW = null;
+  answerWait.forEach((w) => { clearTimeout(w.timer); w.no(why || 'поток недоступен'); });
+  answerWait.clear();
+}
+
+function answerThread() {
+  if (answerW || answerWOff) return answerW;
+  try {
+    answerW = new Worker(new URL('./answer.worker.js', import.meta.url), { type: 'module' });
+    answerW.onmessage = (ev) => {
+      const d = (ev && ev.data) || {};
+      const w = answerWait.get(d.id);
+      if (!w) return;
+      answerWait.delete(d.id);
+      clearTimeout(w.timer);
+      if (d.ok) w.ok(d.parsed, d.ms);
+      else w.no(d.error || 'разбор не удался');
+    };
+    answerW.onerror = () => answerThreadStop('поток не отвечает');
+    answerW.onmessageerror = () => answerThreadStop('поток не отвечает');
+  } catch (e) { answerWOff = true; answerW = null; }
+  return answerW;
+}
+
+/* Разбор в стороне. Возвращаем и признак того, где он прошёл: его показывает
+   панель «Источники», чтобы не было сомнений. */
+async function parseOffThread(raw) {
+  const w = answerThread();
+  if (!w) {
+    const t = performance.now();
+    return { parsed: parseAnswer(raw), ms: performance.now() - t, thread: false };
+  }
+  const id = ++answerWSeq;
+  return await new Promise((ok, no) => {
+    const timer = setTimeout(() => {
+      answerWait.delete(id);
+      no(new Error('нет ответа'));
+    }, PARSE_WAIT);
+    answerWait.set(id, {
+      ok: (parsed, ms) => ok({ parsed: parsed, ms: ms, thread: true }),
+      no: (why) => no(new Error(String(why || 'нет ответа'))),
+      timer: timer
+    });
+    try { w.postMessage({ id: id, raw: raw }); }
+    catch (e) { clearTimeout(timer); answerWait.delete(id); no(e); }
+  });
+}
+
 export async function answerParts(asset, fresh) {
   if (!asset) return { text: '', groups: [], payloads: [] };
   const url = asset;
@@ -611,12 +677,26 @@ export async function answerParts(asset, fresh) {
     if (canUseCopy && raw) toFileCopy(url, raw).catch(() => {});
   }
   const t1 = performance.now();
-  /* Разбор делаем каждый раз заново — из строк файла. */
-  const parsed = parseAnswer(raw);
+  /* Разбор делаем каждый раз заново — из строк файла. Сам разбор идёт в
+     отдельном потоке: пока он считает, окно свободно. Если поток недоступен
+     или не ответил вовремя — разбираем на месте, как раньше; потерять ответ
+     из-за этого нельзя. */
+  let parsed = null;
+  let inThread = false;
+  try {
+    const pr = await parseOffThread(raw);
+    parsed = pr.parsed;
+    inThread = !!pr.thread;
+  } catch (e) {
+    const tm0 = performance.now();
+    parsed = parseAnswer(raw);
+    inThread = false;
+  }
+  if (!parsed) parsed = { text: '', groups: [], payloads: [], done: false };
   const t2 = performance.now();
   /* Короткая справка о файле: её показывает панель разработчика. */
-  const stat = { кб: Math.round(raw.length / 1024), чтение: Math.round(t1 - t0), разбор: Math.round(t2 - t1) };
-  mark('файл ответа', t2 - t0, { КБ: stat.кб, чтение_мс: stat.чтение, разбор_мс: stat.разбор, из_копии: fromCopy, свежий: !!fresh, откуда: src });
+  const stat = { кб: Math.round(raw.length / 1024), чтение: Math.round(t1 - t0), разбор: Math.round(t2 - t1), поток: inThread };
+  mark('файл ответа', t2 - t0, { КБ: stat.кб, чтение_мс: stat.чтение, разбор_мс: stat.разбор, в_потоке: inThread, из_копии: fromCopy, свежий: !!fresh, откуда: src });
   return {
     text: String(parsed.text || '').replace(/\n{3,}/g, '\n\n').trim(),
     groups: parsed.groups || [],
