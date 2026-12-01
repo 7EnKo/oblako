@@ -517,7 +517,16 @@ function answerAsset(extra) {
    он попадёт сам, обычным путём, когда его в следующий раз прочтут уже
    закрытым. Отдельных действий «после ответа» для этого не нужно. */
 const ANSWER_CACHE = 'oblako-answers-v1';
-const ANSWER_CACHE_MAX = 120;      /* сколько файлов ответов держим в копии */
+const ANSWER_CACHE_MAX = 120;      /* сколько файлов держим сверх прочитанного в этом заходе */
+const ANSWER_CACHE_KEEP = 600;     /* сколько согласны держать всего — предохранитель */
+/* Файлы, прочитанные в этом заходе, из копии не отпускаем. Иначе большая
+   беседа в копию не помещается и сама себя вытесняет: при каждой перезагрузке
+   её файлы читались бы с сервера заново, хотя лежат на устройстве. Отпускаем
+   то, что в этом заходе не читалось. */
+const answerKeep = new Set();
+/* Ключ записи копии текстом: box.keys() отдаёт запросы, а не строки, и
+   сравнивать их с сохранёнными путями напрямую нельзя. */
+function keyText(x) { return typeof x === 'string' ? x : String((x && x.url) || ''); }
 
 function cacheKey(url) {
   try {
@@ -531,7 +540,9 @@ async function fromFileCopy(url) {
     if (typeof caches === 'undefined' || !caches.open) return '';
     const box = await caches.open(ANSWER_CACHE);
     const hit = await box.match(cacheKey(url));
-    return hit ? (await hit.text()) : '';
+    if (!hit) return '';
+    answerKeep.add(cacheKey(url));
+    return await hit.text();
   } catch (e) { return ''; }
 }
 
@@ -539,10 +550,24 @@ async function toFileCopy(url, raw) {
   try {
     if (typeof caches === 'undefined' || !caches.open) return;
     const box = await caches.open(ANSWER_CACHE);
-    await box.put(cacheKey(url), new Response(raw, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } }));
-    /* Старые файлы убираем: копия не должна расти без предела. */
-    const keys = await box.keys();
-    for (let i = 0; i + ANSWER_CACHE_MAX < keys.length; i++) await box.delete(keys[i]);
+    const k = cacheKey(url);
+    answerKeep.add(k);
+    await box.put(k, new Response(raw, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } }));
+    /* Копию не держим без предела, но нужное не выбрасываем: сначала отпускаем
+       то, что в этом заходе не читалось (самое старое), и только если и этого
+       мало — самое старое из прочитанного. */
+    let keys = await box.keys();
+    const spare = keys.filter((x) => !answerKeep.has(keyText(x)));
+    let left = keys.length;
+    let i = 0;
+    while (left > ANSWER_CACHE_MAX && i < spare.length) {
+      if (await box.delete(keyText(spare[i]))) left--;
+      i++;
+    }
+    keys = await box.keys();
+    for (i = 0, left = keys.length; left > ANSWER_CACHE_KEEP && i < keys.length; i++) {
+      if (await box.delete(keyText(keys[i]))) left--;
+    }
   } catch (e) { /* копия — дело необязательное */ }
 }
 

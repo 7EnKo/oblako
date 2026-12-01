@@ -644,6 +644,10 @@
     histHasMore = !!d.chatId;
     d.loaded = true;
     messages = toUi(snap.length > HIST_SIZE ? snap.slice(-HIST_SIZE) : snap);
+    /* Текст и вложения этих ответов взяты из копии беседы на устройстве: файл
+       ответа заново не читался. В панели «Источники» это показано отдельной
+       строкой, а не как «ещё не читался». */
+    messages = messages.map((m) => (m && m.role !== 'user' && !m.src ? Object.assign({}, m, { snapText: true }) : m));
     api.mark('беседа:копия на экране', performance.now() - openAt, { реплик: messages.length, своя_копия: true });
     /* Начатый ответ поднимаем из своей памяти сразу — так же, как когда о
        беседе ничего не известно. Иначе после обновления страницы под
@@ -4875,7 +4879,7 @@
        занимали бы больше времени, чем чтение. */
     if (buf.byteLength > 4000000) return false;
     const text = new TextDecoder('utf-8').decode(buf);
-    if (text.indexOf(' ') >= 0) return false;
+    if (text.indexOf('\x00') >= 0) return false;
     pvText = text; pvMore = null; pvSize = buf.byteLength;
     formText(entry || fname, text);
     pvNote = htmlNote();
@@ -6024,6 +6028,8 @@
      или в обход копий у идущего ответа, — а рядом сколько заняли чтение и
      разбор. Открывается кнопкой «Источники» в шапке беседы. */
   let devOpen = false;
+  let devTick = 0;                   /* отметка обновления панели, пока она открыта */
+  let devTimer = 0;                  /* побудка панели; при закрытой панели её нет */
   let devCopyN = -1;                 /* сколько файлов ответов лежит в копии на устройстве */
   let devChatN = -1;                 /* сколько бесед лежит в копии на устройстве */
   let devListN = -1;                 /* сколько бесед в оглавлении на устройстве */
@@ -6034,23 +6040,40 @@
     live: 'идёт ответ — копии не трогаем',
     net: 'обычный запрос — пометок нет'
   };
-  function devRows() {
+  /* Ответ, показанный из копии беседы на устройстве: его текст и вложения уже
+     лежат в браузере, поэтому файл ответа заново не читался — источника
+     чтения у него нет. Показываем это отдельно, чтобы не путать с новым. */
+  function srcOf(m) {
+    const s = (m && m.src) || '';
+    if (s) return { dot: s, text: SRC_TEXT[s] || s };
+    if (m && m.snapText) return { dot: 'snap', text: 'текст из копии беседы на устройстве — файл не читался' };
+    return { dot: '', text: 'ещё не читался' };
+  }
+  /* Строки панели собираются сами. Пока она открыта, раз в секунду обновляем
+     её и заодно пересчитываем копию на устройстве; при закрытой панели ничего
+     в фоне не считаем. devTick — та отметка, вместе с ней пересобираются и
+     строки, и нижняя строка с отметками времени. */
+  $: devRowsNow = devOpen ? devRows(messages, devTick) : [];
+  $: devFootNow = devOpen ? devSteps(devTick) : '';
+  function devRows(list, tick) {
     let n = 0;
-    return messages.filter((m) => m.role === 'ai').map((m) => {
+    return (list || []).filter((m) => m && m.role === 'ai').map((m) => {
       n++;
       const st = m.stat || null;
+      const s = srcOf(m);
       return {
         id: m.id,
         n: n,
-        src: m.src || '',
-        srcText: m.src ? (SRC_TEXT[m.src] || m.src) : 'ещё не читался',
+        dot: s.dot,
+        srcText: s.text,
         meta: st ? (st.кб + ' КБ · чтение ' + st.чтение + ' мс · разбор ' + st.разбор + ' мс') : '',
         cut: String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 70)
       };
     });
   }
-  /* Последние отметки времени: по ним видно, где прошла порция. */
-  function devSteps() {
+  /* Последние отметки времени: по ним видно, где прошла порция. tick меняется,
+     пока панель открыта, — вместе с ним строка и пересобирается. */
+  function devSteps(tick) {
     const t = api.marks();
     const last = (name) => {
       for (let i = t.length - 1; i >= 0; i--) if (t[i].этап === name) return t[i]['мс'];
@@ -6076,10 +6099,18 @@
       devCopyN = (await box.keys()).length;
     } catch (e) { devCopyN = -1; devChatN = -1; devListN = -1; }
   }
+  function devStop() { if (devTimer) { clearInterval(devTimer); devTimer = 0; } }
   function toggleDev() {
     devOpen = !devOpen;
-    if (devOpen) devCount();
+    if (devOpen) {
+      devCount();
+      devStop();
+      devTimer = setInterval(() => { devTick++; devCount(); }, 1000);
+    } else {
+      devStop();
+    }
   }
+  onDestroy(devStop);
 
   /* Один ответ показывает файлы одним набором: без повторов — служебные
      повторы убираем, как в оригинале — оставляем строки службы и берём
@@ -6336,20 +6367,20 @@
           <button class="chip small" on:click={toggleDev}>Скрыть</button>
         </div>
         <div class="devp-body">
-          {#each devRows() as r (r.id)}
+          {#each devRowsNow as r (r.id)}
             <div class="devp-row">
-              <span class="devp-dot {r.src}"></span>
+              <span class="devp-dot {r.dot}"></span>
               <span class="devp-n">Ответ {r.n}</span>
               <span class="devp-src">{r.srcText}</span>
               <span class="devp-meta">{r.meta}</span>
               <span class="devp-cut">{r.cut}</span>
             </div>
           {/each}
-          {#if !devRows().length}
+          {#if !devRowsNow.length}
             <div class="devp-row"><span class="devp-src">Ответов в беседе пока нет.</span></div>
           {/if}
         </div>
-        <div class="devp-foot">{devSteps() || 'отметок времени пока нет'}</div>
+        <div class="devp-foot">{devFootNow || 'отметок времени пока нет'}</div>
       </div>
     {/if}
 
