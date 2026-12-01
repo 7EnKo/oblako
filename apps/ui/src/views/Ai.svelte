@@ -4262,6 +4262,7 @@
   let pvMode = '';      // как его показываем: разметка, страница, код, Word
   let pvFull = false;   // «как есть» вместо разметки
   let pvSnap = false;   // снимок веб-страницы, у которого не хватает частей
+  let pvMhtml = false;  // снимок одним файлом (mhtml), развёрнутый в страницу
   let pvNote = '';      // пояснение, если посмотреть нельзя
 
   /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
@@ -4469,7 +4470,7 @@
      службы как есть. Так видно сам документ, а не только его текст. */
   /* Веб-страницу (html/htm/xhtml) показываем отдельно от простого текста: её
      открываем как страницу, а исходный код оставляем по кнопке. */
-  const HTML_NAMES = ['html', 'htm', 'xhtml'];
+  const HTML_NAMES = ['html', 'htm', 'xhtml', 'mhtml', 'mht'];
   function isHtmlName(name) {
     const nm = String(name || '').toLowerCase();
     const dot = nm.lastIndexOf('.');
@@ -4477,19 +4478,42 @@
     const e = nm.slice(dot + 1).split('?')[0].split('#')[0];
     return HTML_NAMES.indexOf(e) >= 0;
   }
+  /* Снимок одним файлом (mhtml) узнаём и по имени, и по содержимому: он
+     собран как письмо, внутри — сама страница и её составные части. */
+  function isMhtmlText(text, name) {
+    const nm = String(name || '').toLowerCase();
+    const e = nm.slice(nm.lastIndexOf('.') + 1).split('?')[0].split('#')[0];
+    if (e === 'mhtml' || e === 'mht') return true;
+    return /multipart\/related/i.test(String(text || '').slice(0, 4000));
+  }
+  /* Пояснение к странице, сохранённой одним файлом: развернули — говорим об
+     этом; составные части не дошли — так и пишем, показывая исходный текст. */
+  function htmlNote() {
+    if (pvSnap) return 'Это снимок веб-страницы, сохранённый одним файлом: его составные части в файл не попали, поэтому страница не рисуется — показываю исходный текст.';
+    if (pvMhtml) return 'Это снимок веб-страницы, сохранённый одним файлом (mhtml): развернул его и вшил картинки и стили внутрь — страница показана как есть.';
+    return '';
+  }
   function formText(fname, text) {
     const mode = docKind(fname);
     pvMode = mode;
     pvFull = false;
+    pvSnap = false;
+    pvMhtml = false;
     /* Своя разметка — у разметки (md), страница — у веб-страницы (html);
        Word собирается отдельно. Всё остальное показываем простым текстом. */
     if (mode === 'md') pvHtml = renderMarkdown(text);
     else if (isHtmlName(fname)) {
       pvMode = 'html'; pvHtml = String(text == null ? '' : text);
-      /* Снимок веб-страницы, сохранённый одним файлом (mhtml), без своих
-         составных частей не рисуется: в нём остались только ссылки на них.
-         Такой снимок показываем исходным текстом и говорим об этом прямо.
-         Скрипты самой страницы при показе выполняются — рамка изолированная. */
+      /* Снимок веб-страницы, сохранённый одним файлом (mhtml): разворачиваем
+         его в одну самостоятельную страницу, вшивая картинки и стили внутрь.
+         Если составные части не дошли, страница не рисуется — показываем
+         исходный текст и говорим об этом прямо. Скрипты самой страницы при
+         показе выполняются — рамка изолированная. */
+      if (isMhtmlText(pvHtml, fname)) {
+        const page = mhtmlToHtml(pvHtml, '');
+        if (page && !/cid:/i.test(page)) { pvHtml = page; pvMhtml = true; return; }
+        pvFull = true; pvSnap = true; return;
+      }
       if (/cid:|multipart\/related/i.test(pvHtml)) { pvFull = true; pvSnap = true; }
     } else pvHtml = '';
   }
@@ -4821,9 +4845,7 @@
     if (text.indexOf(' ') >= 0) return false;
     pvText = text; pvMore = null; pvSize = buf.byteLength;
     formText(entry || fname, text);
-    pvNote = pvSnap
-      ? 'Это снимок веб-страницы, сохранённый одним файлом: его составные части в файл не попали, поэтому страница не рисуется — показываю исходный текст.'
-      : '';
+    pvNote = htmlNote();
     return true;
   }
 
@@ -4899,7 +4921,7 @@
     if (!pv) return;
     const f = pv.cur || pv.items[pv.index];
     if (!f) return;
-    pvText = ''; pvHtml = ''; pvMode = ''; pvFull = false; pvSnap = false;
+    pvText = ''; pvHtml = ''; pvMode = ''; pvFull = false; pvSnap = false; pvMhtml = false;
     releaseDocImages(docUrls); docImgs = []; pvDocEl = null;
     dropWord();
     pvBytes = null; pvPageEl = null;
@@ -4994,9 +5016,9 @@
       pvSize = Number(data.size) || 0;
       /* Если текст пришёл от помощника, размечаем его тем же правилом:
          так разметка и код выглядят одинаково на любом пути. */
-      if (pvText && (docKind(fname) !== 'text' || isHtmlName(fname))) formText(fname, pvText); else { pvHtml = ''; pvMode = ''; }
+      if (pvText && (docKind(fname) !== 'text' || isHtmlName(fname))) formText(fname, pvText); else { pvHtml = ''; pvMode = ''; pvSnap = false; pvMhtml = false; }
       if (pvMore && pvHtml) { pvMore = null; }      /* разметить можно только целый текст */
-      pvNote = pvText ? '' : 'Пустой файл.';
+      pvNote = pvText ? htmlNote() : 'Пустой файл.';
       /* Документ Word так показывать не годится: если он дошёл только текстом,
          оформление потеряно — говорим об этом прямо. */
       if (pvText && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
@@ -5007,8 +5029,8 @@
       if (pv !== token) return;
       if (text !== null) {
         pvText = text;
-        if (docKind(fname) !== 'text' || isHtmlName(fname)) formText(fname, text);
-        pvNote = text ? '' : 'Пустой файл.';
+        if (docKind(fname) !== 'text' || isHtmlName(fname)) formText(fname, text); else { pvSnap = false; pvMhtml = false; }
+        pvNote = text ? htmlNote() : 'Пустой файл.';
         if (text && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
       }
       else pvNote = 'Онлайн-просмотр такого файла недоступен — скачайте его и откройте на устройстве.';
