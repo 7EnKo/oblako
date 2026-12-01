@@ -4254,6 +4254,7 @@
   /* ---------- просмотр вложений: панель справа ---------- */
   let pv = null;        // { kind: 'image'|'video'|'audio'|'file', items: [], index: 0 }
   let pvTok = null;     // current viewer object while a file is being loaded
+  let pvGen = 0;        // счёт показов: по нему прежний показ видит, что его сменили
   let pvPage = 0;       // выбранная страница документа — из ряда картинок страниц
   let badImg = {};      // снимки, которые наша сторона не смогла отдать, — показываем значок
   let pvOpen = false;   // панель показана
@@ -4453,7 +4454,8 @@
     pv = null;
     pv = { kind: show, base: kind, items: list, index: i, cur: cur, link: '', busy: true, failed: false, viaHelper: false, stage: 0 };
     pvOpen = true;
-    if (show === 'file') loadFileView(); else loadPreview();
+    const gen = ++pvGen;
+    if (show === 'file') loadFileView(gen); else loadPreview();
   }
 
   /* Адрес файла для показа. Порядок такой: адрес с подписью из сведений о
@@ -4911,10 +4913,9 @@
     const token = pv;
     if (stage === 0) {
       const raw = await pvUrl(cur);
+      if (pv !== token) return;
       pvRaw = raw || pvRaw;
-    api.tlog('предпросмотр:', fname, '| адрес:', String(raw || '').slice(0, 90) || '(нет)',
-      '| служба:', data ? (data.error ? ('ошибка: ' + data.error) : String(data.kind || 'ок')) : '');
-    if (pv !== token) return;
+      api.tlog('предпросмотр:', name, '| адрес:', String(raw || '').slice(0, 90) || '(нет)');
       if (raw) { pv = Object.assign({}, pv, { link: api.blobUrl(raw, name, '', false), viaHelper: true, stage: 1 }); return; }
     } else if (stage === 1 && direct) {
       pv = Object.assign({}, pv, { link: direct, viaHelper: false, stage: 2 });
@@ -4925,26 +4926,42 @@
 
   /* Архив и текстовые файлы показываем через местного помощника:
      он сам скачивает файл и разбирает его. */
-  /* Показ файла: следим за тем, чтобы окно не осталось «открывающимся» —
-     ни если разбор сбойнул, ни если служба молчит дольше меры. */
-  async function loadFileView() {
+  /* Показ файла. Служба и связь иногда срываются или заминаются на один раз:
+     тот же файл со второго раза открывается. Поэтому сбой и заминку переживаем
+     сами — пробуем ещё раз (и ещё раз) и только потом пишем, что не вышло.
+     Окно при этом не остаётся «открывающимся»: на каждую попытку свой срок. */
+  const PV_TRIES = 3;         /* сколько всего попыток, прежде чем сказать «не вышло» */
+  const PV_TRY_MS = 18000;    /* сколько ждём одну попытку */
+  async function loadFileView(gen) {
     if (!pv) return;
-    const guard = setTimeout(() => {
-      if (pv && pv === pvTok && pv.busy) {
-        pvNote = 'Открыть этот файл не удалось — скачать его можно кнопкой вверху.';
-        pv = Object.assign({}, pv, { busy: false });
-      }
-    }, 25000);
-    try {
-      await loadFileViewBody();
-    } catch (e) {
-      if (pv && pv === pvTok) {
-        pvNote = 'Открыть этот файл не удалось — скачать его можно кнопкой вверху.';
-        pv = Object.assign({}, pv, { busy: false });
-      }
-      api.tlog('показ файла прервался:', String((e && e.message) || e));
-    } finally {
-      clearTimeout(guard);
+    for (let attempt = 1; attempt <= PV_TRIES; attempt++) {
+      if (!pv || gen !== pvGen) return;
+      let timer = 0;
+      let late = false;
+      let why = '';
+      const guardTry = new Promise((res) => {
+        timer = setTimeout(() => { late = true; res('поздно'); }, PV_TRY_MS);
+      });
+      const res = await Promise.race([
+        loadFileViewBody().then(() => 'ок').catch((e) => {
+          why = String((e && e.message) || e);
+          return 'сбой';
+        }),
+        guardTry
+      ]);
+      if (timer) clearTimeout(timer);
+      if (!pv || gen !== pvGen) return;          /* панель закрыли или показали другой файл */
+      if (res === 'ок') return;
+      api.tlog('показ файла: попытка', attempt, 'не сложилась —', late ? 'служба молчит' : why);
+      if (attempt >= PV_TRIES) break;
+      pvNote = 'Открываем ещё раз…';
+      pv = Object.assign({}, pv, { busy: true });
+      await new Promise((r) => setTimeout(r, 700));
+      if (!pv || gen !== pvGen) return;
+    }
+    if (pv && gen === pvGen) {
+      pvNote = 'Открыть этот файл не удалось — скачать его можно кнопкой вверху.';
+      pv = Object.assign({}, pv, { busy: false });
     }
   }
 
@@ -4989,12 +5006,17 @@
        имени: он там и лежит. Дальше он открывается как любой ваш файл — с
        упрощённым видом из стилей документа и страницами «как в Word». */
     if (!shown) {
-      const own = await api.findOwnFile(fname, (f && f.size) || 0);
+      /* Заминка на этих двух запросах не должна рушить весь показ: файл тогда
+         просто покажут следующие пути, а не «открыть не удалось». */
+      let own = null;
+      let link = '';
+      try {
+        own = await api.findOwnFile(fname, (f && f.size) || 0);
+        if (own && own.fs_id) link = await api.downloadLink(own.fs_id);
+      } catch (e) { api.tlog('своё облако не ответило:', String((e && e.message) || e)); }
       if (pv !== token) return;
-      if (own && own.fs_id) {
-        const link = await api.downloadLink(own.fs_id);
-        if (pv !== token) return;
-        const via = link && link !== '#' ? api.blobUrl(link, fname, '', false) : '';
+      if (own && own.fs_id && link && link !== '#') {
+        const via = api.blobUrl(link, fname, '', false);
         if (via) {
           shown = await readDocForm(fname, via, token, '', null);
           if (pv !== token) return;
@@ -5180,7 +5202,8 @@
     const cur = pv.items[i] || {};
     const show = previewKind(cur, pv.base || 'file');
     pv = Object.assign({}, pv, { index: i, cur: cur, kind: show, link: '', failed: false, viaHelper: false, stage: 0 });
-    if (show === 'file') loadFileView(); else loadPreview();
+    const gen = ++pvGen;
+    if (show === 'file') loadFileView(gen); else loadPreview();
   }
 
   function hidePreview() { pvOpen = false; }
