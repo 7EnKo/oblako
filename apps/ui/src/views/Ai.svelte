@@ -1250,12 +1250,50 @@
        исчезли бы с экрана. */
     if (busy) return;
     const token = d.id;
+    /* Сколько строк показать при открытии — выбирает читатель (6/10/20/40).
+       Читаем порциями по HIST_SIZE, от самой свежей назад, пока не наберём
+       выбранное; отсчёт времени один на все порции — тогда «Загрузить ещё»
+       продолжит ровно с того места, где оборвалось. */
+    const show = Math.max(1, Number(showRows) || HIST_SIZE);   /* сколько показать */
+    const want = Math.max(HIST_SIZE, show);                    /* сколько прочитать */
+    const from = Date.now();
     const tList = performance.now();
-    let r = null;
-    try { r = await readPage(d.chatId, 1, HIST_SIZE); } catch (e) { r = null; }
-    api.mark('служба: список беседы', performance.now() - tList, { строк: (r && r.list) ? r.list.length : 0, от_открытия: Math.round(performance.now() - openAt) });
+    let rows = [];
+    let hasMore = false;
+    let page = 0;
+    let name = '';
+    try {
+      /* Свежая порция — первой; следующие за ней читаем разом, а не по
+         очереди: иначе на выборе «40 строк» открытие ждало бы четыре ответа
+         службы подряд. Отсчёт времени у всех один — порции не смещаются. */
+      const first = await readPage(d.chatId, 1, HIST_SIZE, from);
+      if (currentId !== token) return;
+      if (first && first.list && first.list.length) {
+        name = first.name || '';
+        rows = first.list.slice();
+        hasMore = !!first.hasMore;
+        page = 1;
+        const need = Math.ceil(want / HIST_SIZE);
+        if (hasMore && need > 1) {
+          const tasks = [];
+          for (let p = 2; p <= need; p++) tasks.push(readPage(d.chatId, p, HIST_SIZE, from).catch(() => null));
+          const got = await Promise.all(tasks);
+          if (currentId !== token) return;
+          for (let i = 0; i < got.length; i++) {
+            const r = got[i];
+            if (!r || !r.list || !r.list.length) { hasMore = false; break; }
+            /* Каждая следующая порция старше — ставим её впереди собранного. */
+            rows = r.list.concat(rows);
+            page = i + 2;
+            hasMore = !!r.hasMore;
+            if (rows.length >= want || !hasMore) break;
+          }
+        }
+      }
+    } catch (e) { /* ниже отдадим то, что успели собрать */ }
+    api.mark('служба: список беседы', performance.now() - tList, { строк: rows.length, от_открытия: Math.round(performance.now() - openAt) });
     if (currentId !== token) return;
-    if (!r || !r.list || !r.list.length) {
+    if (!rows.length) {
       /* Беседа, которую ведут прямо сейчас: вопрос и идущий ответ оставляем
          на экране — в порции службы их ещё нет. */
       const keep = [];
@@ -1265,11 +1303,11 @@
       scrollDown();
       return;
     }
-    if (r.name) d.title = r.name;
-    const list = toUi(r.list);
-    histCreate = Date.now();
-    histPage = 1;
-    histHasMore = !!r.hasMore;
+    if (name) d.title = name;
+    const list = toUi(rows);
+    histCreate = from;
+    histPage = page;
+    histHasMore = hasMore;
     d.loaded = true;
     keepLocalTail(list);
     /* Выбран показ целиком — дочитываем файлы ответов до показа строк. */
@@ -1277,7 +1315,7 @@
       await fillListWhole(list);
       if (currentId !== token) return;
     }
-    messages = list.length > HIST_SIZE ? list.slice(-HIST_SIZE) : list;
+    messages = list.length > show ? list.slice(-show) : list;
     dialogs = dialogs.slice();
     /* Строки беседы показываем сразу, как только они пришли от службы, а не
        после чтения файлов ответов. Раньше порция ждала все ответы целиком —
@@ -1361,8 +1399,10 @@
     try {
       /* Сверяем от текущего времени: страница с прежней отметкой (из момента
          открытия) заканчивалась на ней и не содержала только что показанного
-         обмена — и показ пересобирался без своего сообщения с идущим ответом. */
-      const r = await readPage(d.chatId, 1, HIST_SIZE);
+         обмена — и показ пересобирался без своего сообщения с идущим ответом.
+         Размер сверки не больше показанного окна: иначе свежая порция тихо
+         расширяла бы показ за выбранное число строк. */
+      const r = await readPage(d.chatId, 1, Math.max(1, Math.min(HIST_SIZE, Number(showRows) || HIST_SIZE)));
       if (currentId !== d.id) return;
       /* Служба сказала, есть ли записи старше показанной порции: по её слову
          живёт кнопка «Загрузить ещё». Старше мы ещё не листали (histPage 1) —
