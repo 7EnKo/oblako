@@ -4315,6 +4315,35 @@
   let pvPart = false;
   let pvSize = 0;      /* сколько всего в файле — чтобы показать, что уже прогружено */
   let pvBody = null;   /* окно просмотра: помним его прокрутку при догрузке */
+  /* Ширина боковой панели просмотра. Ноль — ширина по оформлению; свою ширину
+     человек задаёт, потянув за левый край панели, и она запоминается. */
+  let pvWidth = 0;
+  let pvPanelEl = null;
+  let pvGrip = null;
+  const PV_W_KEY = 'tb.ai.pvWidth';
+  const PV_W_MIN = 300;
+  function pvMaxWidth() {
+    const vw = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1200;
+    return Math.max(PV_W_MIN + 60, vw - 90);
+  }
+  $: pvWidthStyle = pvWidth ? ('width:' + Math.round(pvWidth) + 'px') : '';
+  try { const saved = Number(localStorage.getItem(PV_W_KEY) || 0); if (saved >= PV_W_MIN) pvWidth = saved; } catch (e) { /* необязательно */ }
+  function pvSaveWidth() { try { localStorage.setItem(PV_W_KEY, String(Math.round(pvWidth))); } catch (e) { /* необязательно */ } }
+  /* Потянули за левый край панели: новую ширину считаем по месту указателя. */
+  function pvGripDown(e) {
+    if (e.button !== undefined && e.button !== 0) return;
+    const box = pvPanelEl ? pvPanelEl.getBoundingClientRect() : null;
+    pvGrip = { x: e.clientX, startW: box ? box.width : (pvWidth || 600) };
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* необязательно */ }
+    e.preventDefault();
+  }
+  function pvGripMove(e) {
+    if (!pvGrip) return;
+    const w = pvGrip.startW + (pvGrip.x - e.clientX);
+    pvWidth = Math.min(pvMaxWidth(), Math.max(PV_W_MIN, w));
+  }
+  function pvGripUp() { if (pvGrip) { pvGrip = null; pvSaveWidth(); } }
+  function pvGripReset() { pvWidth = 0; try { localStorage.removeItem(PV_W_KEY); } catch (e) { /* необязательно */ } }
   let pvTop = 0;       /* место чтения, которое держим сами */
   let pvKeep = 0;      /* присмотр за местом: пока вид перестраивается */
   let pvUser = 0;      /* человек сам крутит — тогда не вмешиваемся */
@@ -6852,7 +6881,11 @@
 
   {#if pv}
     {#key pv.cur || pv.items[pv.index]}
-    <aside class="pv" class:open={pvOpen} aria-label="Просмотр вложения">
+    <aside class="pv" class:open={pvOpen} style={pvWidthStyle} bind:this={pvPanelEl} aria-label="Просмотр вложения">
+      <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
+           title="Потяните, чтобы изменить ширину. Двойной щелчок — вернуть прежнюю"
+           on:pointerdown={pvGripDown} on:pointermove={pvGripMove} on:pointerup={pvGripUp}
+           on:pointercancel={pvGripUp} on:dblclick={pvGripReset}></div>
       <div class="pv-bar">
         <span class="pv-name" title={pvName()}>{pvName()}</span>
         {#if pvMode === 'docx'}

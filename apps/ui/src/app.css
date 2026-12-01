@@ -354,6 +354,11 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
     background:var(--panel);border-left:1px solid var(--line);box-shadow:-24px 0 60px rgba(0,0,0,.45);
     transform:translateX(102%);transition:transform .22s ease}
 .pv.open{transform:none}
+/* Левый край панели просмотра: потянуть — чтобы изменить ширину. */
+.pv-grip{position:absolute;left:0;top:0;bottom:0;width:10px;z-index:3;cursor:col-resize;touch-action:none}
+.pv-grip::after{content:"";position:absolute;left:3px;top:50%;transform:translateY(-50%);width:4px;height:40px;
+    border-radius:3px;background:var(--line-2);opacity:.45;transition:opacity .15s ease}
+.pv-grip:hover::after,.pv-grip.on::after{opacity:1;background:var(--accent)}
 .pv-bar{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel-2)}
 .pv-name{font-size:13px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
 .pv-count{font-size:11.5px;color:var(--muted)}
