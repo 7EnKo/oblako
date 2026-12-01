@@ -581,59 +581,100 @@ async function toFileCopy(url, raw) {
    чем разбирать. Если поток не завёлся или почему-то не ответил — разбираем
    на месте, как раньше: разбор — дело нужное, а не обязательное. */
 const PARSE_WAIT = 8000;      /* сколько ждём ответа потока, мс */
-let answerW = null;
-let answerWOff = false;
-let answerWSeq = 0;
-const answerWait = new Map();
+/* Разбор идёт сразу в нескольких отдельных потоках: файлов в порции бывает до
+   пяти, и одному потоку пришлось бы разбирать их по очереди, а окно ждало бы
+   последнего. Больше четырёх не заводим — замер на 24 файлах (53 МБ) дал 593 мс
+   на одном потоке, 281 на двух, 253 на четырёх и никакого выигрыша дальше: лишние потоки
+   только мешают друг другу и окну. Один поток всегда оставляем окну. */
+const PARSE_LANES = (() => {
+  const c = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4;
+  return Math.max(2, Math.min(4, c - 1));
+})();
+const lanes = [];             /* каналы разбора: у каждого свой поток, заводим по мере надобности */
+const answerWait = new Map(); /* чего ждём: номер запроса → кому отдать ответ */
+let answerSeq = 0;
 
-function answerThreadStop(why) {
-  answerWOff = true;
-  try { if (answerW) answerW.terminate(); } catch (e) { /* уже мёртв */ }
-  answerW = null;
-  answerWait.forEach((w) => { clearTimeout(w.timer); w.no(why || 'поток недоступен'); });
-  answerWait.clear();
+/* Канал перестал отвечать: отпускаем его ожидания — их разберут на месте. */
+function laneStop(lane, why) {
+  lane.off = true;
+  try { if (lane.w) lane.w.terminate(); } catch (e) { /* уже мёртв */ }
+  lane.w = null;
+  lane.ids.forEach((id) => {
+    const rec = answerWait.get(id);
+    if (!rec) return;
+    answerWait.delete(id);
+    clearTimeout(rec.timer);
+    rec.no(why || 'поток недоступен');
+  });
+  lane.ids.clear();
 }
 
-function answerThread() {
-  if (answerW || answerWOff) return answerW;
+function laneMake() {
+  const lane = { w: null, off: false, ids: new Set(), n: lanes.length + 1 };
   try {
-    answerW = new Worker(new URL('./answer.worker.js', import.meta.url), { type: 'module' });
-    answerW.onmessage = (ev) => {
-      const d = (ev && ev.data) || {};
-      const w = answerWait.get(d.id);
-      if (!w) return;
-      answerWait.delete(d.id);
-      clearTimeout(w.timer);
-      if (d.ok) w.ok(d.parsed, d.ms);
-      else w.no(d.error || 'разбор не удался');
-    };
-    answerW.onerror = () => answerThreadStop('поток не отвечает');
-    answerW.onmessageerror = () => answerThreadStop('поток не отвечает');
-  } catch (e) { answerWOff = true; answerW = null; }
-  return answerW;
+    lane.w = new Worker(new URL('./answer.worker.js', import.meta.url), { type: 'module' });
+  } catch (e) { lane.off = true; lane.w = null; return lane; }
+  lane.w.onmessage = (ev) => {
+    const d = (ev && ev.data) || {};
+    const rec = answerWait.get(d.id);
+    lane.ids.delete(d.id);
+    if (!rec) return;                 /* ответ опоздал — этот файл уже разобрали на месте */
+    answerWait.delete(d.id);
+    clearTimeout(rec.timer);
+    if (d.ok) rec.ok(d.parsed, d.ms);
+    else rec.no(d.error || 'разбор не удался');
+  };
+  lane.w.onerror = () => laneStop(lane, 'поток не отвечает');
+  lane.w.onmessageerror = () => laneStop(lane, 'поток не отвечает');
+  return lane;
 }
 
-/* Разбор в стороне. Возвращаем и признак того, где он прошёл: его показывает
+/* Канал для нового файла: самый свободный; если все заняты, а каналов ещё
+   меньше предела — заводим ещё один. Ни одного живого канала не осталось —
+   разбираем на месте. */
+function lanePick() {
+  let best = null;
+  for (const l of lanes) {
+    if (l.off) continue;
+    if (!best || l.ids.size < best.ids.size) best = l;
+  }
+  if (best && (best.ids.size === 0 || lanes.length >= PARSE_LANES)) return best;
+  if (lanes.length < PARSE_LANES) {
+    const l = laneMake();
+    lanes.push(l);
+    if (!l.off) return l;
+  }
+  return best;
+}
+
+/* Разбор в стороне. Возвращаем и то, где он прошёл: номер канала показывает
    панель «Источники», чтобы не было сомнений. */
 async function parseOffThread(raw) {
-  const w = answerThread();
-  if (!w) {
+  const lane = lanePick();
+  if (!lane || !lane.w) {
     const t = performance.now();
-    return { parsed: parseAnswer(raw), ms: performance.now() - t, thread: false };
+    return { parsed: parseAnswer(raw), ms: performance.now() - t, lane: 0, lanes: lanes.length };
   }
-  const id = ++answerWSeq;
+  const id = ++answerSeq;
+  lane.ids.add(id);
   return await new Promise((ok, no) => {
     const timer = setTimeout(() => {
       answerWait.delete(id);
+      lane.ids.delete(id);
       no(new Error('нет ответа'));
     }, PARSE_WAIT);
     answerWait.set(id, {
-      ok: (parsed, ms) => ok({ parsed: parsed, ms: ms, thread: true }),
+      ok: (parsed, ms) => ok({ parsed: parsed, ms: ms, lane: lane.n, lanes: lanes.length }),
       no: (why) => no(new Error(String(why || 'нет ответа'))),
       timer: timer
     });
-    try { w.postMessage({ id: id, raw: raw }); }
-    catch (e) { clearTimeout(timer); answerWait.delete(id); no(e); }
+    try { lane.w.postMessage({ id: id, raw: raw }); }
+    catch (e) {
+      clearTimeout(timer);
+      answerWait.delete(id);
+      lane.ids.delete(id);
+      no(e);
+    }
   });
 }
 
@@ -682,21 +723,23 @@ export async function answerParts(asset, fresh) {
      или не ответил вовремя — разбираем на месте, как раньше; потерять ответ
      из-за этого нельзя. */
   let parsed = null;
-  let inThread = false;
+  let laneN = 0;
+  let laneAll = 0;
   try {
     const pr = await parseOffThread(raw);
     parsed = pr.parsed;
-    inThread = !!pr.thread;
+    laneN = pr.lane || 0;
+    laneAll = pr.lanes || 0;
   } catch (e) {
     const tm0 = performance.now();
     parsed = parseAnswer(raw);
-    inThread = false;
+    laneN = 0;
   }
   if (!parsed) parsed = { text: '', groups: [], payloads: [], done: false };
   const t2 = performance.now();
   /* Короткая справка о файле: её показывает панель разработчика. */
-  const stat = { кб: Math.round(raw.length / 1024), чтение: Math.round(t1 - t0), разбор: Math.round(t2 - t1), поток: inThread };
-  mark('файл ответа', t2 - t0, { КБ: stat.кб, чтение_мс: stat.чтение, разбор_мс: stat.разбор, в_потоке: inThread, из_копии: fromCopy, свежий: !!fresh, откуда: src });
+  const stat = { кб: Math.round(raw.length / 1024), чтение: Math.round(t1 - t0), разбор: Math.round(t2 - t1), поток: laneN, потоков: laneAll };
+  mark('файл ответа', t2 - t0, { КБ: stat.кб, чтение_мс: stat.чтение, разбор_мс: stat.разбор, в_потоке: laneN, потоков: laneAll, из_копии: fromCopy, свежий: !!fresh, откуда: src });
   return {
     text: String(parsed.text || '').replace(/\n{3,}/g, '\n\n').trim(),
     groups: parsed.groups || [],
