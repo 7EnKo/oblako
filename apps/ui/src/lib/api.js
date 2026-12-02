@@ -36,7 +36,7 @@ const enc = (o) => Object.keys(o)
   .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(o[k]))
   .join('&');
 
-async function call(path, params) {
+async function call(path, params, opts) {
   const url = path + (params ? '?' + enc(params) : '');
   const t0 = Date.now();
   tlog('запрос к облаку:', url.slice(0, 160));
@@ -50,6 +50,14 @@ async function call(path, params) {
   let data;
   try { data = JSON.parse(text); }
   catch (e) { throw new Error('Ответ сервера не разобрать (возможно, нужно войти в аккаунт)'); }
+  /* Некоторым вызовам мало данных: нужно ещё знать, отдал ли наш сервер
+     готовую копию или сходил в удалённый аккаунт. Об этом он сообщает той же
+     пометкой, что и у файлов ответов. */
+  if (opts && opts.head) {
+    let where = '';
+    try { where = String(res.headers.get('X-Cache-Status') || '').toUpperCase(); } catch (e) { where = ''; }
+    return { data: data, cacheStatus: where };
+  }
   return data;
 }
 
@@ -396,7 +404,7 @@ export async function messageList(chatId, pageNo, createTime, pageSize) {
      ни пришло. */
   const rawCur = Number(createTime || 0);
   const cursor = rawCur > 1e11 ? Math.floor(rawCur / 1000) : rawCur;
-  const data = await call('/ai/proxy/agent/messagelist', {
+  const got = await call('/ai/proxy/agent/messagelist', {
     app_id: 250528, web: 1, channel: 'dubox', clienttype: 0, lang: 'ru',
     client: 'web', pass_version: '2.8', clientfrom: 'h5',
     client_source: 1, language: 'ru',
@@ -404,13 +412,22 @@ export async function messageList(chatId, pageNo, createTime, pageSize) {
     page_no: pageNo || 1,
     page_size: size,
     create_time: cursor || Math.floor(Date.now() / 1000)
-  });
+  }, { head: true });
+  const data = got && got.data;
+  /* Откуда взялись сами строки беседы (нужно для моих сообщений, у ответов
+     источник виден отдельно — по их файлу):
+       'host'   — наш сервер отдал свою готовую копию беседы;
+       'remote' — копии у нас не было, строки пришли из удалённого аккаунта.
+     Устройство своих строк беседы не держит: со обновлением страницы их
+     всё равно читает заново служба. */
+  const where = String((got && got.cacheStatus) || '').toUpperCase();
+  const qsrc = (where === 'HIT' || where === 'STALE' || where === 'UPDATING' || where === 'EXPIRED') ? 'host' : 'remote';
   if (data && data.errno && data.errno !== 0) { const e = new Error(aiFriendly(data)); e.errno = data.errno; throw e; }
   const box = (data && data.data) || {};
   const raw = box.message_list || [];
   return {
     name: (box.chat && box.chat.name) || '',
-    list: raw.map(toHistoryMsg),
+    list: raw.map((m) => { const h = toHistoryMsg(m); h.qsrc = qsrc; return h; }),
     /* Служба сама говорит, есть ли дальше страницы: по этому признаку
        видно и конец беседы, когда страница пришла неполной. */
     hasMore: (box.has_more === undefined || box.has_more === null) ? raw.length >= size : !!box.has_more
