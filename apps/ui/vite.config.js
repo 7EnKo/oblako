@@ -2,11 +2,14 @@ import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 
 /* Отметка сборки идёт в заголовок окна: иначе по вкладке не видно, что на сайте
-   уже новая версия. Отметку ставит сама сборка, поэтому номер меняется каждый раз. */
+   уже новая версия. По умолчанию отметку ставит сама сборка (номер меняется
+   каждый раз). Если нужно повторить уже выложенную сборку байт в байт, отметку
+   можно задать снаружи: BUILD_STAMP="02.12 08:27" npm run build. */
 const d = new Date();
 const pad = (n) => String(n).padStart(2, '0');
-const build = [pad(d.getDate()), pad(d.getMonth() + 1)].join('.') +
-  ' ' + [pad(d.getHours()), pad(d.getMinutes())].join(':');
+const build = process.env.BUILD_STAMP ||
+  ([pad(d.getDate()), pad(d.getMonth() + 1)].join('.') +
+  ' ' + [pad(d.getHours()), pad(d.getMinutes())].join(':'));
 
 export default defineConfig({
   plugins: [svelte()],
