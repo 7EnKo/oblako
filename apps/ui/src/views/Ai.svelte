@@ -84,6 +84,10 @@
   let histHasMore = false;
   let histBusy = false;
   let histCreate = 0;
+  /* Размер порции у текущего листания. Ставится при открытии беседы по
+     выбранному показу и дальше не меняется, пока листаем: иначе соседние
+     порции считались бы в разных единицах и стык поехал бы. */
+  let histStep = HIST_SIZE;
   let histPrefetch = null;
   let histFill = Promise.resolve();
   let answersLeft = 0;   // сколько ответов сейчас читаем — остальное подождёт
@@ -634,6 +638,7 @@
        от текущего времени, как было. */
     histCreate = Number(d.cursor || 0) || Date.now();
     histPage = Number(d.page || 0) || 1;
+    histStep = portionSize();
     /* Сколько строк показываем сразу, а сколько уходит в запас кнопке: в копии
        теперь лежит куда больше строк, чем нужно на один экран. */
     const shown = snap.length > showRows ? snap.slice(-showRows) : snap;
@@ -1195,7 +1200,7 @@
       /* Обещание порции кладём рядом с ней самой: если читатель дойдёт до
          начала ленты, пока запрос ещё в пути, он дождётся этой же порции,
          а не станет просить её заново. */
-      const task = readPage(d.chatId, page, HIST_SIZE, histCreate);
+      const task = readPage(d.chatId, page, histStep, histCreate);
       histPrefetch.promise = task.catch(() => null);
       const r = await task;
       if (currentId !== d.id || !histPrefetch || histPrefetch.page !== page) return;
@@ -1246,6 +1251,13 @@
     return api.messageList(chatId, page, from || Date.now(), size);
   }
 
+  /* Размер порции чтения беседы равен выбранному показу (6, 10, 20 или 40).
+     Тогда номер страницы и размер всегда в одних единицах: «страница 2 по 6» —
+     это ровно предыдущие шесть записей, а не «записи 11–20 считая с конца».
+     Прежде порция чтения была всегда 10, и на выборе «6 строк» четыре записи
+     между порциями пропускались — их не показывал ни экран, ни кнопка. */
+  function portionSize() { return Math.max(1, Number(showRows) || HIST_SIZE); }
+
   /* открываем беседу, которую начали не здесь: берём переписку из аккаунта */
   /* Свежая порция последних сообщений: спросили службу → дочитали ответы всей
      порции сразу → и только потом показали одной отрисовкой. Так открывается
@@ -1259,11 +1271,12 @@
     if (busy) return;
     const token = d.id;
     /* Сколько строк показать при открытии — выбирает читатель (6/10/20/40).
-       Читаем порциями по HIST_SIZE, от самой свежей назад, пока не наберём
-       выбранное; отсчёт времени один на все порции — тогда «Загрузить ещё»
-       продолжит ровно с того места, где оборвалось. */
-    const show = Math.max(1, Number(showRows) || HIST_SIZE);   /* сколько показать */
-    const want = Math.max(HIST_SIZE, show);                    /* сколько прочитать */
+       Размер порции чтения равен выбранному показу, поэтому одна порция — это
+       и есть весь показ: «страница 1 по 6» — последние шесть записей, а
+       «страница 2 по 6» — ровно предыдущие шесть. Отсчёт времени один на всё
+       листание — тогда «Загрузить ещё» продолжит с того же места. */
+    const show = portionSize();      /* сколько показать и каким размером читать */
+    histStep = show;
     const from = Date.now();
     const tList = performance.now();
     let rows = [];
@@ -1271,32 +1284,13 @@
     let page = 0;
     let name = '';
     try {
-      /* Свежая порция — первой; следующие за ней читаем разом, а не по
-         очереди: иначе на выборе «40 строк» открытие ждало бы четыре ответа
-         службы подряд. Отсчёт времени у всех один — порции не смещаются. */
-      const first = await readPage(d.chatId, 1, HIST_SIZE, from);
+      const first = await readPage(d.chatId, 1, histStep, from);
       if (currentId !== token) return;
       if (first && first.list && first.list.length) {
         name = first.name || '';
         rows = first.list.slice();
         hasMore = !!first.hasMore;
         page = 1;
-        const need = Math.ceil(want / HIST_SIZE);
-        if (hasMore && need > 1) {
-          const tasks = [];
-          for (let p = 2; p <= need; p++) tasks.push(readPage(d.chatId, p, HIST_SIZE, from).catch(() => null));
-          const got = await Promise.all(tasks);
-          if (currentId !== token) return;
-          for (let i = 0; i < got.length; i++) {
-            const r = got[i];
-            if (!r || !r.list || !r.list.length) { hasMore = false; break; }
-            /* Каждая следующая порция старше — ставим её впереди собранного. */
-            rows = r.list.concat(rows);
-            page = i + 2;
-            hasMore = !!r.hasMore;
-            if (rows.length >= want || !hasMore) break;
-          }
-        }
       }
     } catch (e) { /* ниже отдадим то, что успели собрать */ }
     api.mark('служба: список беседы', performance.now() - tList, { строк: rows.length, от_открытия: Math.round(performance.now() - openAt) });
@@ -1359,9 +1353,10 @@
     histHasMore = false;
     histBusy = false;
     histCreate = Date.now();
+    histStep = portionSize();
     histPrefetch = null;
     try {
-      const r = await readPage(d.chatId, 1, HIST_SIZE, histCreate);
+      const r = await readPage(d.chatId, 1, histStep, histCreate);
       if (currentId !== d.id) return;
       const list = toUi(r.list, keep ? messages : []);
       /* Выбран показ целиком — дочитываем файлы ответов до показа строк. */
@@ -1988,7 +1983,7 @@
         hasMore = !!mine.hasMore;
         histPrefetch = null;
       } else {
-        const r = await readPage(d.chatId, page, HIST_SIZE, histCreate);
+        const r = await readPage(d.chatId, page, histStep, histCreate);
         if (currentId !== d.id) return;
         list = toUi(r.list);
         hasMore = !!r.hasMore;
@@ -5829,7 +5824,7 @@
         toUi(got[i].list || [], messages).forEach((x) => part.push(x));
       }
       const deepest = got[got.length - 1];
-      histPage = Math.max(histPage, Math.ceil((nums[nums.length - 1] * SCAN_PAGE) / HIST_SIZE));
+      histPage = Math.max(histPage, Math.ceil((nums[nums.length - 1] * SCAN_PAGE) / histStep));
       histHasMore = !!(deepest && deepest.hasMore);
       const older = dropKnown(part);
       if (older.length) {
