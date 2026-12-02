@@ -56,7 +56,16 @@ async function call(path, params, opts) {
   if (opts && opts.head) {
     let where = '';
     try { where = String(res.headers.get('X-Cache-Status') || '').toUpperCase(); } catch (e) { where = ''; }
-    return { data: data, cacheStatus: where };
+    /* Служил ли ответ из копии самого браузера: у такой отдачи нет передачи
+       по сети (transferSize 0, а тело при этом есть). */
+    let fromDevice = false;
+    try {
+      const abs = new URL(url, location.href).href;
+      const es = performance.getEntriesByName(abs, 'resource');
+      const e = es.length ? es[es.length - 1] : null;
+      if (e && e.transferSize === 0 && e.decodedBodySize > 0) fromDevice = true;
+    } catch (e) { fromDevice = false; }
+    return { data: data, cacheStatus: where, мс: Date.now() - t0, байт: text.length, fromDevice: fromDevice };
   }
   return data;
 }
@@ -416,18 +425,24 @@ export async function messageList(chatId, pageNo, createTime, pageSize) {
   const data = got && got.data;
   /* Откуда взялись сами строки беседы (нужно для моих сообщений, у ответов
      источник виден отдельно — по их файлу):
+       'device' — строки служила копия самого браузера;
        'host'   — наш сервер отдал свою готовую копию беседы;
-       'remote' — копии у нас не было, строки пришли из удалённого аккаунта.
+       'remote' — копии не было, строки пришли из удалённого аккаунта.
      Устройство своих строк беседы не держит: со обновлением страницы их
      всё равно читает заново служба. */
   const where = String((got && got.cacheStatus) || '').toUpperCase();
-  const qsrc = (where === 'HIT' || where === 'STALE' || where === 'UPDATING' || where === 'EXPIRED') ? 'host' : 'remote';
+  const qsrc = (got && got.fromDevice) ? 'device'
+    : ((where === 'HIT' || where === 'STALE' || where === 'UPDATING' || where === 'EXPIRED') ? 'host' : 'remote');
+  /* Сколько шло это чтение — та же отметка, что у файлов ответов.
+     По ней в панели видно: строки читались у удалённого аккаунта или взяты
+     из готовой копии (тогда чтение мгновенное). */
+  const qread = { мс: Number((got && got.мс) || 0), кб: Math.round(Number((got && got.байт) || 0) / 1024) };
   if (data && data.errno && data.errno !== 0) { const e = new Error(aiFriendly(data)); e.errno = data.errno; throw e; }
   const box = (data && data.data) || {};
   const raw = box.message_list || [];
   return {
     name: (box.chat && box.chat.name) || '',
-    list: raw.map((m) => { const h = toHistoryMsg(m); h.qsrc = qsrc; return h; }),
+    list: raw.map((m) => { const h = toHistoryMsg(m); h.qsrc = qsrc; h.qread = qread; return h; }),
     /* Служба сама говорит, есть ли дальше страницы: по этому признаку
        видно и конец беседы, когда страница пришла неполной. */
     hasMore: (box.has_more === undefined || box.has_more === null) ? raw.length >= size : !!box.has_more
