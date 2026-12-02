@@ -6232,9 +6232,11 @@
 
   /* Строка подробностей под именем файла: вид · размер · число страниц, дальше
      дата службы (в виде «как в оригинале»), время правки и отметка публикации. */
-  function fileSub(f) {
+  function fileSub(f, hold) {
     const out = [];
-    const lb = labelOf(f);
+    /* hold — вид файла ещё не подтверждён (описание ответа не прочитано): в
+       подписи его не печатаем, чтобы не показать неверный вид. */
+    const lb = hold ? '' : labelOf(f);
     if (lb) out.push(lb);
     const sz = sizeText(f && f.size);
     if (sz) out.push(sz);
@@ -6317,11 +6319,49 @@
     const atts = m.attachments || [];
     const hit = fileViews.get(m);
     if (hit && hit.own === own && hit.atts === atts && hit.orig === origFiles) return hit.res;
-    const list = origFiles ? originalsOf(own, atts) : withoutCopies(own);
-    const res = splitAttachments(list, !origFiles);
+    let res;
+    if (own.length) {
+      const list = origFiles ? originalsOf(own, atts) : withoutCopies(own);
+      res = splitAttachments(list, !origFiles);
+    } else {
+      /* Описание ответа ещё не прочитано: вложения из списка беседы показываем
+         тем же видом, что и готовые, — служебные выгрузки сразу уходят
+         отдельным свёрнутым списком, картинки идут сеткой, документы —
+         списком. Так у раннего и готового показа один и тот же вид, и он не
+         «перескакивает», когда ответ дочитан. */
+      res = splitAttachments([{ files: atts }], false);
+    }
     fileViews.set(m, { own: own, atts: atts, orig: origFiles, res: res });
     return res;
   }
+
+  /* Вид файла для карточки. Показываем только тот вид, который известен
+     точно: из имени файла или из описания самого ответа. Грубую подпись из
+     списка беседы не берём — там текстовый .md назван «docx», и карточка
+     показывала неверный вид. Пока вид не подтверждён, карточка остаётся
+     нейтральной («ФАЙЛ») и уточняется сама, как только ответ дочитан. */
+  function cardExt(f) {
+    const name = String((f && (f.filename || f.title || f.doc_name)) || '');
+    const d = name.lastIndexOf('.');
+    if (d > 0) {
+      const e = name.slice(d + 1).toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (e && e.length <= 5 && /[a-z]/.test(e)) return e;
+    }
+    const t = String((f && (f.file_type || f.file_type_ext || f.ext)) || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (t && t !== 'other' && t !== 'intermediate' && /[a-z]/.test(t) && t.length <= 5) return t;
+    return '';
+  }
+  /* У готового ответа вид файла берём как и раньше — из его описания
+     (режим «как в оригинале» показывает ровно то, что перечислила служба).
+     Пока описание не прочитано, вид не выдумываем: в карточке стоит
+     нейтральный знак «…», а сам вид подставляется, когда ответ дочитан. */
+  function fileMark(m, f) {
+    const ext = (m && m.blocks && m.blocks.length) ? shownExtOf(f) : cardExt(f);
+    return ext ? ext.toUpperCase().slice(0, 4) : '…';
+  }
+  function fileMarkHint(m, f) { return fileMark(m, f) === '…' ? 'Вид файла ещё уточняется' : ''; }
+  /* Описание ответа ещё не прочитано — вид файла в подписи пока не называем. */
+  function subHold(m) { return !(m && m.blocks && m.blocks.length); }
 
   /* Список служебных выгрузок по умолчанию свёрнут — всегда, сколько бы
      строк в нём ни было. Состояние держим по опознавательному номеру ответа,
@@ -6712,41 +6752,16 @@
                   </div>
                 {/if}
                 {#if m.role === 'user'}{@html niceUserText(m.text)}{:else if !hasParts(m.steps)}{@html niceText(m.text)}{/if}
-                {#if m.role === 'ai' && (!m.blocks || !m.blocks.length) && m.attachments && m.attachments.length}
-                  <div class="file-list">
-                    {#each m.attachments as f, ai (String(f.doc_id || f.url || f.title) + '|' + ai)}
-                      <div class="file-row">
-                        <div class="file-info">
-                          <span class="file-ext">{shownExtOf(f).toUpperCase().slice(0, 4)}</span>
-                          <div class="file-main">
-                            <div class="file-title">{f.title || 'Файл'}</div>
-                            <div class="file-sub">{fileSub(f)}</div>
-                          </div>
-                        </div>
-                        <div class="file-acts">
-                          <button class="icon-btn" title="Открыть" on:click={() => openPreview('file', [f], 0, { queryId: m.queryId })}>
-                            <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1.4 8s2.5-4.2 6.6-4.2S14.6 8 14.6 8s-2.5 4.2-6.6 4.2S1.4 8 1.4 8Z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"></path><circle cx="8" cy="8" r="1.8" stroke="#fff" stroke-width="1.2"></circle></svg>
-                          </button>
-                          <button class="icon-btn" title="Скачать" on:click={() => grab(f, m)}>
-                            <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-                          </button>
-                          <button class="icon-btn" title="Поделиться" on:click={() => share(f)}>
-                            <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
-                          </button>
-                        </div>
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
-                {#if (m.status === 'loading' || m.status === 'waiting') && !String(m.text || '').trim() && !(m.steps && m.steps.active) && !liveSteps(m)}<div class="dots"><span></span><span></span><span></span></div>{/if}
+                {#if (m.status === 'loading' || m.status === 'waiting') && !String(m.text || '').trim() && !(m.steps && m.steps.active) && !liveSteps(m) && !(m.attachments && m.attachments.length)}<div class="dots"><span></span><span></span><span></span></div>{/if}
                 {#if m.status === 'waiting' && m.note && !String(m.text || '').trim()}<div class="mini">{m.note}</div>{/if}
                 {#if m.status === 'failed' && !String(m.text || '').trim()}<div class="mini bad">{m.note || 'Ответ не получился'}</div>{/if}
                 {#if m.status === 'done' && noteFor(m)}<div class="mini">{noteFor(m)}</div>{/if}
                 {#if m.status === 'gone' && !String(m.text || '').trim() && noteFor(m)}<div class="mini">{noteFor(m)}</div>{/if}
                 {#if m.status === 'stopped'}<div class="mini">Остановлено вами</div>{/if}
-                {#if m.role === 'ai' && m.blocks && m.blocks.length}
+                {#if m.role === 'ai' && ((m.blocks && m.blocks.length) || (m.attachments && m.attachments.length))}
                   {@const vw = viewBlocks(m)}
                   <div class="block-file">
+                    {#if (m.status === 'loading' || m.status === 'waiting') && !(m.blocks && m.blocks.length)}<div class="mini">Ответ читается…</div>{/if}
                     {#each vw.main as b}
                       {#if b.media === 'video'}
                         <div class="video-list">
@@ -6757,7 +6772,7 @@
                                 <div class="file-info">
                                   <div class="file-main">
                                     <div class="file-title">{f.filename || 'Видео'}</div>
-                                    <div class="file-sub">{fileSub(f)}</div>
+                                    <div class="file-sub">{fileSub(f, subHold(m))}</div>
                                   </div>
                                 </div>
                                 <div class="file-acts">
@@ -6802,10 +6817,10 @@
                             <div class="file-row audio-item">
                               <div class="file-top">
                                 <div class="file-info">
-                                  <span class="file-ext">{shownExtOf(f).toUpperCase().slice(0, 4)}</span>
+                                  <span class="file-ext" title={fileMarkHint(m, f)}>{fileMark(m, f)}</span>
                                   <div class="file-main">
                                     <div class="file-title">{f.filename || 'Запись'}</div>
-                                    <div class="file-sub">{fileSub(f)}</div>
+                                    <div class="file-sub">{fileSub(f, subHold(m))}</div>
                                   </div>
                                 </div>
                                 <div class="file-acts">
@@ -6829,10 +6844,10 @@
                           {#each (b.files || []) as f}
                             <div class="file-row">
                               <div class="file-info">
-                                <span class="file-ext">{shownExtOf(f).toUpperCase().slice(0, 4)}</span>
+                                <span class="file-ext" title={fileMarkHint(m, f)}>{fileMark(m, f)}</span>
                                 <div class="file-main">
                                   <div class="file-title">{f.filename || 'Файл'}</div>
-                                  <div class="file-sub">{fileSub(f)}</div>
+                                  <div class="file-sub">{fileSub(f, subHold(m))}</div>
                                 </div>
                               </div>
                               <div class="file-acts">
@@ -6863,10 +6878,10 @@
                       {#each vw.service as f, si (String(f.doc_id || f.url || f.filename || f.title || '') + '|' + si)}
                         <div class="file-row">
                           <div class="file-info">
-                            <span class="file-ext">{shownExtOf(f).toUpperCase().slice(0, 4)}</span>
+                            <span class="file-ext" title={fileMarkHint(m, f)}>{fileMark(m, f)}</span>
                             <div class="file-main">
                               <div class="file-title">{f.filename || f.title || 'Файл'}</div>
-                              <div class="file-sub">{fileSub(f)}</div>
+                              <div class="file-sub">{fileSub(f, subHold(m))}</div>
                             </div>
                           </div>
                           <div class="file-acts">

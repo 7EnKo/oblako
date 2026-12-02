@@ -502,6 +502,14 @@ function oneAttachment(a) {
     title: String(a.title || a.doc_name || file.title || 'Файл'),
     content_type: String(a.content_type || a.doc_type || file.content_type || ''),
     ext: String(a.ext || a.file_type_ext || file.ext || ''),
+    /* Имя файла и признак «служебная выгрузка» держим рядом с грубым видом.
+       Список беседы вид подписывает неточно (текстовый .md назван «docx»), и
+       без признака служебные выгрузки попадали в общий перечень вложений,
+       пока не было прочитано описание самого ответа. */
+    filename: String(a.file_name || a.filename || a.doc_name || a.title || file.title || ''),
+    file_type: String(a.file_type || file.file_type || ''),
+    file_type_ext: String(a.file_type_ext || file.file_type_ext || ''),
+    intermediate: !!(a.is_intermediate || a.isIntermediate),
     size: a.size || a.doc_size || file.size || 0,
     duration: a.duration || 0,
     source: a.source || file.source || 0,

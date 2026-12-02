@@ -419,5 +419,8 @@ export function originalsOf(blocks, attachments) {
 export function isIntermediate(f) {
   const a = String((f && f.file_type_ext) || '').toLowerCase();
   const b = String((f && f.stage) || '').toLowerCase();
-  return a === 'intermediate' || b === 'intermediate';
+  /* В списке беседы у служебной выгрузки стоит свой отдельный признак — он
+     означает то же самое: файл к ответу не приложен. Без него такие файлы
+     до чтения описания ответа попадали в общий перечень вложений. */
+  return a === 'intermediate' || b === 'intermediate' || !!(f && f.intermediate);
 }
