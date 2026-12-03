@@ -290,7 +290,7 @@
 </script>
 
 <svelte:head>
-  <title>Моё облако · сборка {__BUILD__}</title>
+  <title>Моё облако · v{__VER__} · сборка {__BUILD__}</title>
   <meta name="color-scheme" content="dark" />
 </svelte:head>
 
