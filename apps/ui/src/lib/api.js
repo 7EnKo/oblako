@@ -741,96 +741,6 @@ export async function warmAnswerCopy(asset) {
   } catch (e) { return false; }
 }
 
-/* ---------- скачивание наперегонки ----------
-   Один и тот же файл ответа просим сразу двумя независимыми потоками и берём
-   тот, который раньше докачает файл ЦЕЛИКОМ; второй тут же прекращаем. Так
-   "молчащий" или медленный путь к хранилищу больше не задерживает показ:
-   удачный поток отдаёт файл раньше, чем неудачный успеет сдаться.
-   В каждом потоке — свой предел на попытку (четыре секунды тишины): если за
-   это время не пришло ни одной новой порции, попытка бросается и начинается
-   заново. Предел — именно на тишину, а не на всю загрузку: иначе большой
-   файл не докачался бы никогда. У каждого потока своё прерывание, поэтому
-   прекратить можно ровно один из них. */
-const TRY_SILENCE_MS = 4000;   /* сколько тишины переживает одна попытка */
-const TRY_COUNT = 3;           /* сколько попыток подряд делает один поток */
-
-function streamAttempt(url, opts, ctrl) {
-  /* Одна попытка: ждём отклик и читаем тело, сбрасывая срок на каждой порции.
-     Тишина дольше отведённого срока — попытка прекращается и повторяется. */
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer = null;
-    const stopClock = () => { if (timer) { clearTimeout(timer); timer = null; } };
-    const fail = (e) => { if (settled) return; settled = true; stopClock(); reject(e); };
-    const arm = () => {
-      stopClock();
-      timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try { ctrl.abort(); } catch (e) { /* попытка уже закрыта */ }
-        reject(new Error('Тишина'));
-      }, TRY_SILENCE_MS);
-    };
-    arm();
-    fetch(url, Object.assign({}, opts, { signal: ctrl.signal })).then((res) => {
-      if (!res.ok) { fail(new Error('Ответ не открылся')); return; }
-      const reader = (res.body && res.body.getReader) ? res.body.getReader() : null;
-      if (!reader) {
-        res.text().then((t) => { if (settled) return; settled = true; stopClock(); resolve({ res, raw: t }); }, fail);
-        return;
-      }
-      const dec = new TextDecoder();
-      let raw = '';
-      const pump = ({ done, value }) => {
-        if (settled) return;
-        if (done) { settled = true; stopClock(); raw += dec.decode(); resolve({ res, raw }); return; }
-        if (value && value.length) raw += dec.decode(value, { stream: true });
-        arm();
-        reader.read().then(pump, fail);
-      };
-      reader.read().then(pump, fail);
-    }, fail);
-  });
-}
-
-async function streamReach(url, opts, box) {
-  /* Поток целиком: до TRY_COUNT попыток подряд. */
-  const once = (n) => {
-    if (box.dead) return Promise.reject(new Error('Поток больше не нужен'));
-    const ctrl = new AbortController();
-    box.ctrl = ctrl;
-    return streamAttempt(url, opts, ctrl).catch((e) => {
-      if (box.dead || n + 1 >= TRY_COUNT) throw e;
-      return once(n + 1);
-    });
-  };
-  return once(0);
-}
-
-async function fetchFirst(url, opts) {
-  const sides = [{ dead: false, ctrl: null }, { dead: false, ctrl: null }];
-  const stop = (box) => { box.dead = true; try { if (box.ctrl) box.ctrl.abort(); } catch (e) { /* уже закрыт */ } };
-  const pa = streamReach(url, opts, sides[0]);
-  const pb = streamReach(url, opts, sides[1]);
-  return await new Promise((resolve, reject) => {
-    let done = false;
-    let fails = 0;
-    const win = (mine, other) => (got) => {
-      if (done) return;
-      done = true;
-      stop(other);
-      resolve(got);
-    };
-    const lose = () => {
-      fails++;
-      if (!done && fails >= 2) { done = true; reject(new Error('Ответ не открылся')); }
-    };
-    /* Оба потока ловят и удачу, и неудачу — необработанных отказов не остаётся. */
-    pa.then(win(sides[0], sides[1]), lose);
-    pb.then(win(sides[1], sides[0]), lose);
-  });
-}
-
 export async function answerParts(asset, fresh) {
   if (!asset) return { text: '', groups: [], payloads: [] };
   const url = asset;
@@ -850,25 +760,17 @@ export async function answerParts(asset, fresh) {
     if (fromCopy) src = 'device';
   }
   if (!raw) {
-    /* Закрытый ответ просим сразу двумя потоками — берём тот, который раньше
-       докачает файл целиком, второй прекращаем. Идущий ответ читаем одним
-       потоком: он ещё растёт, и лишний поход к службе тут ни к чему. */
-    let res = null;
-    if (fresh) {
+    const res = await fetch(url, fresh
       /* Ответ, который ещё дописывается, спрашиваем заново и помечаем отдельной
          отметкой: по ней наш сервер не отдаёт его из своей копии. */
-      res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Fresh': '1' } });
-      if (!res.ok) throw new Error('Ответ не открылся');
-      raw = await res.text();
-    } else {
-      const picked = await fetchFirst(url, { credentials: 'same-origin' });
-      res = picked.res;
-      raw = picked.raw;
-    }
+      ? { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Fresh': '1' } }
+      : { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('Ответ не открылся');
     /* Наш сервер сам помечает, откуда он отдал файл: из своей копии или из
        хранилища. Эту же пометку видит и родной клиент. */
     let where = '';
     try { where = String(res.headers.get('X-Cache-Status') || '').toUpperCase(); } catch (e) { where = ''; }
+    raw = await res.text();
     if (fresh) src = 'live';
     else if (where === 'HIT' || where === 'STALE' || where === 'UPDATING' || where === 'EXPIRED') src = 'host';
     else if (where === 'MISS') src = 'storage';
