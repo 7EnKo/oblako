@@ -11,6 +11,7 @@
     quickDocText, renderPlain } from '../lib/docview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
+  import { createVirtualizer } from '@tanstack/svelte-virtual';
 
   export let demo = false;
   /* Номер открытой беседы в адресе страницы: по нему после перезагрузки
@@ -157,6 +158,63 @@
     }
   }
   let logEl;
+  /* ---------- показ беседы окном ----------
+     В дереве держим только видимые строки и небольшой запас сверху и снизу,
+     а остальным место отмеряем распорками. Так память не растёт с числом
+     прогруженных страниц. Разметка и стили строк остаются прежними. */
+  let aboveH = 0;                 /* высота того, что стоит над строками (кнопка «Загрузить ещё») */
+  let vOn = false;                /* включён ли показ окном */
+  const vz = createVirtualizer({
+    count: 0,
+    getScrollElement: () => logEl,
+    estimateSize: () => 260,
+    overscan: 6,
+    scrollMargin: 0
+  });
+  let vzCount = -1, vzMargin = -1, vzOn = null, vzHead = '', vzTail = '';
+  $: vOn = messages.length > 40 && !mineJump;
+  $: {
+    const head = messages.length ? messages[0].id : '';
+    const tail = messages.length ? messages[messages.length - 1].id : '';
+    /* Список заменили целиком (переход по «Моим сообщениям», другая беседа) —
+       стали другими и начало, и конец. При подгрузке старше меняется только
+       начало, при дозаписи свежего — только конец: там прежние мерки верны. */
+    const swapped = !!head && !!tail && head !== vzHead && tail !== vzTail && vzCount !== -1;
+    if (messages.length !== vzCount || aboveH !== vzMargin || vOn !== vzOn || swapped) {
+      vzCount = messages.length; vzMargin = aboveH; vzOn = vOn; vzHead = head; vzTail = tail;
+      $vz.setOptions({ count: vOn ? messages.length : 0, scrollMargin: aboveH });
+      /* Прежние мерки строк к заменённому списку не подходят: строки вставали
+         бы в чужие места, и часть беседы пропадала бы с глаз. Забываем их —
+         новые строки смерятся заново, по своей настоящей высоте. */
+      if (swapped) { try { $vz.measure(); } catch (e) { /* необязательно */ } }
+    }
+  }
+  $: vItems = vOn
+    ? $vz.getVirtualItems().filter((it) => it.index >= 0 && it.index < messages.length)
+    : messages.map((m, i) => ({ index: i, key: (m && m.id) || i, start: 0, size: 0 }));
+  $: vTotal = vOn ? $vz.getTotalSize() : 0;
+  $: vTop = (vOn && vItems.length) ? Math.max(0, vItems[0].start - aboveH) : 0;
+  $: vBot = (vOn && vItems.length) ? Math.max(0, vTotal - (vItems[vItems.length - 1].start + vItems[vItems.length - 1].size)) : 0;
+  /* Размер строки меряем по её же настоящей высоте: строки у нас меняются
+     (разворачиваются «Размышления», подходят картинки). */
+  function vmeasure(node, on) {
+    let ro = null;
+    const run = () => { if (!on) return; try { $vz.measureElement(node); } catch (e) { /* не мешаем показу */ } };
+    const watch = () => { if (!on || ro) return; try { ro = new ResizeObserver(run); ro.observe(node); } catch (e) { ro = null; } };
+    run(); watch();
+    return {
+      update(now) {
+        if (now && !on) { on = true; run(); watch(); }
+        else if (!now && on) { on = false; if (ro) { ro.disconnect(); ro = null; } }
+        else run();
+      },
+      destroy() { if (ro) ro.disconnect(); }
+    };
+  }
+  function virtBottom() {
+    if (!vOn || !messages.length) return;
+    try { $vz.scrollToIndex(messages.length - 1, { align: 'end' }); } catch (e) { /* необязательно */ }
+  }
   /* Файлы, приложенные к следующему вопросу (выбираются из вашего облака), и
      окно выбора с содержимым ваших папок. */
   let attach = [];
@@ -700,6 +758,9 @@
   /* Тихо сверяемся с беседой в аккаунте: если там появилось новое, оно
      допишется к уже показанному. */
   function freshCheck(d) {
+    /* ПРИСМОТР УБРАН: тихую сверку хвоста сразу после открытия беседы не
+       делаем — последнюю порцию уже прочитали при открытии. */
+    return;
     if (currentId !== d.id || busy) return;
     refreshNewest(d).then(() => {
       if (currentId !== d.id) return;
@@ -849,6 +910,14 @@
     });
     /* На всякий случай: ключи должны быть разными, иначе список теряет пузырь. */
     const seen = new Set();
+    /* Сверяемся и с уже показанным списком: строка, собранная заново, берёт
+       прежний ключ у своей же прежней записи. Если такая запись на экране
+       осталась (её не признали знакомой при подстановке старой порции),
+       получались две строки с одним ключом — и весь список начинал путаться:
+       часть реплик пропадала, часть задваивалась, «Размышления» уезжали
+       вниз. Новому двойнику даём собственный ключ, а лишнюю строку убираем
+       при слиянии списка. */
+    src.forEach((m) => { if (m && m.id) seen.add(m.id); });
     out.forEach((x) => {
       if (seen.has(x.id)) x.id = uid();
       seen.add(x.id);
@@ -1645,6 +1714,9 @@
      отправки. Заодно заново привязываемся к тому же ответу: служба отдаёт
      его ещё раз и продолжает с того же места. */
   function liveTakeOver(d) {
+    /* ПРИСМОТР УБРАН (просьба заказчика): на оборванный ответ живой вид не
+       надеваем — за службой не следим и хвост беседы не дочитываем. */
+    return false;
     if (demo || !d || !d.chatId) return false;
     /* После перезагрузки живой вид не надеваем: он включал кнопку «Остановить»,
        писал «Ошибка генерации» и красную отметку там, где ответ уже закончен.
@@ -1683,6 +1755,8 @@
      беседу и прямо спрашиваем службу; как только она закрыла — присмотр
      заканчивается сам. Ни числа попыток, ни брошенных кругов здесь нет. */
   function watchTail(d, force) {
+    /* ПРИСМОТР УБРАН: фоновых заглядываний в беседу и опросов службы нет. */
+    return;
     if (!d || !d.chatId || demo) return;
     const token = d.id;
     /* Жив ли ответ: у последней реплики нет отметки о закрытии обмена либо
@@ -1805,6 +1879,7 @@
   function holdBottomNow() {
     const el = logEl;
     if (el) el.scrollTop = el.scrollHeight;
+    virtBottom();
   }
   let lastEnterId = '';
   function nearLogBottom() {
@@ -1923,7 +1998,7 @@
      чтения — как в официальной ленте. */
   async function placeOlder(d, older, anchorId, ready) {
     const fix = captureAnchor(anchorId || (messages.length ? messages[0].id : ''));
-    messages = older.concat(messages);
+    messages = uniqRows(older.concat(messages));
     await tick();
     if (fix) fix();
     /* И ещё раз на следующем кадре: высоты строк устаиваются чуть позже,
@@ -2031,12 +2106,46 @@
     }
   }
 
+  /* Сливаем список без двойников: у каждой строки свой ключ, и две строки
+     с одним ключом — это всегда одна и та же реплика, пришедшая дважды.
+     Место оставляем первое (порядок беседы не меняем), а из пары берём ту
+     запись, где больше содержимого: так готовая реплика не подменяется
+     пустой. */
+  function uniqRows(list) {
+    const rich = (m) => {
+      let n = 0;
+      if (m) {
+        n += String(m.text || '').length;
+        if (m.blocks && m.blocks.length) n += 200 * m.blocks.length;
+        if (m.attachments && m.attachments.length) n += 200 * m.attachments.length;
+        if (m.enriched) n += 100;
+        if (m.messageId) n += 10;
+      }
+      return n;
+    };
+    const pos = Object.create(null);
+    const out = [];
+    (list || []).forEach((m) => {
+      if (!m) return;
+      const k = m.id || '';
+      if (!k) { out.push(m); return; }
+      const i = pos[k];
+      if (i === undefined) { pos[k] = out.length; out.push(m); return; }
+      if (rich(m) > rich(out[i])) out[i] = m;
+    });
+    return out;
+  }
   /* Оставляем только то, чего в беседе ещё нет. Сверяем и по номеру
      сообщения, и по самому тексту: служба может хранить несколько копий
      одного обмена, а показывать одну и ту же строку дважды незачем. */
   function dropKnown(list) {
     const ids = new Set();
     const keys = new Set();
+    const stamps = new Set();
+    messages.forEach((m) => {
+      const c = Number(m.created || 0);
+      if (c > 0) stamps.add(sameKey(m) + '@' + c);
+    });
     messages.forEach((m) => {
       if (m.messageId) ids.add(m.messageId);
       /* Узнавать по тексту — только запасной путь, для сообщений без номера.
@@ -2051,6 +2160,13 @@
       if (m.messageId) return !ids.has(m.messageId);
       const t = String(m.text || '').trim();
       if (t.length >= 8 && keys.has(sameKey(m))) return false;
+      /* Запасной путь по отметке времени: у записи без номера хватает
+         совпадения и текста, и времени. Так повторно пришедшая та же реплика
+         (например, при переходе по «Моим сообщениям») не встаёт второй раз,
+         а два разных вопроса с одинаковым текстом остаются оба: время у них
+         разное. */
+      const c = Number(m.created || 0);
+      if (c > 0 && stamps.has(sameKey(m) + '@' + c)) return false;
       return true;
     });
   }
@@ -2845,6 +2961,8 @@
      выложен, живого потока нет. Тогда через короткое время отпускаем
      ожидание и продолжаем обычным путём — из беседы. */
   function armRestoreGuard(token, delay, mid) {
+    /* ПРИСМОТР УБРАН: сторожей тишины потока больше не заводим. */
+    return;
     disarmRestoreGuard();
     restoreTimer = setTimeout(async () => {
       restoreTimer = 0;
@@ -2886,6 +3004,8 @@
      не закрывая соединение. Тогда через полминуты тишины отпускаем поток
      сами — ответ доберётся обычным путём, из беседы. */
   function watchQuietResume(token) {
+    /* ПРИСМОТР УБРАН: тишину потока больше не сторожим. */
+    return;
     stopQuietResume();
     lastChunkAt = Date.now();
     /* Отдельная отметка для этого сторожа: lastChunkAt — это когда поток
@@ -2948,6 +3068,8 @@
     if (quietPull) { clearTimeout(quietPull); quietPull = 0; }
   }
   function startQuietPull(token) {
+    /* ПРИСМОТР УБРАН: тихий догон беседы и файла ответа не запускаем. */
+    return;
     stopQuietPull();
     const step = () => {
       quietPull = 0;
@@ -3064,6 +3186,8 @@
      Как только у ответа появятся его номера, заново привязываемся к потоку:
      он и доведёт ответ до конца — как это делает сам клиент. */
   function finishAfterReload(d, mid) {
+    /* ПРИСМОТР УБРАН: ответ из беседы по кругу больше не добираем. */
+    return;
     /* Номера беседы может и не быть: тогда шаги присмотра сами найдут её по
        вопросу в списке бесед аккаунта, а по ней и правду об ответе. */
     if (!d || !mid) return;
@@ -3678,13 +3802,17 @@
            ведёт присмотр: он и дописывает текст из беседы, и держит живой вид
            вместе с лентой шагов, пока служба не закроет обмен. */
         if (open) {
+          /* Присмотр убран: за службой сами больше не следим и заново в беседу
+             не заглядываем. Показываем то, что успело прийти, и отпускаем
+             ожидание: полный ответ появится при следующем открытии беседы. */
           patchLast((m) => {
-            if (!String(m.text || '').trim()) { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
-            else { m.status = 'loading'; m.note = ''; }
+            if (String(m.text || '').trim() || (m.blocks && m.blocks.length)) { m.steps = closeSteps(m.steps); m.status = 'done'; m.note = ''; }
+            else { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
           });
-          busy = true;
+          busy = false;
+          endRecover();
           syncCurrent();
-          if (d && open.id) { finishAfterReload(d, open.id); return; }
+          return;
         } else {
           /* Обмен служба уже закрыла — значит ответ и правда закончен. */
           patchLast((m) => {
@@ -3718,18 +3846,19 @@
         });
         const d = liveDlg();
         syncCurrent();
-        if (d && d.chatId) refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
-        /* Обмен закрывает только служба: пока у последней реплики нет времени
-           окончания, ответ ведёт присмотр — он и дописывает текст, и держит
-           живой вид с лентой шагов. Раньше здесь ответ объявлялся готовым, и
-           лента размышлений замирала вместе с погасшей кнопкой «Остановить». */
         const openId = tailOpen() ? (recoverMid || liveAnswerId()) : '';
         if (queryId && messageId) failedResume = queryId + '/' + messageId;
-        if (openId) { finishAfterReload(liveDlg(), openId); return; }
-        patchLast((m) => { if (String(m.text || '').trim()) { m.status = 'done'; m.note = ''; m.steps = closeSteps(m.steps); } });
+        /* Присмотр убран: из беседы по кругу не добираем и за службой не следим —
+           показываем то, что успело прийти, и отпускаем ожидание. */
+        patchLast((m) => {
+          if (String(m.text || '').trim() || (m.blocks && m.blocks.length)) { m.status = 'done'; m.note = ''; m.steps = closeSteps(m.steps); }
+          else { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
+        });
         busy = false;
         endRecover();
-        if (d && d.chatId) refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
+        /* Один раз сверяемся с беседой — это завершение своего же вопроса,
+           а не присмотр: дальше ничего само не повторяется. */
+        if (d && d.chatId) refreshNewest(d);
       }
     };
   }
@@ -4024,6 +4153,8 @@
   /* Возвращаемся к незаконченному ответу: показываем вопрос и «печатает»,
      затем привязываемся к тому же ответу и дописываем его. */
   async function maybeRestore(d) {
+    /* ПРИСМОТР УБРАН: место чтения к хвосту беседы не подтягиваем. */
+    return;
     if (demo || !d) { dbg('сторож:нет беседы'); return; }
     if (restoreDone === d.id) { dbg('сторож:уже смотрели'); return; }
     /* На этой странице ответ уже пишется живьём — восстанавливать нечего. */
@@ -5862,7 +5993,7 @@
   /* Строки подставляем и держим место чтения — то же, что при обычной порции. */
   async function pasteOlder(d, older, anchorId) {
     const fix = captureAnchor(anchorId || '');
-    messages = older.concat(messages);
+    messages = uniqRows(older.concat(messages));
     await tick();
     if (fix) fix();
     requestAnimationFrame(() => { if (fix) fix(); });
@@ -6524,6 +6655,7 @@
       </div>
     {:else}
       <div class="chat-log" bind:this={logEl} on:scroll={onLogScroll} on:click={closeMenus} on:wheel={onWheel} on:touchstart={markLogUser} on:pointerdown={markLogUser}>
+        <div class="virt-above" bind:clientHeight={aboveH}>
         {#if !messages.length}
           <div class="mini" style="margin:18px auto">Загружаем беседу…</div>
         {/if}
@@ -6541,8 +6673,12 @@
             {/if}
           </div>
         {/if}
-        {#each messages as m (m.id)}
-          <div class="msg {m.role}" data-mid={m.id}>
+        </div>
+        {#if vOn && vTop > 0}<div class="virt-pad" style="height:{vTop}px"></div>{/if}
+        {#each vItems as it (messages[it.index].id)}
+          {@const m = messages[it.index]}
+          {#if m}
+          <div class="msg {m.role}" data-mid={m.id} data-index={it.index} use:vmeasure={vOn}>
             {#if m.role === 'ai'}<div class="av">AI</div>{/if}
             <div class="bubble-wrap">
               <div class="bubble">
@@ -6915,7 +7051,9 @@
               </div>
             </div>
           </div>
+          {/if}
         {/each}
+        {#if vOn && vBot > 0}<div class="virt-pad" style="height:{vBot}px"></div>{/if}
 
         {#if messages.length <= 1 && !demo}
           <div class="suggest">
