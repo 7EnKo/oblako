@@ -741,6 +741,40 @@ export async function warmAnswerCopy(asset) {
   } catch (e) { return false; }
 }
 
+/* ---------- скачивание наперегонки ----------
+   Один и тот же файл ответа просим сразу двумя независимыми потоками и берём
+   тот, что приедет первым; второй тут же прекращаем. Так «молчащий» путь к
+   хранилищу — попытка, которая ждёт ответа впустую, — больше не задерживает
+   показ: удачный поток отдаёт файл раньше, чем неудачный успеет сдаться.
+   У каждого потока своё прерывание, поэтому прекратить можно ровно один. */
+function fetchOnce(url, opts, ctrl) {
+  return fetch(url, Object.assign({}, opts, { signal: ctrl.signal }))
+    .then((res) => { if (!res.ok) throw new Error('Ответ не открылся'); return res; });
+}
+async function fetchFirst(url, opts) {
+  const a = new AbortController();
+  const b = new AbortController();
+  const pa = fetchOnce(url, opts, a);
+  const pb = fetchOnce(url, opts, b);
+  return await new Promise((resolve, reject) => {
+    let done = false;
+    let fails = 0;
+    const take = (other) => (res) => {
+      if (done) return;
+      done = true;
+      try { other.abort(); } catch (e) { /* второй поток уже не нужен */ }
+      resolve(res);
+    };
+    const lose = () => {
+      fails++;
+      if (!done && fails >= 2) { done = true; reject(new Error('Ответ не открылся')); }
+    };
+    /* Обе попытки ловят и удачу, и неудачу — необработанных отказов не остаётся. */
+    pa.then(take(b), lose);
+    pb.then(take(a), lose);
+  });
+}
+
 export async function answerParts(asset, fresh) {
   if (!asset) return { text: '', groups: [], payloads: [] };
   const url = asset;
@@ -760,11 +794,14 @@ export async function answerParts(asset, fresh) {
     if (fromCopy) src = 'device';
   }
   if (!raw) {
-    const res = await fetch(url, fresh
+    /* Закрытый ответ просим сразу двумя потоками — берём тот, что приедет
+       первым, второй прекращаем. Идущий ответ читаем одним потоком: он ещё
+       растёт, и лишний поход к службе тут ни к чему. */
+    const res = fresh
       /* Ответ, который ещё дописывается, спрашиваем заново и помечаем отдельной
          отметкой: по ней наш сервер не отдаёт его из своей копии. */
-      ? { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Fresh': '1' } }
-      : { credentials: 'same-origin' });
+      ? await fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Fresh': '1' } })
+      : await fetchFirst(url, { credentials: 'same-origin' });
     if (!res.ok) throw new Error('Ответ не открылся');
     /* Наш сервер сам помечает, откуда он отдал файл: из своей копии или из
        хранилища. Эту же пометку видит и родной клиент. */
