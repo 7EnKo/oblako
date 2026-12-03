@@ -741,6 +741,9 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .devp-meta{color:var(--muted);flex:none}
 .devp-cut{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .devp-foot{padding:7px 12px;font-size:12px;color:var(--muted);border-top:1px solid var(--line)}
+.devp-tools{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.devp-note{font-size:12px;color:var(--muted)}
+.chip:disabled{opacity:.55;cursor:default}
 
 /* ---------- упрощённый вид документа Word ----------
    Таблицы, подписи и служебные строки у готового преобразователя разметки

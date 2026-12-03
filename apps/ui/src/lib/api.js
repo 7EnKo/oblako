@@ -2163,3 +2163,40 @@ async function demoList(dir, opt) {
   else list.sort((a, b) => (a.server_ctime - b.server_ctime) * -desc);
   return list;
 }
+
+/* ---------- очистка копий ----------
+   Копии, которые ускоряют показ беседы, живут в двух местах: на нашем
+   сервере (файлы ответов и беседы, взятые из хранилища) и на самом
+   устройстве (хранилище браузера). Эти две просьбы стирают их, чтобы
+   беседа собралась заново — прямо из хранилища. */
+
+/* Стереть копии на нашем сервере. Вид: files/answers — файлы беседы,
+   preview — временные копии просмотра, all — и то и другое. */
+export async function purgeServer(what) {
+  const kind = (what === 'files' || what === 'answers' || what === 'preview') ? what : 'all';
+  const res = await fetch('/tbview/purge?what=' + encodeURIComponent(kind), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' }
+  });
+  if (!res.ok) throw new Error('Сервер ответил кодом ' + res.status);
+  return await res.json();
+}
+
+/* Стереть копии на устройстве: файлы ответов, беседы, оглавление бесед и
+   сведения о файлах — всё это лежит в хранилище браузера. Вместе с ними
+   отпускаем и недолгую память о сведениях, чтобы после очистки всё читалось
+   заново. Возвращаем, сколько хранилищ убрали. */
+export async function purgeDevice() {
+  const names = [ANSWER_CACHE, CHAT_CACHE, CHAT_CACHE_OLD, LIST_CACHE, INFO_CACHE];
+  let n = 0;
+  if (typeof caches !== 'undefined' && caches.delete) {
+    for (const name of names) {
+      try { if (await caches.delete(name)) n++; } catch (e) { /* необязательно */ }
+    }
+  }
+  try { answerKeep.clear(); } catch (e) { /* необязательно */ }
+  try { detailMemory.clear(); } catch (e) { /* необязательно */ }
+  infoBox = null;
+  return n;
+}

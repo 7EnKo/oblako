@@ -6306,6 +6306,8 @@
   let devListN = -1;                 /* сколько бесед в оглавлении на устройстве */
   let devInfoN = -1;                 /* сколько сведений о файлах лежит на устройстве */
   let devCopyRows = -1;              /* сколько строк беседы лежит в копии на устройстве */
+  let cleanBusy = '';                /* идёт очистка копий: 'server' или 'device' */
+  let cleanMsg = '';                 /* что сказать о последней очистке */
   const SRC_TEXT = {
     device: 'с устройства — своя копия в браузере',
     host: 'из общей копии на нашем сервере',
@@ -6405,6 +6407,33 @@
     }
   }
   onDestroy(devStop);
+
+  /* Две кнопки в панели: стереть копии на нашем сервере и стереть копии на
+     самом устройстве. После этого беседа собирается заново — прямо из
+     хранилища, и видна настоящая скорость загрузки. */
+  async function purgeServerNow() {
+    cleanBusy = 'server'; cleanMsg = '';
+    try {
+      const r = await api.purgeServer('all');
+      const f = (r && r['файлы']) || {};
+      const p = (r && r['просмотр']) || {};
+      cleanMsg = 'На сервере очищено: файлов беседы ' + (f['копий'] || 0) +
+        ' (' + (Math.round(((f['байт'] || 0) / 1048576) * 10) / 10) + ' МБ), временных копий просмотра ' + (p['копий'] || 0) + '. Обновите страницу.';
+      devCount();
+    } catch (e) {
+      cleanMsg = 'Не удалось очистить на сервере: ' + ((e && e.message) || e);
+    } finally { cleanBusy = ''; }
+  }
+  async function purgeDeviceNow() {
+    cleanBusy = 'device'; cleanMsg = '';
+    try {
+      const n = await api.purgeDevice();
+      cleanMsg = 'В браузере очищено хранилищ: ' + n + '. Обновите страницу — беседа соберётся заново.';
+      devCount();
+    } catch (e) {
+      cleanMsg = 'Не удалось очистить в браузере: ' + ((e && e.message) || e);
+    } finally { cleanBusy = ''; }
+  }
 
   /* Один ответ показывает файлы одним набором: без повторов — служебные
      повторы убираем, как в оригинале — оставляем строки службы и берём
@@ -6702,6 +6731,11 @@
           <span class="devp-t">Панель разработчика: откуда взято каждое сообщение</span>
           <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN} · оглавление {devListN < 0 ? '?' : devListN} · сведений о файлах {devInfoN < 0 ? '?' : devInfoN} · строк беседы в копии {devCopyRows < 0 ? '?' : devCopyRows}</span>
           <button class="chip small" on:click={toggleDev}>Скрыть</button>
+        </div>
+        <div class="devp-tools">
+          <button class="chip small" disabled={!!cleanBusy} on:click={purgeServerNow}>{cleanBusy === 'server' ? 'Очищаю…' : 'Очистить кэш на сервере'}</button>
+          <button class="chip small" disabled={!!cleanBusy} on:click={purgeDeviceNow}>{cleanBusy === 'device' ? 'Очищаю…' : 'Очистить кэш в браузере'}</button>
+          {#if cleanMsg}<span class="devp-note">{cleanMsg}</span>{/if}
         </div>
         <div class="devp-body">
           {#each devRowsNow as r (r.id)}
