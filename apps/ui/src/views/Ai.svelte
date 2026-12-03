@@ -927,7 +927,7 @@
 
   /* Готовим ответ: текст и вложения в том виде, в каком их показывает сам клиент.
      Копий браузер не держит — всегда читаем сам файл ответа. */
-  async function readAnswer(asset, fresh) {
+  async function readAnswer(asset, fresh, onLate) {
     /* Файл ответа читаем один раз — как сам клиент. Второй заход «по адресу
        со меткой свежести» ответа не давал (служба на такую метку отвечает
        пустой страницей), но занимал те же секунды: из-за него порция старых
@@ -935,7 +935,11 @@
     let out = { text: '', blocks: [], payloads: [], done: false, empty: true, src: '', stat: null };
     try {
       const r = await api.answerParts(asset, !!fresh);
-      const blocks = await api.enrichFiles(r.groups);
+      /* Тяжёлый вид файлов (картинки, превью, содержимое) читается фоном, а
+         короткий показ уходит наверх сразу: текст ответа больше не стоит в
+         ожидании файлов, которые облако отдаёт секундами. */
+      const late = (typeof onLate === 'function') ? onLate : null;
+      const blocks = await api.enrichFiles(r.groups, late ? { fast: true, onLate: late } : null);
       /* События ответа отдаём как есть: лента шагов выводится из них одним
          и тем же правилом — что в живом ответе, что в переписке. */
       out = { text: r.text || '', blocks: blocks, payloads: r.payloads || [], done: !!r.done, empty: !(String(r.text || '').trim() || (blocks && blocks.length)), src: r.src || '', stat: r.stat || null };
@@ -982,12 +986,15 @@
      без промежуточного «сначала файлы, потом текст». */
   async function fillListWhole(list, onStep) {
     const tWhole = performance.now();
-    await fillAttachments(list);
+    /* Сведения о файлах и сами ответы читаем врозь, а не друг за другом:
+       каждое из двух ожиданий идёт по нескольку секунд, и в сумме порция
+       собиралась ровно на столько дольше. */
+    const att = fillAttachments(list).catch(() => null);
     const need = (list || []).filter((m) => m && m.role === 'ai' && m.asset && !m.enriched && !readDone.has(m.asset));
-    if (!need.length) return;
-    let doneN = 0;
-    if (onStep) onStep(0, need.length);
-    await Promise.all(need.map(async (m) => {
+    if (need.length) {
+      let doneN = 0;
+      if (onStep) onStep(0, need.length);
+      await Promise.all(need.map(async (m) => {
       /* Ответ, который пишется прямо сейчас, ведёт живой поток: файл ответа его
          не переписывает, иначе уже показанный ход мог бы откатиться назад. */
       if (busy && messages.length && messages[messages.length - 1] === m) {
@@ -996,7 +1003,9 @@
       }
       /* У дописывающегося ответа — свежая версия файла, у готового — обычная. */
       try {
-        const r = await readAnswer(m.asset, !m.over).catch(() => null);
+        const r = await readAnswer(m.asset, !m.over, (bl) => {
+          if (bl && bl.length) upd(m, (x) => { x.blocks = bl; });
+        }).catch(() => null);
         if (r) {
           upd(m, (x) => {
             if (r.src) { x.src = r.src; x.stat = r.stat; }
@@ -1012,8 +1021,11 @@
         doneN++;
         if (onStep) onStep(doneN, need.length);
       }
-    }));
-    api.mark('порция:ответы прочитаны', performance.now() - tWhole, { ответов: need.length });
+      }));
+      /* «Прочитано» отмечаем здесь же — после закрытия всех чтений. */
+      api.mark('порция:ответы прочитаны', performance.now() - tWhole, { ответов: need.length });
+    }
+    await att;
   }
 
   async function fillAnswers(list) {
@@ -1028,7 +1040,9 @@
       reads.add(m.id);
       try {
         /* У дописывающегося ответа — свежая версия файла, у готового — обычная. */
-        const r = await readAnswer(m.asset, !m.over);
+        const r = await readAnswer(m.asset, !m.over, (bl) => {
+          if (bl && bl.length) upd(m, (x) => { x.blocks = bl; });
+        });
         /* Откуда взяли файл — видно в панели разработчика. */
         upd(m, (x) => { if (r.src) { x.src = r.src; x.stat = r.stat; } });
         /* Ответ отменён службой (в том числе со стороны другого клиента):
@@ -1097,7 +1111,9 @@
     await new Promise((res) => setTimeout(res, 4000));
     if (!messages.some((m) => m.id === mid)) return;   /* сообщение уже сменилось */
     try {
-      const r = await readAnswer(asset, true);
+      const r = await readAnswer(asset, true, (bl) => {
+        if (bl && bl.length) patch(mid, (x) => { x.blocks = bl; }, false);
+      });
       if (!r.empty) {
         patch(mid, (x) => { x.text = r.text; x.blocks = r.blocks; if (r.src) { x.src = r.src; x.stat = r.stat; } applyEvents(x, r.payloads, false, true); x.status = 'done'; x.note = ''; x.enriched = true; });
         return;
@@ -1207,7 +1223,9 @@
       try {
         /* У дописывающегося ответа просим свежую версию файла, у готового —
            обычную (её держит копия браузера). */
-        const r = await readAnswer(m.asset, !m.over);
+        const r = await readAnswer(m.asset, !m.over, (bl) => {
+          if (bl && bl.length) upd(m, (x) => { x.blocks = bl; });
+        });
         /* Откуда взяли файл — видно в панели разработчика. */
         upd(m, (x) => { if (r.src) { x.src = r.src; x.stat = r.stat; } });
         upd(m, (x) => {
@@ -1281,7 +1299,9 @@
       if (gate) { try { await gate; } catch (e) { /* не мешаем */ } }
       if (currentId !== d.id) return;
       /* Порция лежит готовой, но на экран её подаёт только кнопка: сама она
-         не подставляется. */
+         не подставляется. Зато её ответы можно тихо подтянуть заранее —
+         тогда кнопка ответит сразу. */
+      setTimeout(() => warmNext(), 300);
     } catch (e) {
       if (histPrefetch && histPrefetch.page === page) histPrefetch = null;
     }
@@ -1996,7 +2016,7 @@
   /* Ставим порцию старых строк на место и удерживаем место чтения. Строки
      встают сразу, а ответы (текст и файлы) подставляются в них по мере
      чтения — как в официальной ленте. */
-  async function placeOlder(d, older, anchorId, ready) {
+  async function placeOlder(d, older, anchorId, filled) {
     const fix = captureAnchor(anchorId || (messages.length ? messages[0].id : ''));
     messages = uniqRows(older.concat(messages));
     await tick();
@@ -2006,11 +2026,70 @@
     requestAnimationFrame(() => { if (fix) fix(); });
     storeMsgs(d, messages);
     memNote('порция');
-    /* Порцию уже прочитали целиком перед показом — добирать нечего. */
-    if (!ready && (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)
+    /* filled — у порции уже есть хозяин: либо её прочитали перед показом, либо
+       чтение вот-вот начнёт сам вызвавший. Второй раз ту же порцию не читаем:
+       раньше её читали и здесь, и рядом — вдвое больше запросов и вдвое
+       дольше ожидание. */
+    if (!filled && (older.some((m) => m.role === 'ai' && m.asset && !m.enriched)
         || older.some((m) => (m.attachments || []).some((a) => a && !a.preview)))) {
       prefill(older).then(() => { storeMsgs(d, messages); }).catch(() => {});
     }
+  }
+
+  /* Тихая доготовка следующей порции: пока читатель смотрит эту, файлы ответов
+     следующей ложатся в копию на устройстве. Тогда следующий шаг — почти
+     мгновенный, а в хранилище мы не ходим повторно. Файлы при этом не
+     разбираем: разбор идёт потом, когда ответ и впрямь показывается. */
+  let warmBusy = false;
+  function warmNext() {
+    if (demo || warmBusy || busy || !histHasMore) return;
+    const p = histPrefetch;
+    if (!p || !p.list || !p.list.length) return;
+    const need = p.list.filter((m) => m && m.role === 'ai' && m.asset && !readDone.has(m.asset));
+    if (!need.length) return;
+    warmBusy = true;
+    inBatches(need, WIDE_READ, (m) => api.warmAnswerCopy(m.asset).catch(() => null))
+      .then(() => {
+        warmBusy = false;
+        /* Одна порция доготовлена — тихо берёмся за следующую: пока читатель
+           смотрит эту, файлы той, что за ней, ложатся на устройство. */
+        const q = histPrefetch;
+        if (q && q.chatId) {
+          const dd = dialogs.filter((x) => x.id === q.dialogId)[0];
+          if (dd) warmAhead(dd, q.page);
+        }
+      })
+      .catch(() => { warmBusy = false; });
+  }
+
+  /* Доготовка на две порции вперёд: файлы ответов следующих порций ложатся в
+     копию на устройстве заранее. Тогда листание вверх остаётся мгновенным и
+     на втором шаге — а в хранилище мы за тем же файлом не ходим повторно.
+     Глубже двух порций не заходим: незачем тянуть всю беседу. */
+  let warmAheadKey = '';
+  let warmAheadAt = 0;
+  function warmAhead(d, fromPage) {
+    if (demo || busy || !d || !d.chatId || !histHasMore) return;
+    const key = d.chatId + '#' + fromPage;
+    if (warmAheadKey === key) return;
+    if (Date.now() - warmAheadAt < 3000) return;
+    warmAheadKey = key;
+    warmAheadAt = Date.now();
+    (async () => {
+      let page = fromPage;
+      for (let k = 0; k < 2; k++) {
+        page++;
+        let r = null;
+        try { r = await readPage(d.chatId, page, histStep, histCreate); } catch (e) { return; }
+        if (currentId !== d.id) return;
+        const list = toUi((r && r.list) || []);
+        const need = list.filter((m) => m && m.role === 'ai' && m.asset && !readDone.has(m.asset));
+        if (need.length) {
+          try { await inBatches(need, WIDE_READ, (m) => api.warmAnswerCopy(m.asset).catch(() => null)); } catch (e) { /* пусто */ }
+        }
+        if (!r || !r.hasMore || !list.length) return;
+      }
+    })().catch(() => {});
   }
 
   /* Кнопка «Загрузить ещё» у начала ленты: старые сообщения подаём только
@@ -2082,11 +2161,11 @@
         /* «Сразу»: сперва строки на экране, потом их содержимое. Показ ни на
            мгновение не ждёт чтения: сообщения проявляются по мере готовности. */
         if (currentId !== d.id) return;
-        await placeOlder(d, older, anchorId);
+        await placeOlder(d, older, anchorId, true);
         if (histHasMore) scheduleOlder(d);
         api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page, показ: 'сразу' });
         fillListWhole(older).then(() => {
-          if (currentId === d.id) storeMsgs(d, messages);
+          if (currentId === d.id) { storeMsgs(d, messages); warmNext(); }
         }).catch(() => {});
       } else {
         /* «Целиком»: сперва дочитываем файлы всех ответов и вложения, и только
@@ -2096,6 +2175,7 @@
         await placeOlder(d, older, anchorId, true);
         if (histHasMore) scheduleOlder(d);
         api.mark('старые:порция на экране', performance.now() - tOlder, { реплик: older.length, страница: page, показ: 'целиком' });
+        warmNext();
       }
     } catch (e) {
       /* Связь подвела — кнопку не убираем: пусть читатель попробует снова.
@@ -6932,6 +7012,8 @@
                             <div class="image-thumbnail" role="button" tabindex="0" title={f.filename || 'Открыть'} on:click={() => openPreview(b.media, b.files, fi, { queryId: m.queryId })} on:keydown={(e) => e.key === 'Enter' && openPreview(b.media, b.files, fi, { queryId: m.queryId })}>
                               {#if badImg[f.doc_id || f.filename || fi]}
                                 <div class="image-thumbnail__img img-fallback">{(shownExtOf(f) || 'файл').toUpperCase().slice(0, 4)}</div>
+                              {:else if !(f.url || f.preview)}
+                                <div class="image-thumbnail__img img-wait" title="Изображение загружается"></div>
                               {:else}
                                 <img class="image-thumbnail__img" src={api.toLocal(f.url || f.preview || '')} alt={f.filename || 'Вложение'} loading="lazy" on:error={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
                               {/if}

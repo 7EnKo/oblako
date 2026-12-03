@@ -721,6 +721,26 @@ async function parseOffThread(raw) {
   });
 }
 
+/* Тихо кладём файл ответа в копию на устройстве, не разбирая его. Нужно
+   для доготовки следующей порции: пока человек читает текущую, файлы
+   следующей уже ложатся на диск — и следующий шаг открывается сразу, а
+   разбор идёт потом, когда ответ и впрямь показывается. */
+export async function warmAnswerCopy(asset) {
+  if (!asset) return false;
+  try {
+    const had = await fromFileCopy(asset);
+    if (had) return true;
+  } catch (e) { /* копии нет — сейчас положим */ }
+  try {
+    const res = await fetch(asset, { credentials: 'same-origin' });
+    if (!res.ok) return false;
+    const raw = await res.text();
+    if (!raw) return false;
+    toFileCopy(asset, raw).catch(() => {});
+    return true;
+  } catch (e) { return false; }
+}
+
 export async function answerParts(asset, fresh) {
   if (!asset) return { text: '', groups: [], payloads: [] };
   const url = asset;
@@ -1271,25 +1291,71 @@ export async function fileDetails(docIds, fresh, opt) {
   return map;
 }
 
-/* Дополняем вложения ссылками и размерами — как это делает сам клиент. */
-export async function enrichFiles(groups) {
+/* Дополняем вложения ссылками и размерами — как это делает сам клиент.
+   opt.fast — сначала только лёгкий вид (подписи и размеры), а тяжёлый вид с
+   картинками доезжает вслед и отдаётся через opt.onLate: текст ответа больше
+   не ждёт файлов. Без этого всё собирается за один проход, как раньше. */
+export async function enrichFiles(groups, opt) {
+  const o = opt || {};
   const out = mergeFiles(groups).map((g) => ({
     media: g.media,
     files: (g.files || []).map((f) => Object.assign({}, f))
   }));
+  /* Собираем показ из того, что уже известно. Картинка-превью могла ещё не
+     прийти — тогда её место в сетке остаётся её же, а не уезжает в список
+     обычных файлов: строки на экране не перескакивают. */
+  const build = (splitMedia) => {
+    const res = [];
+    out.forEach((g) => {
+      if (g.media === 'image' || g.media === 'video' || g.media === 'audio') {
+        if (splitMedia) {
+          /* Ничего не выбрасываем: у чего не нашлось картинки для показа,
+             остаётся отдельной строкой — с видом файла и кнопкой скачивания. */
+          const shown = g.files.filter((f) => !!(f.url || f.preview));
+          const rest = g.files.filter((f) => !(f.url || f.preview));
+          if (shown.length) res.push({ media: g.media, files: shown });
+          if (rest.length) res.push({ media: 'file', files: rest });
+        } else if (g.files.length) {
+          res.push({ media: g.media, files: g.files });
+        }
+      } else res.push(g);
+    });
+    return dedupeGroups(res.filter((g) => g.files.length));
+  };
+  if (o.fast && typeof o.onLate === 'function') {
+    /* Первый, короткий проход: только подписи и размеры, без тяжёлого вида. */
+    let missing = 0;
+    try { missing = await fillDetails(out.map((g) => g.files), false, { lightOnly: true, staleMs: o.staleMs || 0 }); } catch (e) { missing = 1; }
+    const now = build(false);
+    /* Сборка неполной не считается: недостающее доедет следующим проходом. */
+    now.incomplete = false;
+    /* Тяжёлый вид — фоном, после того как короткий показ уже ушёл наверх.
+       Через небольшую задержку: так строки успевают встать на экран, и
+       подстановка картинок их не сдвигает. */
+    setTimeout(() => {
+      (async () => {
+        try {
+          /* Полный вид спрашиваем только у тех файлов, что показываются
+             картинкой или проигрывателем и ещё без превью. У остальных
+             краткого вида достаточно, и повторно их не тревожим. */
+          const late = [];
+          out.forEach((g) => {
+            if (g.media === 'image' || g.media === 'video' || g.media === 'audio') {
+              g.files.forEach((f) => { if (f.doc_id && !f.preview) late.push(f); });
+            }
+          });
+          if (!late.length) return;
+          await fillDetails([late], true, { staleMs: 0 });
+          const full = build(true);
+          full.incomplete = false;
+          try { o.onLate(full); } catch (e) { /* показ уже собран */ }
+        } catch (e) { /* останемся на коротком виде */ }
+      })();
+    }, 0);
+    return now;
+  }
   const missing = await fillDetails(out.map((g) => g.files));
-  /* Ничего не выбрасываем: у чего не нашлось картинки для показа, остаётся
-     в ответе отдельной строкой — с видом файла и кнопкой скачивания. */
-  const res = [];
-  out.forEach((g) => {
-    if (g.media === 'image' || g.media === 'video' || g.media === 'audio') {
-      const shown = g.files.filter((f) => !!(f.url || f.preview));
-      const rest = g.files.filter((f) => !(f.url || f.preview));
-      if (shown.length) res.push({ media: g.media, files: shown });
-      if (rest.length) res.push({ media: 'file', files: rest });
-    } else res.push(g);
-  });
-  const blocks = dedupeGroups(res.filter((g) => g.files.length));
+  const blocks = build(true);
   /* Если сведения о части файлов не пришли, помечаем сборку неполной:
      такую не запоминаем и при следующем открытии собираем заново. */
   blocks.incomplete = missing > 0;
@@ -1309,6 +1375,10 @@ function isPlainFile(f) {
 async function fillDetails(lists, force, opt) {
   const need = [];
   const media = new Set();
+  /* lightOnly — просим только краткий вид у всех файлов сразу: он весит
+     считаные килобайты и отвечает за полторы секунды. Так подписи и размеры
+     показываются не дожидаясь картинок. */
+  const lightOnly = !!(opt && opt.lightOnly);
   lists.forEach((fs) => (fs || []).forEach((f) => {
     if (!f.doc_id) return;
     if (force || !f.preview || f.size == null || f.pages == null) {
@@ -1317,7 +1387,7 @@ async function fillDetails(lists, force, opt) {
          картинки, ни проигрывателя. Полный вид тянет за собой содержимое
          файла: на вашей вложенной сборке он весит 636 КБ и отвечает до
          двенадцати секунд, а краткий — 4 КБ и полторы секунды. */
-      if (!isPlainFile(f)) media.add(f.doc_id);
+      if (!lightOnly && !isPlainFile(f)) media.add(f.doc_id);
     }
   }));
   if (!need.length) return 0;

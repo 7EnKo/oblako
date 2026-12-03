@@ -315,6 +315,10 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .image-thumbnail__img{display:block;width:100%;height:100%;object-fit:cover}
 .image-thumbnail__img.img-fallback{display:flex;align-items:center;justify-content:center;
               font-size:13px;color:var(--text-3);letter-spacing:.5px}
+/* картинка ещё едет из хранилища: место уже её, показываем тихую заглушку */
+.image-thumbnail__img.img-wait{position:relative;background-image:linear-gradient(100deg,var(--panel-3) 30%,var(--panel-2) 50%,var(--panel-3) 70%);
+              background-size:220% 100%;animation:imgWait 1.6s linear infinite}
+@keyframes imgWait{from{background-position:130% 0}to{background-position:-30% 0}}
 .image-thumbnail:hover{border-color:var(--line-2)}
 .image-thumbnail .badge{position:absolute;left:12px;top:12px;font-size:10.5px;padding:1px 6px;border-radius:6px;
               background:rgba(10,13,18,.78);border:1px solid var(--line);color:var(--text-2)}
