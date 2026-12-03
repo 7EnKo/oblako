@@ -11,6 +11,7 @@
     quickDocText, renderPlain } from '../lib/docview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
+  import JSZip from 'jszip';
   import { createVirtualizer } from '@tanstack/svelte-virtual';
 
   export let demo = false;
@@ -4023,12 +4024,60 @@
       url: '', preview: '', mine: true
     };
   }
+  /* Сколько файлов служба принимает к одному вопросу. Если выбрано больше,
+     собираем всё в один архив: он уходит как единственное вложение, и
+     служба его принимает. */
+  const UP_MANY = 10;
+
+  /* Собрать несколько файлов в один архив. Одинаковые имена разводим, иначе
+     часть повторов внутри архива затрёт друг друга. */
+  async function zipFiles(list) {
+    const raw = list.reduce((n, f) => n + ((f && f.size) || 0), 0);
+    /* Уже сжатое (картинки, видео) сжимать бессмысленно, а большие наборы
+       через сжатие прогоняются долго — таким ставим «как есть». */
+    const compress = raw <= 50 * 1024 * 1024;
+    const zip = new JSZip();
+    const used = Object.create(null);
+    list.forEach((f) => {
+      let n = String((f && f.name) || 'файл');
+      if (used[n]) {
+        const d = n.lastIndexOf('.');
+        const base = d > 0 ? n.slice(0, d) : n;
+        const ext = d > 0 ? n.slice(d) : '';
+        let i = 2;
+        while (used[base + ' (' + i + ')' + ext]) i++;
+        n = base + ' (' + i + ')' + ext;
+      }
+      used[n] = 1;
+      zip.file(n, f);
+    });
+    upPct = 0;
+    const blob = await zip.generateAsync(
+      compress ? { type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } }
+               : { type: 'blob', compression: 'STORE' },
+      (m) => { upPct = Math.max(1, Math.min(95, Math.round((m && m.percent) || 0))); }
+    );
+    const dt = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    const stamp = p(dt.getDate()) + '.' + p(dt.getMonth() + 1) + '_' + p(dt.getHours()) + '-' + p(dt.getMinutes());
+    return new File([blob], 'подборка ' + stamp + '.zip', { type: 'application/zip' });
+  }
+
   async function upLocal(files) {
     if (upBusy) return;
-    const list = (files || []).filter((f) => f && f.name).slice(0, 5);
+    let list = (files || []).filter((f) => f && f.name);
     if (!list.length) return;
     upErr = ''; upBusy = true; upPct = 0; upVerify = false;
     try {
+      if (list.length > UP_MANY) {
+        upName = 'сборка архива';
+        say('Файлов было ' + list.length + ' — служба принимает к вопросу до ' + UP_MANY + ' файлов, собираю всё в один архив…', true);
+        const zip = await zipFiles(list);
+        say('Файлов было ' + list.length + ' — свернул в один архив (' + sizeText(zip.size) + '), отправляю как один файл.');
+        list = [zip];
+      } else {
+        list = list.slice(0, UP_MANY);
+      }
       for (let f of list) {
         if (/\.(mhtml|mht)$/i.test(String(f.name || ''))) {
           try {
