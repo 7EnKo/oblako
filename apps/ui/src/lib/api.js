@@ -263,9 +263,10 @@ async function resultPath(folder, baseName, target, fsId) {
     : (folder + '/' + baseName + '.' + target);
 }
 
-/* Готовый файл отдаём браузеру: сохраняем под понятным именем — так его видно
-   и без папки облака. */
-export function saveBytes(bytes, name) {
+/* Готовый файл отдаём браузеру: читаем его из облака и сохраняем под понятным
+   именем — так его видно и без папки облака. */
+export async function saveCloud(path, name) {
+  const bytes = await fetchCloudBytes(path);
   const href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
   const a = document.createElement('a');
   a.href = href;
@@ -274,48 +275,6 @@ export function saveBytes(bytes, name) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(href), 5000);
-}
-
-export async function saveCloud(path, name) {
-  saveBytes(await fetchCloudBytes(path), name);
-}
-
-/* ---------- преобразование документов у нас на сервере ----------
-   Исходник берётся из облака (по его пути) или прямо из присланных байтов,
-   готовый файл приходит сразу одним ответом. Служба облака в этой дороге не
-   участвует, поэтому её отказы приёму файлов делу больше не мешают. */
-const SERVER_ROUTES = ['word2pdf', 'pdf2docx', 'excel2pdf', 'ppt2pdf'];
-
-export function serverRoute(cnvType) {
-  return SERVER_ROUTES.indexOf(String(cnvType || '')) >= 0;
-}
-
-export async function convertOnServer(o) {
-  const stage = o.onStage || (() => {});
-  const target = String(o.cnvType || '').replace(/^.*?2/, '') || 'pdf';
-  const baseName = String(o.filename || 'документ').replace(/\.[^./]*$/, '') || 'документ';
-  const form = new FormData();
-  form.append('target', target);
-  form.append('name', baseName);
-  if (o.path) {
-    stage('download');
-    form.append('path', String(o.path));
-  } else {
-    stage('send');
-    const src = toBytes(o.bytes);
-    if (!src || !src.byteLength) throw new Error('Пустой файл преобразовать нельзя');
-    form.append('file', new Blob([src]), String(o.filename || ('файл.' + (o.ext || ''))));
-  }
-  stage('convert');
-  const res = await fetch('/tbconv/convert', { method: 'POST', credentials: 'same-origin', body: form });
-  if (!res.ok) {
-    let said = '';
-    try { const j = await res.json(); said = (j && j.err) || ''; } catch (e) { said = ''; }
-    throw new Error(said || 'Преобразовать не удалось — попробуйте ещё раз');
-  }
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (!bytes.byteLength) throw new Error('Преобразовать не удалось — попробуйте ещё раз');
-  return { filename: res.headers.get('X-Result-Name') || (baseName + '.' + target), bytes: bytes };
 }
 
 /* Файл уходит во временное хранилище службы: место спрашиваем заново на

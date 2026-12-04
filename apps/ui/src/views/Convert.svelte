@@ -114,7 +114,6 @@
 
   const BUSY = {
     download: 'Забираем файл из облака…',
-    send: 'Передаём файл на преобразование…',
     upload: 'Передаём на преобразование…',
     convert: 'Преобразуем…'
   };
@@ -125,32 +124,23 @@
     const busy = (stage) => {
       stByKey = Object.assign({}, stByKey, { [key]: { busy: BUSY[stage] || 'Преобразуем…' } });
     };
-    busy(src.type === 'cloud' ? 'download' : 'send');
+    busy(src.type === 'cloud' ? 'download' : 'upload');
     try {
       const opts = src.type === 'cloud'
         ? { path: src.path, size: src.size, ext: src.ext, filename: src.name, cnvType: key }
         : { bytes: src.bytes, ext: src.ext, filename: src.name, cnvType: key };
       opts.onStage = busy;
-      if (api.serverRoute(key)) {
-        /* Направления с получением PDF считает наш сервер: сразу, без ожидания
-           и без отказов облачной службы приёму файлов. */
-        const res = await api.convertOnServer(opts);
-        stByKey = Object.assign({}, stByKey, { [key]: { note: 'Готово: файл преобразован — жмите «Скачать готовый файл».', out: res.filename, bytes: res.bytes } });
-      } else {
-        /* Обратные направления — из PDF в Word, Excel, слайды — пока считает
-           служба облака; готовый файл она кладёт в папку преобразований. */
-        const res = await api.convertDocument(opts);
-        stByKey = Object.assign({}, stByKey, { [key]: { note: 'Готово: файл сохранён в облаке, папка «Format Conversion».', out: res.filename, path: res.path } });
-      }
+      const res = await api.convertDocument(opts);
+      stByKey = Object.assign({}, stByKey, { [key]: { note: 'Готово: файл сохранён в облаке, папка «Format Conversion».', out: res.filename, path: res.path } });
     } catch (e) {
       stByKey = Object.assign({}, stByKey, { [key]: { note: (e && e.message) || 'Преобразовать не удалось.' } });
     }
   }
 
-  function save(key, st) {
+  async function save(key, st) {
+    if (!st.path) return;
     try {
-      if (st.bytes && st.bytes.byteLength) { api.saveBytes(st.bytes, st.out || 'документ'); return; }
-      if (st.path) { api.saveCloud(st.path, st.out || 'документ'); }
+      await api.saveCloud(st.path, st.out || 'документ');
     } catch (e) {
       stByKey = Object.assign({}, stByKey, { [key]: Object.assign({}, st, { note: (e && e.message) || 'Не удалось сохранить готовый файл.' }) });
     }
@@ -203,7 +193,7 @@
       {#if st.note}
         <div class="cp-note">
           <span>{st.note}</span>
-          {#if st.path || st.bytes}<button class="chip small" on:click={() => save(d.key, st)}>Скачать готовый файл</button>{/if}
+          {#if st.path}<button class="chip small" on:click={() => save(d.key, st)}>Скачать готовый файл</button>{/if}
         </div>
       {/if}
     </div>
