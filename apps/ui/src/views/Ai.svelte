@@ -5,10 +5,16 @@
   import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups, mergeFiles, withoutCopies, originalsOf, splitAttachments } from '../lib/aiAttach.js';
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
-  import { esc, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
+  import { esc, docKind, isCodeName, codeLang, renderCodeFile, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     parseDocxOffThread, mountDocImages, releaseDocImages,
     quickDocText, renderPlain } from '../lib/docview.js';
+  import ZipList from '../lib/ZipList.svelte';
+  /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
+  import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
+    previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
+    isMhtmlText, mhtmlToHtml, mhtmlNote, entryTextNow } from '../lib/preview.js';
+  import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
   import JSZip from 'jszip';
@@ -4580,6 +4586,7 @@
   let pvSnap = false;   // снимок веб-страницы, у которого не хватает частей
   let pvMhtml = false;  // снимок одним файлом (mhtml), развёрнутый в страницу
   let pvNote = '';      // пояснение, если посмотреть нельзя
+  let pvArc = null;     // разбор архива: из него дочитываем запись по требованию
 
   /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
      окне — часть самого приложения, и переход по сноске или оглавлению
@@ -4630,21 +4637,17 @@
   let pvMore = null;    // место, с которого продолжить большой текст
   let pvPart = false;
   let pvSize = 0;      /* сколько всего в файле — чтобы показать, что уже прогружено */
+  let pvPlain = false; /* код без подсветки — переключатель тот же, что и в облаке */
   let pvBody = null;   /* окно просмотра: помним его прокрутку при догрузке */
   /* Ширина боковой панели просмотра. Ноль — ширина по оформлению; свою ширину
      человек задаёт, потянув за левый край панели, и она запоминается. */
   let pvWidth = 0;
   let pvPanelEl = null;
   let pvGrip = null;
-  const PV_W_KEY = 'tb.ai.pvWidth';
+  /* Ширина панели: правила общие с облаком (см. src/lib/pvpanel.js). */
   const PV_W_MIN = 300;
-  function pvMaxWidth() {
-    const vw = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1200;
-    return Math.max(PV_W_MIN + 60, vw - 90);
-  }
-  $: pvWidthStyle = pvWidth ? ('width:' + Math.round(pvWidth) + 'px') : '';
-  try { const saved = Number(localStorage.getItem(PV_W_KEY) || 0); if (saved >= PV_W_MIN) pvWidth = saved; } catch (e) { /* необязательно */ }
-  function pvSaveWidth() { try { localStorage.setItem(PV_W_KEY, String(Math.round(pvWidth))); } catch (e) { /* необязательно */ } }
+  $: pvWidthStyleNow = pvWidthStyle(pvWidth);
+  pvWidth = pvSavedWidth();
   /* Потянули за левый край панели: новую ширину считаем по месту указателя. */
   function pvGripDown(e) {
     if (e.button !== undefined && e.button !== 0) return;
@@ -4655,11 +4658,10 @@
   }
   function pvGripMove(e) {
     if (!pvGrip) return;
-    const w = pvGrip.startW + (pvGrip.x - e.clientX);
-    pvWidth = Math.min(pvMaxWidth(), Math.max(PV_W_MIN, w));
+    pvWidth = pvClampWidth(pvGrip.startW + (pvGrip.x - e.clientX));
   }
-  function pvGripUp() { if (pvGrip) { pvGrip = null; pvSaveWidth(); } }
-  function pvGripReset() { pvWidth = 0; try { localStorage.removeItem(PV_W_KEY); } catch (e) { /* необязательно */ } }
+  function pvGripUp() { if (pvGrip) { pvGrip = null; if (pvWidth) pvSaveWidth(pvWidth); } }
+  function pvGripReset() { pvWidth = 0; pvForgetWidth(); }
   let pvTop = 0;       /* место чтения, которое держим сами */
   let pvKeep = 0;      /* присмотр за местом: пока вид перестраивается */
   let pvUser = 0;      /* человек сам крутит — тогда не вмешиваемся */
@@ -4668,8 +4670,6 @@
   /* Номера беседы и вопроса того файла, который открыт: по ним служба отдаёт
      адрес и для вложений из переписки — иначе для них просмотра не было. */
   let pvCtx = { chatId: '', queryId: '' };
-
-  const TEXT_EXT = ['txt', 'md', 'markdown', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'py', 'css', 'scss', 'less', 'html', 'htm', 'json', 'csv', 'xml', 'yml', 'yaml', 'ini', 'cfg', 'conf', 'log', 'sh', 'bash', 'bat', 'sql', 'svelte', 'vue', 'java', 'c', 'h', 'cpp', 'go', 'rs', 'php', 'rb', 'toml', 'patch', 'diff', 'srt', 'vtt'];
 
   function canPreview(f) {
     return !!(f && (f.preview || f.url || api.docIdOf(f)));
@@ -4720,8 +4720,15 @@
 
   function docNameFor(f) {
     const base = String(nameOfFile(f) || '');
-    if (pageByName(f)) return base.replace(/\.[A-Za-z0-9]{1,8}$/, '') + '.html';
-    if (/\.([A-Za-z0-9]{1,8})$/.test(base)) return base;
+    const cut = base.replace(/\.[A-Za-z0-9]{1,8}$/, '');
+    if (pageByName(f)) return cut + '.html';
+    const tail = (/\.([A-Za-z0-9]{1,8})$/.exec(base) || [])[1] || '';
+    /* Служба называет вид файла точнее имени: у сценария в имени остаётся
+       «….user», а вид — js. Верим службе, иначе код показывался бы простым
+       текстом — без подсветки, без надписи языка и без переключателя. */
+    const served = servedKind(f);
+    if (served && served !== tail && previewMode('имя.' + served) !== 'other') return cut + '.' + served;
+    if (tail) return base;
     const e = String(extOf(f) || '').replace(/[^A-Za-z0-9]/g, '');
     return e ? base + '.' + e : base;
   }
@@ -4765,6 +4772,7 @@
     const cur = list[i] || {};
     const show = previewKind(cur, kind);
     pvText = ''; pvNote = ''; pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
+    pvArc = null;
     pvPage = 0;
     pv = null;
     pv = { kind: show, base: kind, items: list, index: i, cur: cur, link: '', busy: true, failed: false, viaHelper: false, stage: 0 };
@@ -4816,38 +4824,27 @@
      службы как есть. Так видно сам документ, а не только его текст. */
   /* Веб-страницу (html/htm/xhtml) показываем отдельно от простого текста: её
      открываем как страницу, а исходный код оставляем по кнопке. */
-  const HTML_NAMES = ['html', 'htm', 'xhtml', 'mhtml', 'mht'];
-  function isHtmlName(name) {
-    const nm = String(name || '').toLowerCase();
-    const dot = nm.lastIndexOf('.');
-    if (dot < 0) return false;
-    const e = nm.slice(dot + 1).split('?')[0].split('#')[0];
-    return HTML_NAMES.indexOf(e) >= 0;
-  }
-  /* Снимок одним файлом (mhtml) узнаём и по имени, и по содержимому: он
-     собран как письмо, внутри — сама страница и её составные части. */
-  function isMhtmlText(text, name) {
-    const nm = String(name || '').toLowerCase();
-    const e = nm.slice(nm.lastIndexOf('.') + 1).split('?')[0].split('#')[0];
-    if (e === 'mhtml' || e === 'mht') return true;
-    return /multipart\/related/i.test(String(text || '').slice(0, 4000));
-  }
-  /* Пояснение к странице, сохранённой одним файлом: развернули — говорим об
-     этом; составные части не дошли — так и пишем, показывая исходный текст. */
+  /* Правило о том, что считать страницей, лежит в общем разборе — то же самое,
+     по которому решает и предпросмотр в облаке. */
+  function isHtmlName(name) { return isPageName(name); }
+  /* Пояснение к странице, сохранённой одним файлом (mhtml). Слова те же,
+     что и в облаке: пояснение живёт в общем разборе. */
   function htmlNote() {
-    if (pvSnap) return 'Это снимок веб-страницы, сохранённый одним файлом: его составные части в файл не попали, поэтому страница не рисуется — показываю исходный текст.';
-    if (pvMhtml) return 'Это снимок веб-страницы, сохранённый одним файлом (mhtml): развернул его и вшил картинки и стили внутрь — страница показана как есть.';
+    if (pvSnap) return mhtmlNote(false);
+    if (pvMhtml) return mhtmlNote(true);
     return '';
   }
   function formText(fname, text) {
     const mode = docKind(fname);
     pvMode = mode;
     pvFull = false;
+    pvPlain = false;
     pvSnap = false;
     pvMhtml = false;
     /* Своя разметка — у разметки (md), страница — у веб-страницы (html);
        Word собирается отдельно. Всё остальное показываем простым текстом. */
     if (mode === 'md') pvHtml = renderMarkdown(text);
+    else if (isCodeName(fname)) { pvMode = 'code'; pvHtml = renderCodeFile(text, fname); }
     else if (isHtmlName(fname)) {
       pvMode = 'html'; pvHtml = String(text == null ? '' : text);
       /* Снимок веб-страницы, сохранённый одним файлом (mhtml): разворачиваем
@@ -4856,9 +4853,9 @@
          исходный текст и говорим об этом прямо. Скрипты самой страницы при
          показе выполняются — рамка изолированная. */
       if (isMhtmlText(pvHtml, fname)) {
-        const page = mhtmlToHtml(pvHtml, '');
-        if (page && !/cid:/i.test(page)) { pvHtml = page; pvMhtml = true; return; }
-        pvFull = true; pvSnap = true; return;
+        const got = mhtmlToHtml(pvHtml, '');
+        if (got.html && !/cid:/i.test(got.html)) { pvHtml = got.html; pvMhtml = true; return; }
+        pvFull = true; pvSnap = true; pvNote = htmlNote(); return;
       }
       if (/cid:|multipart\/related/i.test(pvHtml)) { pvFull = true; pvSnap = true; }
     } else pvHtml = '';
@@ -5131,13 +5128,6 @@
      иначе его покажет обычный путь (архив, разбор помощника, простой текст).
      Готовые байты (pre) передаём, когда сам файл пришёл в сведениях о нём, —
      тогда ни ссылка, ни скачивание не нужны. */
-  /* Документ Word — это упаковка с байтовой подписью: по ней и узнаём его,
-     даже если имя файла ничего о нём не сказало. */
-  function looksDocx(buf) {
-    const head = new Uint8Array((buf || new ArrayBuffer(0)).slice(0, 4));
-    return head.length > 2 && head[0] === 0x50 && head[1] === 0x4b;
-  }
-
   async function readDocForm(fname, raw, token, entry, pre) {
     let mode = docKind(entry || fname);
     let buf = pre || null;
@@ -5155,10 +5145,10 @@
     }
     if (pv !== token) return true;
     /* Имя могло и не сказать, что это документ Word, — смотрим на сам файл. */
-    if (mode !== 'docx' && looksDocx(buf)) mode = 'docx';
+    if (mode !== 'docx' && looksLikePackage(buf)) mode = 'docx';
     /* За документ Word служба иногда отдаёт совсем не то (свой пересказ или
        снимок) — тогда его покажет обычный путь. */
-    if (mode === 'docx' && !looksDocx(buf)) return !raw;
+    if (mode === 'docx' && !looksLikePackage(buf)) return !raw;
     api.tlog('показ документа:', fname, '| байт:', buf.byteLength, '| вид:', mode,
       '| откуда:', pre ? 'сведения о файле' : 'адрес файла');
     if (mode === 'docx') {
@@ -5368,10 +5358,31 @@
         : 'Содержимое посмотреть не вышло — файл можно скачать.';
     }
     else if (data.kind === 'zip') {
-      pvEntries = data.entries || [];
-      pvUnpack = data.unpacked || 0;
-      pvPart = !!data.partial;
-      pvNote = pvEntries.length ? '' : 'Архив пуст.';
+      /* Перечень архива собираем тем же общим разбором, что и в облаке:
+         тогда и список записей, и размеры, и открытие записи совпадают до
+         мелочи. Ответ помощника остаётся запасным путём — им пользуемся,
+         если файл не удалось взять целиком (так бывает у очень крупных
+         выгрузок, которые служба браузеру не отдаёт). */
+      let mine = null;
+      try {
+        if (isPackageName(fname)) {
+          const rr = await fetch(api.blobUrl(raw, fname, '', false), { credentials: 'same-origin' });
+          if (rr.ok) {
+            const got = await rr.arrayBuffer();
+            if (looksArchive(got)) mine = await readArchive(got);
+          }
+        }
+      } catch (e) { mine = null; }
+      if (pv !== token) return;
+      if (mine && mine.entries.length) {
+        pvEntries = mine.entries; pvUnpack = mine.unpacked; pvPart = mine.partial; pvArc = mine;
+        pvNote = mine.whole ? '' : 'Часть архива не дошла — часть записей может не читаться.';
+      } else {
+        pvEntries = data.entries || [];
+        pvUnpack = data.unpacked || 0;
+        pvPart = !!data.partial;
+        pvNote = pvEntries.length ? '' : 'Архив пуст.';
+      }
     } else if (data.kind === 'image' || data.kind === 'video' || data.kind === 'audio' || data.kind === 'pdf') {
       /* Помощник узнал по содержимому, что это за файл: показываем его целиком —
          картинку, запись или документ, как и положено. */
@@ -5384,20 +5395,39 @@
       pvSize = Number(data.size) || 0;
       /* Если текст пришёл от помощника, размечаем его тем же правилом:
          так разметка и код выглядят одинаково на любом пути. */
-      if (pvText && (docKind(fname) !== 'text' || isHtmlName(fname))) formText(fname, pvText); else { pvHtml = ''; pvMode = ''; pvSnap = false; pvMhtml = false; }
+      if (pvText && (docKind(fname) !== 'text' || isHtmlName(fname) || isCodeName(fname))) formText(fname, pvText); else { pvHtml = ''; pvMode = ''; pvSnap = false; pvMhtml = false; }
       if (pvMore && pvHtml) { pvMore = null; }      /* разметить можно только целый текст */
       pvNote = pvText ? htmlNote() : 'Пустой файл.';
       /* Документ Word так показывать не годится: если он дошёл только текстом,
          оформление потеряно — говорим об этом прямо. */
       if (pvText && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
     } else {
+      /* Архив разбираем тем же общим разбором, что и в облаке: и перечень
+         записей, и показ записи выглядят и работают одинаково. */
+      if (isPackageName(fname)) {
+        try {
+          const r = await fetch(api.blobUrl(raw, fname, '', false), { credentials: 'same-origin' });
+          if (r.ok) {
+            const got = await r.arrayBuffer();
+            if (pv !== token) return;
+            const z = looksArchive(got) ? await readArchive(got) : null;
+            if (pv !== token) return;
+            if (z && z.entries.length) {
+              pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial; pvArc = z;
+              pvNote = z.whole ? '' : 'Часть архива не дошла — часть записей может не читаться.';
+              pv = Object.assign({}, pv, { busy: false });
+              return;
+            }
+          }
+        } catch (e) { /* ниже обычный путь */ }
+      }
       /* Помощник не разобрал — читаем сами: так открываются тексты, код,
          таблицы и настройки, которые присылают в беседу. */
       const text = await localText(cands.length ? cands : [raw], fname);
       if (pv !== token) return;
       if (text !== null) {
         pvText = text;
-        if (docKind(fname) !== 'text' || isHtmlName(fname)) formText(fname, text); else { pvSnap = false; pvMhtml = false; }
+        if (docKind(fname) !== 'text' || isHtmlName(fname) || isCodeName(fname)) formText(fname, text); else { pvSnap = false; pvMhtml = false; }
         pvNote = text ? htmlNote() : 'Пустой файл.';
         if (text && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
       }
@@ -5484,29 +5514,49 @@
 
   async function openEntry(name) {
     if (!pv) return;
-    const f = pv.cur || pv.items[pv.index];
     const entry = (pvEntries.filter((x) => x.name === name)[0]) || {};
-    pvTab = name;
-    if (!entry.text) { pvText = ''; pvHtml = ''; pvMode = ''; return; }
     const token = pv;
-    pvText = 'Открываем…';
-    const raw = await pvUrl(f);
-    if (!raw || pv !== token) return;
-    try {
-      /* Разметку и код внутри архива показываем так же, как отдельный файл:
-         читаем саму запись и размечаем её здесь же. */
-      if (await readDocForm(name, raw, token, name)) return;
-      if (pv !== token) return;
-      const res = await fetch(api.pieceUrl(raw, nameOfFile(f), name), { credentials: 'same-origin' });
-      const data = await res.json();
-      if (pv !== token) return;
-      pvText = (data && data.text) || 'Эту запись не покажем — её можно скачать.';
-      if (data && data.text && (docKind(name) !== 'text' || isHtmlName(name))) formText(name, pvText); else { pvHtml = ''; pvMode = ''; }
-    } catch (e) {
-      if (pv === token) pvText = 'Запись не открылась.';
+    pvTab = name;
+    /* Запись показываем тем же общим правилом, что и в облаке: разметку —
+       разметкой, код — с подсветкой, страницу — страницей, остальное —
+       простым текстом. Мелкие записи прочитаны при разборе архива, а крупные
+       и те, на которые не хватило общего запаса, дочитываем из самого архива
+       (тем же кодом, что и в облаке) — раньше на этом месте был пустой экран. */
+    let text = entry.text || '';
+    if (!text) {
+      pvText = ''; pvHtml = ''; pvMode = '';
+      pvNote = 'Читаем запись…';
+      pv = Object.assign({}, pv);
+      text = await entryTextNow(pvArc, entry, name);
+      if (token !== pv) return;
     }
+    if (!text || entryMode(name) === 'other') {
+      pvText = ''; pvHtml = ''; pvMode = ''; pvNote = '';
+      pvNote = text ? 'Внутри записи не текст — её можно скачать кнопкой напротив.'
+        : 'Запись не прочиталась — её можно скачать кнопкой напротив.';
+      pv = Object.assign({}, pv);
+      return;
+    }
+    const m = entryMode(name);
+    pvText = text;
+    pvNote = '';
+    if (m === 'page') {
+      pvMode = 'html'; pvFull = false; pvSnap = false; pvMhtml = false;
+      pvHtml = text;
+      /* Снимок веб-страницы (mhtml) внутри архива разворачиваем так же, как
+         отдельный файл: иначе на экране была бы служебная обёртка письма. */
+      if (isMhtmlText(text, name)) {
+        const got = mhtmlToHtml(text, '');
+        if (got.html && !/cid:/i.test(got.html)) { pvHtml = got.html; pvMhtml = true; return; }
+        pvFull = true; pvSnap = true; pvNote = htmlNote(); return;
+      }
+      return;
+    }
+    pvMode = m === 'md' ? 'md' : (m === 'code' ? 'code' : '');
+    pvFull = false;
+    pvSnap = false;
+    pvHtml = renderEntryHtml(text, name);
   }
-
   function pvStep(d) {
     if (!pv || pv.items.length < 2) return;
     let i = pv.index;
@@ -5538,6 +5588,17 @@
     if (!pv) return '';
     return nameOfFile(pv.cur || pv.items[pv.index]);
   }
+
+  /* Надписи в шапке панели — те же, что и в предпросмотре облака: язык файла
+     с подсветкой и его размер. */
+  function pvLang() {
+    if (pvMode !== 'code') return '';
+    const f = pv && (pv.cur || pv.items[pv.index]);
+    /* Язык берём по имени с видом от службы: в самом имени расширения
+       может и не остаться. */
+    return codeLang(f ? docNameFor(f) : pvName());
+  }
+  function pvFileSize() { const f = pv && (pv.cur || pv.items[pv.index]); return (f && f.size) || pvSize || 0; }
 
   /* Скачиваем через помощника: он отдаёт файл с правильным именем,
      включая расширение. */
@@ -5616,231 +5677,15 @@
     });
   }
 
-  /* --- mhtml: служебная обёртка письма, внутри — настоящая страница --- */
-  function bytesToText(bytes, cs) {
-    try { return new TextDecoder(cs || 'utf-8').decode(bytes); } catch (e) {}
-    try { return new TextDecoder('utf-8').decode(bytes); } catch (e) { return ''; }
-  }
-
-  function binToBytes(bin) {
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 0xff;
-    return out;
-  }
-
-  function qpText(s, cs) {
-    const src = String(s || '').replace(/=\r?\n/g, '');
-    const bytes = [];
-    for (let i = 0; i < src.length; i++) {
-      const ch = src.charAt(i);
-      if (ch === '=' && /^[0-9A-Fa-f]{2}$/.test(src.substr(i + 1, 2))) {
-        bytes.push(parseInt(src.substr(i + 1, 2), 16));
-        i += 2;
-      } else if (ch.charCodeAt(0) > 0xff) {
-        const u8 = unescape(encodeURIComponent(ch));
-        for (let k = 0; k < u8.length; k++) bytes.push(u8.charCodeAt(k) & 0xff);
-      } else {
-        bytes.push(ch.charCodeAt(0) & 0xff);
-      }
-    }
-    return bytesToText(new Uint8Array(bytes), cs);
-  }
-
   let mhtmlLastInline = 0;
-
-  /* Часть письма превращаем в ссылку «data:». */
-  function mhtmlDataUri(p) {
-    if (!p) return '';
-    if (p.uri) return p.uri;
-    try {
-      const raw = p.b64 ? p.data : binToBytes(unescape(encodeURIComponent(p.text || '')));
-      let bin = '';
-      for (let i = 0; i < raw.length; i++) bin += String.fromCharCode(raw[i]);
-      p.uri = 'data:' + (p.ct || 'application/octet-stream') + ';base64,' + btoa(bin);
-    } catch (e) { p.uri = ''; }
-    return p.uri;
-  }
-
-  function mhtmlText(p, cs) {
-    if (!p) return '';
-    if (p.text != null) return p.text;
-    try { return bytesToText(p.data, cs || p.cs || 'utf-8'); } catch (e) { return ''; }
-  }
-
-  /* Приводим адрес к сравнимому виду: без домена, хвоста и лишних слэшей. */
-  function mhtmlNorm(u) {
-    let s = String(u == null ? '' : u).trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/');
-    try { s = decodeURI(s); } catch (e) {}
-    try { s = decodeURIComponent(s); } catch (e) {}
-    s = s.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '');
-    s = s.replace(/[?#][\s\S]*$/, '');
-    s = s.replace(/^\.\//, '').replace(/\/{2,}/g, '/').replace(/^\/+/, '');
-    return s.toLowerCase();
-  }
-
-  /* Распаковываем mhtml в одну страницу и делаем её самостоятельной:
-     картинки и стили вшиваем внутрь по адресам, записанным в письме. */
-  function mhtmlToHtml(text, fallbackCs) {
-    const bm = /boundary\s*=\s*"?([^";\r\n]+)"?/i.exec(String(text || '').slice(0, 8000));
-    if (!bm) return '';
-    const chunks = String(text).split('--' + bm[1]);
-    let page = '';
-    let pageLoc = '';
-    const byFull = {};
-    const byBase = {};
-    const byCid = {};
-    for (const part of chunks) {
-      const he = part.search(/\r?\n\r?\n/);
-      if (he < 0) continue;
-      const head = part.slice(0, he);
-      /* Хвост части — строка границы письма. Отрезаем только её в самом конце:
-         внутри части такая строка может быть обычным содержимым — например,
-         строка оформления, начинающаяся с двух минусов. Прежде отсечка шла по
-         первому такому месту, и всё, что было дальше, пропадало: в готовой
-         странице не хватало большей части оформления. */
-      const body = part.slice(he).replace(/^\r?\n\r?\n/, '')
-        .replace(new RegExp('\\r?\\n--' + String(bm[1]).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(--)?[ \\t]*\\r?\\n?[\\s\\S]*$'), '');
-      const ct = ((/content-type\s*:\s*([^;\r\n]+)/i.exec(head) || [])[1] || '').trim().toLowerCase();
-      const cte = ((/content-transfer-encoding\s*:\s*([^\r\n;]+)/i.exec(head) || [])[1] || '').trim().toLowerCase();
-      const cs = ((/charset\s*=\s*"?([^";\r\n]+)"?/i.exec(head) || [])[1] || '').trim() || fallbackCs || 'utf-8';
-      const cid = ((/content-id\s*:\s*<([^>]+)>/i.exec(head) || [])[1] || '').trim();
-      const loc = ((/content-location\s*:\s*([^\r\n]+)/i.exec(head) || [])[1] || '').trim();
-      let textPart = '';
-      let item = null;
-      if (/base64/.test(cte)) {
-        let bin = '';
-        try { bin = atob(body.replace(/[^A-Za-z0-9+/=]/g, '')); } catch (e) { bin = ''; }
-        const bytes = binToBytes(bin);
-        textPart = bytesToText(bytes, cs);
-        item = { ct: ct || 'application/octet-stream', data: bytes, b64: true, cs: cs };
-      } else if (/quoted-printable/.test(cte)) {
-        textPart = qpText(body, cs);
-        item = { ct: ct || 'text/plain', text: textPart, b64: false, cs: cs };
-      } else {
-        try { textPart = decodeURIComponent(escape(body)); } catch (e) { textPart = body; }
-        item = { ct: ct || 'text/plain', text: textPart, b64: false, cs: cs };
-      }
-      if (/^text\/html/.test(ct)) {
-        if (!page) { page = textPart; pageLoc = loc; }
-        continue;
-      }
-      if (cid) byCid[cid] = item;
-      if (loc) {
-        const key = mhtmlNorm(loc);
-        if (key && !byFull[key]) byFull[key] = item;
-        const base = key.split('/').pop();
-        if (base) {
-          if (byBase[base] === undefined) byBase[base] = item;
-          else if (byBase[base] !== item) byBase[base] = null;
-        }
-      }
-    }
-    if (!page) return '';
-    const pageDir = mhtmlNorm(String(pageLoc).replace(/[^/]*$/, ''));
-
-    const lookup = (ref, baseLoc) => {
-      const r = String(ref == null ? '' : ref).trim();
-      if (!r || /^data:/i.test(r) || /^cid:/i.test(r) || /^#/.test(r) || /^mailto:/i.test(r) || /^javascript:/i.test(r)) return null;
-      const own = baseLoc === undefined ? String(pageLoc) : String(baseLoc || '');
-      const cands = [];
-      const push = (x) => { if (x && cands.indexOf(x) < 0) cands.push(x); };
-      const n = mhtmlNorm(r);
-      push(n);
-      const dir = mhtmlNorm(own.replace(/[^/]*$/, ''));
-      if (dir) push(mhtmlNorm(dir + '/' + n));
-      if (pageDir) push(mhtmlNorm(pageDir + '/' + n));
-      for (let i = 0; i < cands.length; i++) { if (byFull[cands[i]]) return byFull[cands[i]]; }
-      const nb = n.split('/').pop();
-      if (nb && byBase[nb]) return byBase[nb];
-      return null;
-    };
-
-    let inlined = 0;
-
-    const cssOf = (p) => {
-      if (p.css != null) return p.css;
-      let css = mhtmlText(p, 'utf-8');
-      css = String(css || '').replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/gi, (all, q, ref) => {
-        const got = lookup(ref, p.loc);
-        if (!got) return all;
-        const uri = mhtmlDataUri(got);
-        return uri ? 'url("' + uri + '")' : all;
-      });
-      p.css = css;
-      return css;
-    };
-
-    /* Стили из письма вставляем прямо в страницу. */
-    page = page.replace(/<link\b[^>]*>/gi, (tag) => {
-      if (!/stylesheet/i.test(tag)) return tag;
-      const m = /href\s*=\s*(["'])([^"']+)\1/i.exec(tag);
-      if (!m) return tag;
-      const p = lookup(m[2]);
-      if (!p || !/text\/css/i.test(p.ct || '')) return tag;
-      inlined++;
-      return '<style>' + cssOf(p) + '</style>';
-    });
-
-    /* Наборы картинок под разный экран. */
-    page = page.replace(/(\bsrcset\s*=\s*)(["'])([^"']+)\2/gi, (all, pre, q, val) => {
-      const segs = String(val).split(',').map((seg) => {
-        const t = seg.trim();
-        if (!t) return seg;
-        const sp = t.split(/\s+/);
-        const p = lookup(sp[0]);
-        if (p) {
-          const uri = mhtmlDataUri(p);
-          if (uri) { sp[0] = uri; inlined++; }
-        }
-        return sp.join(' ');
-      });
-      return pre + q + segs.join(', ') + q;
-    });
-
-    /* Обычные ссылки на картинки и файлы. */
-    page = page.replace(/(\b(?:src|href|poster|background)\s*=\s*)(["'])([^"']+)\2/gi, (all, pre, q, ref) => {
-      const p = lookup(ref);
-      if (!p) return all;
-      const uri = mhtmlDataUri(p);
-      if (!uri) return all;
-      inlined++;
-      return pre + q + uri + q;
-    });
-
-    /* Ссылки внутри стилей самой страницы. */
-    page = page.replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/gi, (all, q, ref) => {
-      const p = lookup(ref);
-      if (!p) return all;
-      const uri = mhtmlDataUri(p);
-      if (!uri) return all;
-      inlined++;
-      return 'url("' + uri + '")';
-    });
-
-    /* Внутренние «cid:» ссылки, если они есть. */
-    for (const key in byCid) {
-      const uri = mhtmlDataUri(byCid[key]);
-      if (!uri) continue;
-      const before = page;
-      page = page.split('cid:' + key).join(uri);
-      page = page.split(encodeURIComponent('cid:' + key)).join(uri);
-      if (page !== before) inlined++;
-    }
-
-    if (!/charset=/i.test(page.slice(0, 3000))) {
-      if (/<head[^>]*>/i.test(page)) page = page.replace(/<head([^>]*)>/i, '<head$1><meta charset="utf-8">');
-      else page = '<meta charset="utf-8">' + page;
-    }
-    mhtmlLastInline = inlined;
-    return page;
-  }
 
   async function mhtmlToHtmlFile(file) {
     const txt = await file.text();
-    const page = mhtmlToHtml(txt, '');
-    if (!page) return null;
+    const got = mhtmlToHtml(txt, '');
+    if (!got.html) return null;
+    mhtmlLastInline = got.inlined;
     const name = String(file.name || 'page.mhtml').replace(/\.(mhtml|mht)$/i, '') + '.html';
-    return new File([page], name, { type: 'text/html' });
+    return new File([got.html], name, { type: 'text/html' });
   }
 
   function pvDownload() {
@@ -7334,7 +7179,7 @@
 
   {#if pv}
     {#key pv.cur || pv.items[pv.index]}
-    <aside class="pv" class:open={pvOpen} style={pvWidthStyle} bind:this={pvPanelEl} aria-label="Просмотр вложения">
+    <aside class="pv" class:open={pvOpen} style={pvWidthStyleNow} bind:this={pvPanelEl} aria-label="Просмотр вложения">
       <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
            title="Потяните, чтобы изменить ширину. Двойной щелчок — вернуть прежнюю"
            on:pointerdown={pvGripDown} on:pointermove={pvGripMove} on:pointerup={pvGripUp}
@@ -7345,6 +7190,8 @@
           {#if pvPageCount}<span class="pv-pages">{pvPageCount} {pvPageCount === 1 ? 'страница' : 'стр.'}</span>{/if}
         {:else if pvCur() && pvCur().pages}<span class="pv-pages">{pvCur().pages} {pvCur().pages === 1 ? 'страница' : 'стр.'}</span>{/if}
         {#if pv.items.length > 1}<span class="pv-count">{pv.index + 1} / {pv.items.length}</span>{/if}
+        {#if pvMode === 'code' && pvLang()}<span class="pv-pages" title="Язык файла">{pvLang()}</span>{/if}
+        {#if pvFileSize()}<span class="pv-pages">{sizeText(pvFileSize())}</span>{/if}
         <span class="pv-tools">
           {#if pvHtml && pvMode === 'md'}
             <button class="chip small" title="Показать документ с разметкой или его исходный текст"
@@ -7353,6 +7200,10 @@
           {#if pvHtml && pvMode === 'html'}
             <button class="chip small" title="Показать страницу или её исходный код"
                     on:click={() => (pvFull = !pvFull)}>{pvFull ? 'Страница' : 'Исходник'}</button>
+          {/if}
+          {#if pvMode === 'code' && pvHtml}
+            <button class="chip small" title="Показать код с подсветкой или как обычный текст"
+                    on:click={() => (pvPlain = !pvPlain)}>{pvPlain ? 'С подсветкой' : 'Без подсветки'}</button>
           {/if}
           {#if pvBytes && pvMode === 'docx'}
             <button class="chip small" title="Показать документ разметкой или страницами — как он свёрстан в файле"
@@ -7373,24 +7224,14 @@
           </button>
         </span>
       </div>
-      <div class="pv-body" class:center={pv.kind !== 'file' || !!pvNote || pv.busy} bind:this={pvBody}
+      <div class="pv-body" class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length })} bind:this={pvBody}
            on:scroll={pvScroll} on:wheel={pvTouched} on:touchstart={pvTouched} on:pointerdown={pvTouched}>
         {#if pv.kind === 'file'}
           {#if pv.busy}
             <div class="pv-note">Открываем…</div>
           {:else if pvEntries.length}
-            <div class="zip-head">В архиве записей: {pvEntries.length}{#if pvUnpack} · в распакованном виде {sizeText(pvUnpack)}{/if}{#if pvPart} · перечень длинный, показаны первые{/if}</div>
-            {#each pvEntries as e (e.name)}
-              <div class="zip-row" class:on={e.name === pvTab} role="button" tabindex="0"
-                   on:click={() => openEntry(e.name)} on:keydown={(ev) => (ev.key === 'Enter' ? openEntry(e.name) : null)}>
-                <span class="zip-ext">{extOf({ filename: e.name }).toUpperCase().slice(0, 4) || 'ФАЙЛ'}</span>
-                <span class="zip-name" title={e.name}>{e.name}</span>
-                <span class="zip-size">{sizeText(e.size)}</span>
-                <button class="icon-btn small" title="Скачать запись" on:click|stopPropagation={() => entryDownload(e.name)}>
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-                </button>
-              </div>
-            {/each}
+            <ZipList entries={pvEntries} unpacked={pvUnpack} partial={pvPart} active={pvTab}
+                     onOpen={openEntry} onDownload={entryDownload} />
             {#if pvMode === 'docx' && pvBytes}
               {#if pvPageOn}
                 <div class="docx-page" bind:this={pvPageEl}></div>
@@ -7398,7 +7239,9 @@
                 <div class="doc-view" class:docx class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
               {/if}
             {:else if pvText || pvHtml}
-              {#if pvMode === 'html' && !pvFull}
+              {#if pvMode === 'code' && pvPlain && pvText}
+                <pre class="code-view">{pvText}</pre>
+              {:else if pvMode === 'html' && !pvFull}
                 <iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pvHtml} title={pvName()}></iframe>
               {:else if pvHtml && !pvFull}
                 <div class="doc-view" bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
@@ -7406,6 +7249,9 @@
                 {#if pvSnap}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
                 <pre class="code-view">{pvText}</pre>
               {/if}
+            {/if}
+            {#if !pvText && !pvHtml && pvNote}
+              <div class="mini" style="margin:12px 10px">{pvNote}</div>
             {/if}
           {:else if pvMode === 'docx' && pvBytes}
             {#if pvPageOn}
@@ -7418,7 +7264,9 @@
               {/if}
             {/if}
           {:else if pvHtml || pvText}
-            {#if pvMode === 'html' && !pvFull}
+            {#if pvMode === 'code' && pvPlain && pvText}
+              <pre class="code-view">{pvText}</pre>
+            {:else if pvMode === 'html' && !pvFull}
               <iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pvHtml} title={pvName()}></iframe>
               <div class="mini" style="margin:8px 10px 10px">Страница показана как есть. Она открыта в отдельной изолированной рамке: до самой программы и ваших данных ей не добраться.</div>
             {:else if pvHtml && !pvFull}

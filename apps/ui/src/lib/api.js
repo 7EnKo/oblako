@@ -219,7 +219,7 @@ async function postJsonBody(path, obj) {
 /* Содержимое личного файла из облака. Сервер отдаёт файл по своему
    внутреннему адресу, поэтому в браузере не мешают ограничения на чужие
    домены, а сессия подставляется та же, что и для остальных запросов. */
-async function fetchCloudBytes(path) {
+export async function fetchCloudBytes(path) {
   const res = await fetch('/rest/2.0/pcs/file?' + enc({
     method: 'download', app_id: 250528, path: String(path || '')
   }), { credentials: 'same-origin' });
@@ -287,8 +287,9 @@ export async function saveCloud(path, name) {
    Возвращает отметку файла для преобразования. */
 async function tempUpload(bytes, size, progress) {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    if (attempt) await wait(Math.min(4000, 600 * attempt));
+  const pauses = [5000, 12000, 22000, 30000];
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (attempt) await wait(pauses[Math.min(attempt - 1, pauses.length - 1)]);
     let pre = null;
     try {
       pre = await call('/api/unlogin/precreate', {
@@ -319,7 +320,7 @@ async function tempUpload(bytes, size, progress) {
     } catch (e) { continue; }
     return pre.object;
   }
-  throw new Error('Служба не приняла файл — попробуйте ещё раз через минуту');
+  throw new Error('Хранилище службы сейчас перегружено (так бывает волнами) — подождите минуту и повторите, либо отправьте файл с компьютера');
 }
 
 /* Преобразовать документ. Способы два: по отпечатку (o.md5) — файл уже в
@@ -340,6 +341,11 @@ export async function convertDocument(o) {
     /* Файл из облака: сначала забираем его содержимое к себе, а потом
        передаём службе — она работает только со своей копией файла. */
     stage('download');
+    /* Служба узнаёт файл по отпечатку содержимого и точную повторную передачу
+       того же файла отклоняет. Поэтому у копии в самом её конце — служебная
+       строка: сам документ не меняется (строка идёт после его конца и при
+       чтении не учитывается), а отпечаток становится новым, и служба копию
+       принимает. Ваш файл в облаке при этом остаётся нетронутым. */
     const got = stampBytes(await fetchCloudBytes(o.path));
     size = got.byteLength;
     if (!size) throw new Error('Пустой файл преобразовать нельзя');
@@ -544,6 +550,15 @@ function format(v) {
    видно, сколько байт уже ушло, и полоска загрузки не висит на месте. */
 function sendBody(url, blob, name, onProgress) {
   return new Promise((resolve, reject) => {
+    /* Тело собираем сами: проверка службы принимает такую передачу стабильно,
+       а браузерная сборка формы у неё то и дело не проходит. */
+    const bd = '----tb' + Date.now().toString(16) + Math.random().toString(16).slice(2, 10);
+    let safe = String(name || 'file').replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '_').trim();
+    if (!safe) safe = 'file';
+    const head = '--' + bd + '\r\nContent-Disposition: form-data; name="file"; filename="' + safe +
+      '"\r\nContent-Type: application/octet-stream\r\n\r\n';
+    const tail = '\r\n--' + bd + '--\r\n';
+    const body = new Blob([head, blob, tail]);
     const x = new XMLHttpRequest();
     x.open('POST', url, true);
     x.withCredentials = true;
@@ -552,9 +567,8 @@ function sendBody(url, blob, name, onProgress) {
     };
     x.onerror = () => reject(new Error('Связь с облаком оборвалась — попробуйте ещё раз'));
     x.onload = () => resolve(x.responseText);
-    const form = new FormData();
-    form.append('file', blob, name);
-    x.send(form);
+    x.setRequestHeader('Content-Type', 'multipart/form-data; boundary=' + bd);
+    x.send(body);
   });
 }
 

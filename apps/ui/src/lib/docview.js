@@ -157,16 +157,28 @@ export function renderMarkdown(text) {
 }
 
 /* ---------- код ---------- */
-export function renderCode(text, name) {
-  const s = String(text || '');
+/* Понятно ли по имени файла, что это текст программы. */
+export function isCodeName(name) {
+  return CODE_EXT.indexOf(extOfName(name)) >= 0;
+}
+
+/* Язык файла — тот, что понимает подсветка (пусто, если язык незнаком). */
+export function codeLang(name) {
+  return langOf(name);
+}
+
+/* Показ кода с подсветкой, как в среде разработки. Код заворачиваем в блок
+   разметки (точно такой же, как делают внутри файлов .md) и разбираем тем же
+   способом, что и разметку, — подсветка и оформление получаются привычными.
+   Забор вокруг кода берём длиннее самых длинных обратных кавычек внутри:
+   иначе свой забор в коде разорвал бы блок. */
+export function renderCodeFile(text, name) {
+  const body = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
+  if (!body.trim()) return '';
   const lang = langOf(name);
-  let val = '';
-  try {
-    if (s.length > HL_MAX) val = esc(s);
-    else if (lang) val = hljs.highlight(s, { language: lang, ignoreIllegals: true }).value;
-    else val = hljs.highlightAuto(s).value;
-  } catch (e) { val = esc(s); }
-  return '<pre class="hljs-block"><code class="hljs">' + val + '</code></pre>';
+  const run = (body.match(/`+/g) || []).reduce((m, x) => Math.max(m, x.length), 0);
+  const fence = '`'.repeat(Math.max(3, run + 1));
+  return renderMarkdown(fence + lang + '\n' + body + '\n' + fence);
 }
 
 /* ---------- документ Word ----------

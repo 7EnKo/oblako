@@ -6,26 +6,56 @@
      предложит скачать файл. */
   import { onMount, onDestroy, tick, createEventDispatcher } from 'svelte';
   import * as api from '../lib/api.js';
-  import { extOfName, docKind, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
+  import { extOfName, docKind, isCodeName, codeLang, renderMarkdown, renderCodeFile,
+    renderDocx, DOCX_STYLE_MAP, tidy,
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     quickDocText, renderPlain } from '../lib/docview.js';
+  import ZipList from '../lib/ZipList.svelte';
+  /* Виды файлов и решение о показе — общие с беседой с помощником. */
+  import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
+    readArchive, renderEntryHtml, entryMode, entryTextNow, textFromBytes, looksBinary, centerBody,
+    isMhtmlText, mhtmlToHtml, mhtmlNote } from '../lib/preview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions, refitDocxTables } from '../lib/docxpage.js';
+  /* Ширина и «зажим» боковой панели — те же правила, что и в беседе. */
+  import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import mammoth from 'mammoth/mammoth.browser.js';
   import { humanSize } from '../lib/format.js';
 
   export let item = null;
+  /* Панель можно свернуть и вернуть: свёрнутая остаётся рядом, чтобы
+     показать её снова можно было одной кнопкой. */
+  export let hidden = false;
+
+  let pvWidth = pvSavedWidth();
+  let pvPanelEl = null;
+  let pvGrip = null;
+  $: pvWidthStyleNow = pvWidthStyle(pvWidth);
+  function pvGripDown(e) {
+    if (e.button !== undefined && e.button !== 0) return;
+    const box = pvPanelEl ? pvPanelEl.getBoundingClientRect() : null;
+    pvGrip = { x: e.clientX, startW: box ? box.width : (pvWidth || 600) };
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* необязательно */ }
+    e.preventDefault();
+  }
+  function pvGripMove(e) {
+    if (!pvGrip) return;
+    pvWidth = pvClampWidth(pvGrip.startW + (pvGrip.x - e.clientX));
+  }
+  function pvGripUp() { if (pvGrip) { pvGrip = null; if (pvWidth) pvSaveWidth(pvWidth); } }
+  function pvGripReset() { pvWidth = 0; pvForgetWidth(); }
 
   const dispatch = createEventDispatcher();
   const name = String((item && (item.server_filename || item.title)) || 'Файл');
   const ext = extOfName(name);
   const kind = docKind(name);
-  const PICS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'heic'];
-  const VIDS = ['mp4', 'webm', 'mov', 'm4v', 'ogv'];
-  const AUDS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'];
-  const mode = PICS.indexOf(ext) >= 0 ? 'pic'
-    : (VIDS.indexOf(ext) >= 0 ? 'video'
-      : (AUDS.indexOf(ext) >= 0 ? 'audio'
-        : (ext === 'pdf' ? 'pdf' : kind)));
+  /* Как показывать файл, решает один общий разбор — тот же, что и в беседе
+     с помощником. Поэтому расходиться предпросмотрам больше нечем. */
+  const modeOf = previewMode(name);
+  const codey = modeOf === 'code';          /* текст программы: показываем с подсветкой */
+  const lang = codey ? codeLang(name) : ''; /* язык для подсветки и надписи вверху */
+  const mode = modeOf === 'image' ? 'pic'
+    : (modeOf === 'sound' ? 'audio'
+      : (modeOf === 'word' ? 'docx' : modeOf));
 
   let busy = true;
   let note = '';
@@ -33,6 +63,19 @@
   let text = '';
   let link = '';
   let buf = null;
+  let zip = null;           /* разобранный архив: перечень и сами записи */
+  let entries = [];         /* записи архива — для общего перечня */
+  let unpacked = 0;         /* сколько в архиве в распакованном виде */
+  let part = false;         /* перечень длинный: показаны первые записи */
+  let entryName = '';       /* выбранная запись архива */
+  let entryHtml = '';       /* показ выбранной записи */
+  let entryNote = '';       /* пояснение про выбранную запись */
+  let entryPage = '';       /* выбранная запись, если это веб-страница */
+  let pageSnap = '';        /* страница из снимка (mhtml), развёрнутая для показа */
+  let entryText = '';       /* текст выбранной записи: для переключателей вверху */
+  let entrySrc = false;     /* запись-код показать без подсветки */
+  let entryFull = false;    /* запись-разметку показать её исходником */
+  let showPage = true;      /* веб-страница: страница или её исходный код */
   let showSrc = false;      /* в разметке: показывать исходный текст */
   let small = false;        /* картинка показана уменьшенной копией */
   let pageOn = false;       /* документ Word: страницы «как в Word» */
@@ -123,7 +166,10 @@
       try { window.open(a.href, '_blank', 'noopener'); } catch (err) { /* окно не открылось — ничего не делаем */ }
     }
   }
-  const TOO_BIG = 24000000;   /* крупнее — не разбираем, только предложим скачать */
+  const TOO_BIG = 24000000;         /* крупнее — не разбираем, только предложим скачать */
+  /* Архив разбирается по оглавлению, а записи читаются по одной — его можно
+     взять и покрупнее, иначе целые выгрузки оставались бы неоткрытыми. */
+  const TOO_BIG_ARCHIVE = 160000000;
 
   onMount(load);
   onDestroy(() => { try { if (pageEl) clearDocxPage(pageEl); } catch (e) {} });
@@ -148,28 +194,65 @@
       } catch (e) { /* попробуем сведения */ }
     }
     try { const b = await api.bytesOfDetail(item); if (b && b.byteLength) return b; } catch (e) { /* пусто */ }
+    /* Ни по адресу, ни из сведений файл не пришёл — читаем его прямо из
+       облака по месту в нём. Этот путь работает и там, где служба не даёт
+       ни адреса, ни сведений: без него многие тексты и код не открывались. */
+    if (item && item.path) {
+      try { const b = await api.fetchCloudBytes(item.path); if (b && b.byteLength) return b; } catch (e) { /* пусто */ }
+    }
     return null;
   }
 
-  function textOf(b) {
-    try { return new TextDecoder('utf-8').decode(b); } catch (e) { return ''; }
-  }
 
   /* Текстом можно показать далеко не каждый файл: упаковки, таблицы и тому
      подобное превратились бы в мусор на экране. Смотрим на начало файла и на
      расширение — только потом решаем показывать. */
-  const TEXTY = ['md', 'markdown', 'txt', 'text', 'csv', 'tsv', 'json', 'jsonl', 'log',
-    'xml', 'html', 'htm', 'css', 'scss', 'less', 'js', 'mjs', 'cjs', 'ts', 'jsx', 'tsx',
-    'vue', 'svelte', 'py', 'rb', 'go', 'rs', 'java', 'kt', 'php', 'sh', 'bash', 'ps1',
-    'bat', 'cmd', 'yml', 'yaml', 'ini', 'cfg', 'conf', 'toml', 'env', 'sql', 'c', 'h',
-    'cc', 'cpp', 'hpp', 'cs', 'swift', 'lua', 'r', 'pl', 'tex', 'diff', 'patch', 'gradle',
-    'proto', 'graphql', 'gql', 'srt', 'vtt', 'svg'];
 
-  function looksBinary(b) {
-    const n = Math.min(b.byteLength, 4000);
-    const head = new Uint8Array(b, 0, n);
-    for (let i = 0; i < n; i++) if (head[i] === 0) return true;
-    return false;
+
+  /* Запись архива: показываем тем же правилом, что и отдельный файл. */
+  async function openEntry(nm) {
+    entryName = nm; entryHtml = ''; entryPage = ''; entryNote = '';
+    entryText = ''; entrySrc = false; entryFull = false;
+    const list = (zip && zip.entries) || [];
+    const e = list.filter((x) => x.name === nm)[0] || {};
+    /* Запись дочитываем из архива тем же кодом, что и в беседе: при разборе
+       текст берётся не у всех записей, а показать нужно любую. */
+    let text = e.text || '';
+    if (!text) {
+      entryNote = 'Читаем запись…';
+      text = await entryTextNow(zip, e, nm);
+    }
+    if (!text) {
+      entryNote = 'Запись не прочиталась — её можно скачать кнопкой напротив.';
+      return;
+    }
+    entryNote = '';
+    /* Запись показываем тем же правилом, что и отдельный файл: страница —
+       как страница, код и разметка — как текст. Снимок веб-страницы (mhtml)
+       разворачиваем: в нём сама страница лежит под служебной обёрткой. */
+    entryText = text;
+    if (entryMode(nm) === 'page') {
+      const got = isMhtmlText(text, nm) ? mhtmlToHtml(text, '') : { html: '', inlined: 0 };
+      if (got.html) { entryPage = got.html; return; }
+      if (isMhtmlText(text, nm)) { entryNote = mhtmlNote(false); entryFull = true; return; }
+      entryPage = text;
+      return;
+    }
+    entryHtml = renderEntryHtml(text, nm);
+  }
+
+  /* Скачать одну запись из архива, не выгружая весь архив. */
+  async function saveEntry(nm) {
+    try {
+      const u8 = zip && zip.readEntry ? await zip.readEntry(nm) : null;
+      if (!u8) { entryNote = 'Запись в архиве не нашлась.'; return; }
+      const href = URL.createObjectURL(new Blob([u8], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = String(nm).split('/').pop() || 'запись';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 5000);
+    } catch (e) { entryNote = 'Запись скачать не удалось.'; }
   }
 
   async function load() {
@@ -189,15 +272,10 @@
         busy = false;
         return;
       }
-      /* Файл такого вида мы всё равно не покажем: незачем тянуть его
-         содержимое — сразу предлагаем скачать. */
-      if (kind === 'text' && TEXTY.indexOf(ext) < 0) {
-        note = 'Такой файл показать не получится — скачать его можно кнопкой вверху.';
-        busy = false;
-        return;
-      }
-      if (size && size > TOO_BIG) {
-        note = 'Файл крупный — целиком показывать его не станем. Скачать можно кнопкой вверху.';
+      if (size && size > (mode === 'archive' ? TOO_BIG_ARCHIVE : TOO_BIG)) {
+        note = mode === 'archive'
+          ? 'Архив крупный — показывать его целиком не станем. Скачать можно кнопкой вверху.'
+          : 'Файл крупный — целиком показывать его не станем. Скачать можно кнопкой вверху.';
         busy = false;
         return;
       }
@@ -209,15 +287,49 @@
       }
       /* Файл не текст и не документ с разметкой — показывать его текстом
          нельзя, иначе на экране будет мусор. */
-      if ((kind === 'text') && TEXTY.indexOf(ext) < 0 && looksBinary(buf)) {
+      if ((mode === 'text' || mode === 'code') && looksBinary(buf)) {
         note = 'Такой файл показать не получится — скачайте его кнопкой вверху.';
         busy = false;
         return;
       }
-      text = textOf(buf);
+      text = textFromBytes(buf);
+      pageSnap = '';
+      /* Снимок веб-страницы одним файлом (mhtml) разворачиваем в одну
+         самостоятельную страницу: в файле сама страница лежит под служебной
+         обёрткой письма, а картинки и стили вшиваем внутрь. Не вышло —
+         показываем исходный текст и говорим об этом. */
+      if (mode === 'page' && isMhtmlText(text, name)) {
+        const got = mhtmlToHtml(text, '');
+        if (got.html) { pageSnap = got.html; note = mhtmlNote(true); }
+        else { showPage = false; note = mhtmlNote(false); }
+      }
       if (mode === 'docx') await buildSimple();
       else if (mode === 'md') { html = renderMarkdown(text); }
-      if (!html && !text) note = 'Файл пуст или содержимое прочитать не удалось. Скачать его можно кнопкой вверху.';
+      else if (mode === 'code') { html = renderCodeFile(text, name); }
+      /* Упаковку разбираем здесь же — тем же разбором, что и беседа. Вид
+         бывает не понять по имени, поэтому решает ещё и само содержимое. */
+      else if (mode === 'archive' || (mode === 'other' && looksArchive(buf))) {
+        const sig = archiveSignature(buf);
+        const z = looksArchive(buf) ? await readArchive(buf) : null;
+        if (z && z.entries.length) {
+          zip = z; entries = z.entries; unpacked = z.unpacked; part = z.partial;
+          text = '';
+          if (!z.whole) note = 'Часть архива не дошла — часть записей может не читаться.';
+        } else if (sig === 'rar' || sig === '7z') {
+          note = 'Такую упаковку здесь не разобрать — скачать её можно кнопкой вверху.';
+          text = '';
+        } else {
+          note = 'Этот архив прочитать не удалось — скачать его можно кнопкой вверху.';
+          text = '';
+        }
+      }
+      /* Вид не распознан и упаковки внутри нет — показывать нечего. */
+      else if (mode === 'other') {
+        note = 'Такой файл показать не получится — скачать его можно кнопкой вверху.';
+        text = '';
+      }
+      if (!html && !text && note === 'Открываем файл…')
+        note = 'Файл пуст или содержимое прочитать не удалось. Скачать его можно кнопкой вверху.';
       else if (note === 'Открываем файл…') note = '';
       busy = false;
     } catch (e) {
@@ -309,7 +421,7 @@
   }
 
   function onKey(e) {
-    if (e.key === 'Escape') dispatch('close');
+    if (e.key === 'Escape') dispatch('hide');
     else if (pageOn && e.key === 'PageDown') { e.preventDefault(); step(1); }
     else if (pageOn && e.key === 'PageUp') { e.preventDefault(); step(-1); }
   }
@@ -328,9 +440,20 @@
 
 <svelte:window on:keydown={onKey} />
 
-<aside class="pv open" aria-label="Просмотр файла">
+{#if hidden}
+  <button class="chip pv-again" title="Вернуть окно просмотра на место" on:click={() => dispatch('show')}>
+    Показать просмотр
+  </button>
+{/if}
+
+<aside class="pv" class:open={!hidden} style={pvWidthStyleNow} bind:this={pvPanelEl} aria-label="Просмотр файла">
+  <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
+       title="Потяните, чтобы изменить ширину. Двойной щелчок — обычная ширина"
+       on:pointerdown={pvGripDown} on:pointermove={pvGripMove} on:pointerup={pvGripUp}
+       on:pointercancel={pvGripUp} on:dblclick={pvGripReset}></div>
   <div class="pv-bar">
     <span class="pv-name" title={name}>{name}</span>
+    {#if mode === 'code' && lang}<span class="pv-pages" title="Язык файла">{lang}</span>{/if}
     {#if size}<span class="pv-pages">{humanSize(size)}</span>{/if}
     {#if pageOn && pagesN > 1}<span class="pv-count">{page + 1} / {pagesN}</span>{/if}
     <span class="pv-tools">
@@ -345,6 +468,26 @@
       {#if mode === 'md' && html}
         <button class="chip small" title="Показать разметку или исходный текст"
                 on:click={() => (showSrc = !showSrc)}>{showSrc ? 'С разметкой' : 'Исходник'}</button>
+      {/if}
+      {#if mode === 'code' && html}
+        <button class="chip small" title="Показать код с подсветкой или как обычный текст"
+                on:click={() => (showSrc = !showSrc)}>{showSrc ? 'С подсветкой' : 'Без подсветки'}</button>
+      {/if}
+      {#if mode === 'page' && text}
+        <button class="chip small" title="Показать страницу или её исходный код"
+                on:click={() => (showPage = !showPage)}>{showPage ? 'Исходник' : 'Страница'}</button>
+      {/if}
+      {#if entryName && entryMode(entryName) === 'code'}
+        <button class="chip small" title="Показать код записи с подсветкой или как обычный текст"
+                on:click={() => (entrySrc = !entrySrc)}>{entrySrc ? 'С подсветкой' : 'Без подсветки'}</button>
+      {/if}
+      {#if entryPage}
+        <button class="chip small" title="Показать страницу записи или её исходный код"
+                on:click={() => (entryFull = !entryFull)}>{entryFull ? 'Страница' : 'Исходник'}</button>
+      {/if}
+      {#if entryName && entryMode(entryName) === 'md'}
+        <button class="chip small" title="Показать разметку записи или её исходный текст"
+                on:click={() => (entryFull = !entryFull)}>{entryFull ? 'С разметкой' : 'Исходник'}</button>
       {/if}
       {#if convTargets.length}
         <span class="conv-wrap">
@@ -363,7 +506,7 @@
       <button class="icon-btn" title="Скачать" on:click={save}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
       </button>
-      <button class="icon-btn" title="Закрыть" on:click={() => dispatch('close')}>
+      <button class="icon-btn" title="Свернуть просмотр" on:click={() => dispatch('hide')}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
       </button>
     </span>
@@ -376,7 +519,7 @@
     </div>
   {/if}
 
-  <div class="pv-body" class:center={busy || (!html && !text && !link)} bind:this={bodyEl} on:scroll={onScroll}>
+  <div class="pv-body" class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 })} bind:this={bodyEl} on:scroll={onScroll}>
     {#if busy}
       <div class="pv-note">Открываем файл…</div>
     {:else if mode === 'pic' && link}
@@ -399,6 +542,20 @@
       {#if note && !pageOn}<div class="mini" style="margin:10px 2px 0">{note}</div>{/if}
     {:else if mode === 'md' && html}
       {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view" on:click={docLink}>{@html html}</div>{/if}
+    {:else if mode === 'code' && html}
+      {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view code" on:click={docLink}>{@html html}</div>{/if}
+    {:else if mode === 'page' && text}
+      {#if showPage}<iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pageSnap || text} title={name}></iframe>
+      {:else}<pre class="code-view">{text}</pre>{/if}
+    {:else if mode === 'archive' && entries.length}
+      <ZipList {entries} {unpacked} partial={part} active={entryName} onOpen={openEntry} onDownload={saveEntry} />
+      {#if entryNote}<div class="mini" style="margin:10px 2px 0">{entryNote}</div>{/if}
+      {#if entryName && (entrySrc || entryFull)}
+        <pre class="code-view">{entryText}</pre>
+      {:else}
+        {#if entryPage}<iframe class="doc-frame" sandbox="allow-scripts" srcdoc={entryPage} title={entryName}></iframe>{/if}
+        {#if entryHtml}<div class="doc-view" on:click={docLink}>{@html entryHtml}</div>{/if}
+      {/if}
     {:else if text}
       <pre class="code-view">{text}</pre>
     {:else}

@@ -1,0 +1,524 @@
+/* ============================================================
+   Что это за файл и как его показывать — один общий разбор для
+   предпросмотра в облаке и в беседе с помощником.
+
+   Раньше правила были записаны дважды (в каждом предпросмотре свои
+   списки видов и своё решение о показе), поэтому они расходились: в беседе
+   архивы показывались, а в облаке — нет. Теперь и списки видов, и решение
+   о показе, и разбор архива живут здесь, а оба предпросмотра берут их
+   отсюда — одни и те же правила и один и тот же код.
+   ============================================================ */
+import JSZip from 'jszip';
+import { extOfName, docKind, isCodeName, renderMarkdown, renderCodeFile,
+  renderPlain } from './docview.js';
+
+export const IMAGES = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'heic'];
+export const VIDEOS = ['mp4', 'webm', 'mov', 'm4v', 'ogv', 'mkv', 'avi'];
+export const SOUNDS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'];
+export const PAGES = ['html', 'htm', 'xhtml', 'mhtml', 'mht'];
+export const PACKS = ['zip', 'cbz', 'jar', 'apk', 'epub', 'xpi', 'vsix', 'whl',
+  'tar', 'gz', 'tgz', 'tar.gz', 'xz', 'bz2', '7z', 'rar'];
+export const TEXTS = ['md', 'markdown', 'mdown', 'mkd', 'mdx', 'txt', 'text', 'csv', 'tsv',
+  'json', 'jsonl', 'log', 'ini', 'cfg', 'conf', 'toml', 'env', 'sql', 'srt', 'vtt', 'diff',
+  'patch', 'm3u', 'pls', 'rst', 'adoc', 'tex', 'bib', 'cmake', 'mk', 'makefile',
+  'dockerfile', 'gradle', 'properties', 'reg', 'service', 'unit', 'license', 'readme'];
+
+const has = (list, name) => list.indexOf(extOfName(name)) >= 0;
+
+export function isImageName(name) { return has(IMAGES, name); }
+export function isVideoName(name) { return has(VIDEOS, name); }
+export function isSoundName(name) { return has(SOUNDS, name); }
+export function isHtmlName(name) { return has(PAGES, name); }
+export function isPackageName(name) { return has(PACKS, name); }
+export function isTextName(name) { return TEXTS.indexOf(extOfName(name)) >= 0 || isCodeName(name); }
+
+/* Что за файл и как его показывать. Один ответ для обоих предпросмотров:
+   image, video, sound, pdf, word, md, code, page, archive, text, other. */
+export function previewMode(name) {
+  const e = extOfName(name);
+  if (IMAGES.indexOf(e) >= 0) return 'image';
+  if (VIDEOS.indexOf(e) >= 0) return 'video';
+  if (SOUNDS.indexOf(e) >= 0) return 'sound';
+  if (e === 'pdf') return 'pdf';
+  const k = docKind(name);
+  if (k === 'docx') return 'word';
+  if (k === 'md') return 'md';
+  if (PAGES.indexOf(e) >= 0) return 'page';
+  if (isCodeName(name)) return 'code';
+  if (PACKS.indexOf(e) >= 0) return 'archive';
+  if (TEXTS.indexOf(e) >= 0) return 'text';
+  return 'other';
+}
+
+/* Начало файла как у упаковки (PK). */
+export function looksLikePackage(bytes) {
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  return u.length > 4 && u[0] === 0x50 && u[1] === 0x4b;
+}
+
+/* Какая это упаковка по самим байтам: zip, gzip (а в нём обычно tar),
+   обычный tar, rar или 7z. Пустая строка — ни одна из известных. */
+export function archiveSignature(bytes) {
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (u.length > 4 && u[0] === 0x50 && u[1] === 0x4b) return 'zip';
+  if (u.length > 2 && u[0] === 0x1f && u[1] === 0x8b) return 'gzip';
+  if (u.length > 262 && u[257] === 0x75 && u[258] === 0x73 && u[259] === 0x74 && u[260] === 0x61 && u[261] === 0x72) return 'tar';
+  if (u.length > 8 && u[0] === 0x52 && u[1] === 0x61 && u[2] === 0x72 && u[3] === 0x21) return 'rar';
+  if (u.length > 8 && u[0] === 0x37 && u[1] === 0x7a && u[2] === 0xbc && u[3] === 0xaf) return '7z';
+  return '';
+}
+
+/* Упаковка ли это: умеем ли её разбирать. tar и gzip разбираем сами,
+   rar и 7z — нет, про них честно скажем. */
+export function looksArchive(bytes) {
+  return archiveSignature(bytes) !== '';
+}
+
+export function textFromBytes(bytes) {
+  try { return new TextDecoder('utf-8').decode(bytes); } catch (e) { return ''; }
+}
+
+/* Двоичный ли файл: если в начале есть нулевые байты — текстом его не
+   показать, на экране был бы мусор. */
+export function looksBinary(bytes) {
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  const n = Math.min(u.length, 4000);
+  for (let i = 0; i < n; i++) if (u[i] === 0) return true;
+  return false;
+}
+
+/* Разбор архива: что внутри и сколько это в распакованном виде. Текстовые
+   записи читаем сразу — их и показываем при выборе. Понимаем три вида
+   упаковок: обычную (zip), сжатую целиком (gz и tgz) и простой tar. */
+export async function readArchive(bytes, opts) {
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  const sig = archiveSignature(u);
+  if (sig === 'gzip') {
+    try { return await readTar(await gunzip(u), opts); } catch (e) { return null; }
+  }
+  if (sig === 'tar') return readTar(u, opts);
+  if (sig !== 'zip') return null;
+  return readZip(u, opts);
+}
+
+/* Распаковать сжатое целиком: браузер умеет это сам. */
+async function gunzip(u) {
+  if (typeof DecompressionStream !== 'function') return null;
+  const st = new Blob([u]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(st).arrayBuffer());
+}
+
+const tarStr = (u, from, len) => {
+  let out = '';
+  for (let i = from; i < Math.min(from + len, u.length); i++) {
+    if (u[i] === 0) break;
+    out += String.fromCharCode(u[i]);
+  }
+  return out;
+};
+
+/* Простой tar: 512 байт заголовка на запись, размер записан восьмеричным. */
+function readTar(u, opts) {
+  const o = opts || {};
+  const maxEntries = Number(o.maxEntries) || 400;
+  /* Общий запас текста: сборка клиента — это код на полтора мегабайта плюс
+     служебные файлы, и раньше запас кончался на первой же такой записи.
+     Теперь запаса хватает на всю сборку, а чего не хватит — дочитывается
+     по требованию, когда запись открывают. */
+  const maxText = Number(o.maxText) || 6000000;
+  const maxOne = Number(o.maxOne) || 4000000;
+  /* У страниц (html, mhtml) свой запас: снимок веб-страницы бывает в пару
+     мегабайт, а показать его можно только целиком. */
+  const maxPageOne = Number(o.maxPageOne) || 8000000;
+  let leftPage = Number(o.maxPageText) || 8000000;
+  if (!u) return null;
+  const entries = [];
+  let unpacked = 0;
+  let left = maxText;
+  let at = 0;
+  let longName = '';
+  let total = 0;
+  let whole = false;
+  const readEntry = new Map();
+  while (at + 512 <= u.length && entries.length < maxEntries) {
+    const name0 = longName || tarStr(u, at, 100) || tarStr(u, at + 345, 155);
+    longName = '';
+    const sizeTxt = tarStr(u, at + 124, 12).replace(/[^0-7]/g, '');
+    const size = sizeTxt ? parseInt(sizeTxt, 8) : 0;
+    const type = String.fromCharCode(u[at + 156] || 0);
+    if (!name0) {
+      /* два пустых блока подряд — конец архива */
+      if (at + 1024 <= u.length) whole = true;
+      break;
+    }
+    if (type === 'L') {                     /* длинное имя идёт отдельной записью */
+      longName = tarStr(u, at + 512, Math.min(size || 0, 4096)).replace(/\0+$/, '');
+      at += 512 + Math.ceil(size / 512) * 512;
+      continue;
+    }
+    at += 512;
+    if (type === '0' || type === '\0' || type === '') {
+      total++;
+      unpacked += size;
+      const e = { name: name0, size: size };
+      const body = u.subarray(at, Math.min(at + size, u.length));
+      readEntry.set(name0, body);
+      const keepText = left > 0 && isTextName(name0) && size <= maxOne;
+      const keepPage = leftPage > 0 && isHtmlName(name0) && size <= maxPageOne;
+      if (keepText || keepPage) {
+        try {
+          const t = textFromBytes(body);
+          const room = keepText ? left : leftPage;
+          e.text = t.slice(0, room);
+          if (keepText) left -= e.text.length; else leftPage -= e.text.length;
+        } catch (err) { /* запись не прочиталась — покажем её как есть в перечне */ }
+      }
+      entries.push(e);
+    }
+    at += Math.ceil(size / 512) * 512;
+  }
+  return { entries: entries, unpacked: unpacked, partial: total > entries.length,
+    total: total, whole: whole, readEntry: async (nm) => readEntry.get(nm) || null };
+}
+
+async function readZip(u, opts) {
+  const o = opts || {};
+  const maxEntries = Number(o.maxEntries) || 400;
+  const maxText = Number(o.maxText) || 6000000;     /* сколько знаков текста берём сразу */
+  const maxOne = Number(o.maxOne) || 4000000;       /* сколько знаков берём из одной записи */
+  /* У страниц (html, mhtml) свой запас: снимок веб-страницы бывает в пару
+     мегабайт, а развернуть его можно только целиком. */
+  const maxPageOne = Number(o.maxPageOne) || 8000000;
+  let leftPage = Number(o.maxPageText) || 8000000;
+  let zip = null;
+  try { zip = await JSZip.loadAsync(u); } catch (e) { return null; }
+  const names = Object.keys(zip.files || {});
+  const files = names.filter((nm) => { const f = zip.files[nm]; return f && !f.dir; });
+  const entries = [];
+  let unpacked = 0;
+  let left = maxText;
+  const partial = files.length > maxEntries;        /* перечень длинный — показываем начало */
+  for (const nm of files.slice(0, maxEntries)) {
+    const f = zip.files[nm];
+    const size = Number((f && f._data && f._data.uncompressedSize) || 0);
+    unpacked += size;
+    const e = { name: nm, size: size };
+    const keepText = left > 0 && isTextName(nm) && size <= maxOne;
+    const keepPage = leftPage > 0 && isHtmlName(nm) && size <= maxPageOne;
+    if (keepText || keepPage) {
+      try {
+        const t = await f.async('string');
+        const room = keepText ? left : leftPage;
+        e.text = t.slice(0, room);
+        if (keepText) left -= e.text.length; else leftPage -= e.text.length;
+      } catch (err) { /* запись не прочиталась — покажем её как есть в перечне */ }
+    }
+    entries.push(e);
+  }
+  const out = { entries: entries, unpacked: unpacked, partial: partial, total: files.length };
+  /* Целиком ли упаковка: без записи об оглавлении часть байтов потеряна. */
+  out.whole = zipWhole(u);
+  out.zip = zip;                /* сам архив: из него берём запись по требованию */
+  /* Достать одну запись, не выгружая архив целиком. */
+  out.readEntry = async (nm) => {
+    const f = zip.file(nm);
+    return f ? new Uint8Array(await f.async('uint8array')) : null;
+  };
+  return out;
+}
+
+function zipWhole(u) {
+  if (u.length < 22) return false;
+  const from = Math.max(0, u.length - 66000);
+  for (let i = u.length - 22; i >= from; i--) {
+    if (u[i] === 0x50 && u[i + 1] === 0x4b && u[i + 2] === 0x05 && u[i + 3] === 0x06) {
+      const cdSize = (u[i + 12] | (u[i + 13] << 8) | (u[i + 14] << 16) | (u[i + 15] << 24)) >>> 0;
+      const cdOff = (u[i + 16] | (u[i + 17] << 8) | (u[i + 18] << 16) | (u[i + 19] << 24)) >>> 0;
+      return cdOff + cdSize <= u.length;
+    }
+  }
+  return false;
+}
+
+/* Текст одной записи архива. При разборе текст берётся не у всех записей
+   (общий запас не бесконечен), поэтому недостающее дочитываем из самого
+   архива — тем же кодом и в облаке, и в беседе. Прочитанное запоминаем:
+   второй раз та же запись открывается мгновенно. */
+export async function entryTextNow(handle, entry, nm, limit) {
+  if (entry && entry.text) return entry.text;
+  if (!handle || !handle.readEntry) return '';
+  let body = null;
+  try { body = await handle.readEntry(nm); } catch (e) { return ''; }
+  if (!body || !body.length) return '';
+  let t = '';
+  try { t = textFromBytes(body); } catch (e) { return ''; }
+  if (!t) return '';
+  const cap = Number(limit) || 4000000;
+  if (t.length > cap) t = t.slice(0, cap);
+  if (entry) entry.text = t;
+  return t;
+}
+
+/* Запись архива: чем её показывать — разметкой, кодом или простым текстом. */
+export function entryMode(name) {
+  if (docKind(name) === 'md') return 'md';
+  if (isCodeName(name)) return 'code';
+  if (isHtmlName(name)) return 'page';
+  return isTextName(name) ? 'text' : 'other';
+}
+
+export function renderEntryHtml(text, name) {
+  const m = entryMode(name);
+  if (m === 'md') return renderMarkdown(text);
+  if (m === 'code') return renderCodeFile(text, name);
+  return renderPlain(text);
+}
+
+/* Целиком ли архив: проверка по байтам — тем же правилом, что и в службе. */
+export { zipWhole };
+
+/* Единое правило для тела панели предпросмотра — в облаке и в беседе одинаково.
+   Посередине показываем только одиночную вещь: картинку, подсказку или надпись
+   «открываем…». Как только на экране перечень записей архива, содержимое идёт
+   сверху обычным потоком: строки стоят рядом, как в списке, и никуда не тянутся. */
+export function centerBody({ busy = false, note = '', single = false, list = 0 } = {}) {
+  return !list && (busy || !!note || single);
+}
+
+/* ---------- Снимок веб-страницы одним файлом (mhtml, mht) ----------
+
+   Такой файл устроен как письмо: сверху служебная обёртка, внутри — сама
+   страница и её составные части (картинки, стили). Если показать его как
+   есть, на экране будет мусор из служебных строк. Поэтому разворачиваем:
+   находим саму страницу, а картинки и стили вшиваем внутрь ссылками прямо
+   в файле. Разбор общий — и для отдельного файла, и для записи в архиве, и
+   в облаке, и в беседе. */
+
+function bytesToText(bytes, cs) {
+  try { return new TextDecoder(cs || 'utf-8').decode(bytes); } catch (e) {}
+  try { return new TextDecoder('utf-8').decode(bytes); } catch (e) { return ''; }
+}
+
+function binToBytes(bin) {
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 0xff;
+  return out;
+}
+
+function qpText(s, cs) {
+  const src = String(s || '').replace(/=\r?\n/g, '');
+  const bytes = [];
+  for (let i = 0; i < src.length; i++) {
+    const ch = src.charAt(i);
+    if (ch === '=' && /^[0-9A-Fa-f]{2}$/.test(src.substr(i + 1, 2))) {
+      bytes.push(parseInt(src.substr(i + 1, 2), 16));
+      i += 2;
+    } else if (ch.charCodeAt(0) > 0xff) {
+      const u8 = unescape(encodeURIComponent(ch));
+      for (let k = 0; k < u8.length; k++) bytes.push(u8.charCodeAt(k) & 0xff);
+    } else {
+      bytes.push(ch.charCodeAt(0) & 0xff);
+    }
+  }
+  return bytesToText(new Uint8Array(bytes), cs);
+}
+
+/* Часть письма превращаем в ссылку «data:». */
+function mhtmlDataUri(p) {
+  if (!p) return '';
+  if (p.uri) return p.uri;
+  try {
+    const raw = p.b64 ? p.data : binToBytes(unescape(encodeURIComponent(p.text || '')));
+    let bin = '';
+    for (let i = 0; i < raw.length; i++) bin += String.fromCharCode(raw[i]);
+    p.uri = 'data:' + (p.ct || 'application/octet-stream') + ';base64,' + btoa(bin);
+  } catch (e) { p.uri = ''; }
+  return p.uri;
+}
+
+function mhtmlText(p, cs) {
+  if (!p) return '';
+  if (p.text != null) return p.text;
+  try { return bytesToText(p.data, cs || p.cs || 'utf-8'); } catch (e) { return ''; }
+}
+
+/* Приводим адрес к сравнимому виду: без домена, хвоста и лишних слэшей. */
+function mhtmlNorm(u) {
+  let s = String(u == null ? '' : u).trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/');
+  try { s = decodeURI(s); } catch (e) {}
+  try { s = decodeURIComponent(s); } catch (e) {}
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '');
+  s = s.replace(/[?#][\s\S]*$/, '');
+  s = s.replace(/^\.\//, '').replace(/\/{2,}/g, '/').replace(/^\/+/, '');
+  return s.toLowerCase();
+}
+
+/* Снимок одним файлом узнаём и по имени, и по содержимому. */
+export function isMhtmlText(text, name) {
+  const nm = String(name || '').toLowerCase();
+  const e = nm.slice(nm.lastIndexOf('.') + 1).split('?')[0].split('#')[0];
+  if (e === 'mhtml' || e === 'mht') return true;
+  return /multipart\/related/i.test(String(text || '').slice(0, 4000));
+}
+
+/* Пояснение к развёрнутому снимку: получилось — говорим об этом, не
+   получилось — так и пишем, показывая исходный текст. */
+export function mhtmlNote(ok) {
+  return ok
+    ? 'Это снимок веб-страницы, сохранённый одним файлом (mhtml): развернул его и вшил картинки и стили внутрь — страница показана как есть.'
+    : 'Это снимок веб-страницы, сохранённый одним файлом: его составные части в файл не попали, поэтому страница не рисуется — показываю исходный текст.';
+}
+
+/* Разворачиваем снимок в одну самостоятельную страницу. Возвращаем саму
+   страницу и число вшитых частей; пустая страница — развернуть не вышло. */
+export function mhtmlToHtml(text, fallbackCs) {
+  const bm = /boundary\s*=\s*"?([^";\r\n]+)"?/i.exec(String(text || '').slice(0, 8000));
+  if (!bm) return { html: '', inlined: 0 };
+  const chunks = String(text).split('--' + bm[1]);
+  let page = '';
+  let pageLoc = '';
+  const byFull = {};
+  const byBase = {};
+  const byCid = {};
+  for (const part of chunks) {
+    const he = part.search(/\r?\n\r?\n/);
+    if (he < 0) continue;
+    const head = part.slice(0, he);
+    /* Хвост части — строка границы письма. Отрезаем только её в самом конце:
+       внутри части такая строка может быть обычным содержимым — например,
+       строка оформления, начинающаяся с двух минусов. */
+    const body = part.slice(he).replace(/^\r?\n\r?\n/, '')
+      .replace(new RegExp('\\r?\\n--' + String(bm[1]).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(--)?[ \\t]*\\r?\\n?[\\s\\S]*$'), '');
+    const ct = ((/content-type\s*:\s*([^;\r\n]+)/i.exec(head) || [])[1] || '').trim().toLowerCase();
+    const cte = ((/content-transfer-encoding\s*:\s*([^\r\n;]+)/i.exec(head) || [])[1] || '').trim().toLowerCase();
+    const cs = ((/charset\s*=\s*"?([^";\r\n]+)"?/i.exec(head) || [])[1] || '').trim() || fallbackCs || 'utf-8';
+    const cid = ((/content-id\s*:\s*<([^>]+)>/i.exec(head) || [])[1] || '').trim();
+    const loc = ((/content-location\s*:\s*([^\r\n]+)/i.exec(head) || [])[1] || '').trim();
+    let textPart = '';
+    let item = null;
+    if (/base64/.test(cte)) {
+      let bin = '';
+      try { bin = atob(body.replace(/[^A-Za-z0-9+/=]/g, '')); } catch (e) { bin = ''; }
+      const bytes = binToBytes(bin);
+      textPart = bytesToText(bytes, cs);
+      item = { ct: ct || 'application/octet-stream', data: bytes, b64: true, cs: cs };
+    } else if (/quoted-printable/.test(cte)) {
+      textPart = qpText(body, cs);
+      item = { ct: ct || 'text/plain', text: textPart, b64: false, cs: cs };
+    } else {
+      try { textPart = decodeURIComponent(escape(body)); } catch (e) { textPart = body; }
+      item = { ct: ct || 'text/plain', text: textPart, b64: false, cs: cs };
+    }
+    if (/^text\/html/.test(ct)) {
+      if (!page) { page = textPart; pageLoc = loc; }
+      continue;
+    }
+    if (cid) byCid[cid] = item;
+    if (loc) {
+      const key = mhtmlNorm(loc);
+      if (key && !byFull[key]) byFull[key] = item;
+      const base = key.split('/').pop();
+      if (base) {
+        if (byBase[base] === undefined) byBase[base] = item;
+        else if (byBase[base] !== item) byBase[base] = null;
+      }
+    }
+  }
+  if (!page) return { html: '', inlined: 0 };
+  const pageDir = mhtmlNorm(String(pageLoc).replace(/[^/]*$/, ''));
+
+  const lookup = (ref, baseLoc) => {
+    const r = String(ref == null ? '' : ref).trim();
+    if (!r || /^data:/i.test(r) || /^cid:/i.test(r) || /^#/.test(r) || /^mailto:/i.test(r) || /^javascript:/i.test(r)) return null;
+    const own = baseLoc === undefined ? String(pageLoc) : String(baseLoc || '');
+    const cands = [];
+    const push = (x) => { if (x && cands.indexOf(x) < 0) cands.push(x); };
+    const n = mhtmlNorm(r);
+    push(n);
+    const dir = mhtmlNorm(own.replace(/[^/]*$/, ''));
+    if (dir) push(mhtmlNorm(dir + '/' + n));
+    if (pageDir) push(mhtmlNorm(pageDir + '/' + n));
+    for (let i = 0; i < cands.length; i++) { if (byFull[cands[i]]) return byFull[cands[i]]; }
+    const nb = n.split('/').pop();
+    if (nb && byBase[nb]) return byBase[nb];
+    return null;
+  };
+
+  let inlined = 0;
+
+  const cssOf = (p) => {
+    if (p.css != null) return p.css;
+    let css = mhtmlText(p, 'utf-8');
+    css = String(css || '').replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/gi, (all, q, ref) => {
+      const got = lookup(ref, p.loc);
+      if (!got) return all;
+      const uri = mhtmlDataUri(got);
+      return uri ? 'url("' + uri + '")' : all;
+    });
+    p.css = css;
+    return css;
+  };
+
+  /* Стили из письма вставляем прямо в страницу. */
+  page = page.replace(/<link\b[^>]*>/gi, (tag) => {
+    if (!/stylesheet/i.test(tag)) return tag;
+    const m = /href\s*=\s*(["'])([^"']+)\1/i.exec(tag);
+    if (!m) return tag;
+    const p = lookup(m[2]);
+    if (!p || !/text\/css/i.test(p.ct || '')) return tag;
+    inlined++;
+    return '<style>' + cssOf(p) + '</style>';
+  });
+
+  /* Наборы картинок под разный экран. */
+  page = page.replace(/(\bsrcset\s*=\s*)(["'])([^"']+)\2/gi, (all, pre, q, val) => {
+    const segs = String(val).split(',').map((seg) => {
+      const t = seg.trim();
+      if (!t) return seg;
+      const sp = t.split(/\s+/);
+      const p = lookup(sp[0]);
+      if (p) {
+        const uri = mhtmlDataUri(p);
+        if (uri) { sp[0] = uri; inlined++; }
+      }
+      return sp.join(' ');
+    });
+    return pre + q + segs.join(', ') + q;
+  });
+
+  /* Обычные ссылки на картинки и файлы. */
+  page = page.replace(/(\b(?:src|href|poster|background)\s*=\s*)(["'])([^"']+)\2/gi, (all, pre, q, ref) => {
+    const p = lookup(ref);
+    if (!p) return all;
+    const uri = mhtmlDataUri(p);
+    if (!uri) return all;
+    inlined++;
+    return pre + q + uri + q;
+  });
+
+  /* Ссылки внутри стилей самой страницы. */
+  page = page.replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/gi, (all, q, ref) => {
+    const p = lookup(ref);
+    if (!p) return all;
+    const uri = mhtmlDataUri(p);
+    if (!uri) return all;
+    inlined++;
+    return 'url("' + uri + '")';
+  });
+
+  /* Внутренние «cid:» ссылки, если они есть. */
+  for (const key in byCid) {
+    const uri = mhtmlDataUri(byCid[key]);
+    if (!uri) continue;
+    const before = page;
+    page = page.split('cid:' + key).join(uri);
+    page = page.split(encodeURIComponent('cid:' + key)).join(uri);
+    if (page !== before) inlined++;
+  }
+
+  if (!/charset=/i.test(page.slice(0, 3000))) {
+    if (/<head[^>]*>/i.test(page)) page = page.replace(/<head([^>]*)>/i, '<head$1><meta charset="utf-8">');
+    else page = '<meta charset="utf-8">' + page;
+  }
+  return { html: page, inlined: inlined };
+}

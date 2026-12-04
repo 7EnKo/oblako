@@ -125,7 +125,7 @@
   function openDir(dir) { go('#/files/' + encodeURIComponent(dir)); }
   function openItem(item, dir) {
     if (item.isdir) openDir(join(dir, item.server_filename));
-    else viewer = { item, dir };   /* файл открываем в окне показа */
+    else viewer = { item, dir, hidden: false };   /* файл открываем в окне показа */
   }
 
   function submitSearch() {
@@ -482,7 +482,10 @@
       {/if}
 
       {#if viewer}
-        <FileView item={viewer.item} on:close={() => (viewer = null)} />
+        <FileView item={viewer.item} hidden={viewer.hidden}
+                  on:hide={() => (viewer = { item: viewer.item, dir: viewer.dir, hidden: true })}
+                  on:show={() => (viewer = { item: viewer.item, dir: viewer.dir, hidden: false })}
+                  on:close={() => (viewer = null)} />
       {/if}
     </div>
   </div>

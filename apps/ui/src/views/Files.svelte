@@ -157,8 +157,9 @@
           {#if item.isdir}
             <button class="chip" style="flex:1;justify-content:center" on:click={() => act(item)}>Открыть</button>
           {:else}
-            <button class="chip" on:click={() => toggle(item)}>{isPicked(item) ? '✓ выбрано' : 'Выбрать'}</button>
-            <button class="chip" style="flex:1;justify-content:center" on:click={() => download(item)}>Скачать</button>
+            <button class="chip" style="flex:1;justify-content:center" on:click={() => act(item)}>Открыть</button>
+            <button class="chip" on:click={() => download(item)}>Скачать</button>
+            <button class="chip" class:on={isPicked(item)} title="Отметить файл для общего действия" on:click={() => toggle(item)}>{isPicked(item) ? '✓' : 'Выбрать'}</button>
           {/if}
         </div>
       </div>
