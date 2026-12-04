@@ -14,6 +14,8 @@ PORT = 8790
 CACHE = '/var/cache/tb-preview'
 MAXBYTES = 300 * 1024 * 1024
 CACHE_TTL = 1800
+NGINX_CACHE = '/var/cache/nginx/tbfiles'   # копии файлов беседы у веб-сервера
+PURGE_TOKEN_FILE = '/etc/tb-purge.token'  # слово-ключ для очистки кэшей
 MAXTEXT = 400000
 TEXT_STEP = 4 * 1024 * 1024     # порция догрузки большого текста: крупнее — значит меньше остановок
 HEAD_BYTES = 400000          # сколько байт читаем от начала: и вид файла, и начало текста
@@ -266,25 +268,17 @@ def _pull(url, cookie='', depth=0):
 
 def open_upstream(url, cookie='', headers=None, depth=0):
     """Открыть файл у службы и вернуть ответ, НЕ вычитывая его целиком:
-       так скачивание начинается сразу, даже если файл большой."""
+       так скачивание начинается сразу, даже если файл большой.
+
+       Кусочное чтение здесь больше не пробуем. Раньше на каждый файл уходил
+       лишний поход в службу («первый кусок»), а небольшой файл от него не
+       выигрывал — только ждал лишние секунды. Теперь обычный файл уходит
+       одним потоком, а куски остаются лишь для больших файлов (см. stream_file)
+       и для тех случаев, где нужна именно часть файла — оглавление архива,
+       начало документа, продолжение текста."""
     import http.client
     import ssl
     extra = dict(headers or {})
-    # Сначала один кусок: из него сразу видно размер, а небольшой файл
-    # приходит целиком. Большой добираем остальными кусками в несколько потоков.
-    try:
-        _head0, _tot0 = read_span(url, cookie, 0, CHUNK)
-        if _head0 and _tot0 and len(_head0) >= _tot0:
-            _log('файл забран одним куском:', len(_head0))
-            open(path, 'wb').write(_head0)
-            return _head0
-        if _head0 and _tot0 and len(_head0) < _tot0 <= MAXBYTES:
-            data = _parallel_pull(url, cookie, _tot0, _head0)
-            _log('файл забран кусками сразу:', len(data), 'байт')
-            open(path, 'wb').write(data)
-            return data
-    except Exception as e:
-        _log('кусками сразу не вышло, беру как раньше:', type(e).__name__, str(e)[:60])
     sp = urllib.parse.urlsplit(url)
     host = (sp.hostname or '').lower()
     path_q = (sp.path or '/') + (('?' + sp.query) if sp.query else '')
@@ -344,7 +338,64 @@ def cache_path(url, cookie):
     return os.path.join(CACHE, key + ext)
 
 
+def _save_cache(path, data):
+    """Кладём файл в местную копию: повторный показ обойдётся без похода в службу.
+       Пишем через промежуточное имя, чтобы неполовина не попала в копию."""
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        tmp = path + '.part'
+        with open(tmp, 'wb') as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _purge_dir(path):
+    """Стираем содержимое каталога с копиями; сам каталог оставляем на месте.
+       Возвращаем, сколько копий убрали и сколько места это освободило."""
+    n = 0
+    size = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for f in files:
+                fp = os.path.join(root, f)
+                try:
+                    size += os.path.getsize(fp)
+                except Exception:
+                    pass
+                try:
+                    os.remove(fp)
+                    n += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return {'копий': n, 'байт': size}
+
+
+def _purge_allowed(srv):
+    """Очистку принимаем только с самой машины и только по слову-ключу,
+       которое приписывает наш же веб-сервер: снаружи её не вызвать."""
+    try:
+        if srv.client_address[0] not in ('127.0.0.1', '::1', 'localhost'):
+            return False
+    except Exception:
+        return False
+    want = ''
+    try:
+        with open(PURGE_TOKEN_FILE, 'r', encoding='utf-8') as fh:
+            want = fh.read().strip()
+    except Exception:
+        return False
+    got = (srv.headers.get('X-Tb-Purge') or '').strip()
+    return bool(want) and got == want
+
+
 CHUNK = 1024 * 1024          # обычный размер куска при чтении по частям
+# С какого размера файл выгоднее тянуть кусками сразу. Ниже этого порога один
+# поток быстрее: лишние походы в службу дороже, чем выигрыш от параллельности.
+BIG_PIECES = 8 * 1024 * 1024
 ARCHIVE_EXT = {'zip', 'apk', 'jar', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'war', 'ipa', 'cbz'}
 TAR_EXT = {'tar'}
 GZ_TAR_EXT = {'tgz', 'tbz2', 'txz'}
@@ -894,7 +945,8 @@ class H(BaseHTTPRequestHandler):
         self.send(code, json.dumps(obj, ensure_ascii=False))
 
     def stream_file(self, u, name):
-        """Файл уходит в браузер сразу, кусками, с именем из ответа службы."""
+        """Файл уходит в браузер сразу, с именем из ответа службы. Небольшие
+           файлы — одним потоком; куски — только для больших."""
         rng = self.headers.get('Range') or ''
         ck = self.headers.get('Cookie') or ''
         # Если файл уже приезжал для просмотра — отдаём его сразу, без нового похода в службу.
@@ -928,7 +980,7 @@ class H(BaseHTTPRequestHandler):
         hdrs = {'Range': rng} if rng else {}
         self.close_connection = True
         try:
-            conn, r = open_upstream(u, self.headers.get('Cookie') or '', hdrs)
+            conn, r = open_upstream(u, ck, hdrs)
         except Exception as e:
             return self.js({'error': 'файл не скачался: ' + type(e).__name__}, 502)
         up = {}
@@ -945,6 +997,41 @@ class H(BaseHTTPRequestHandler):
         fname = with_ext(name or '', head, u)
         e2 = ext_of_name(fname)
         ctype = CTYPE.get(e2) or up.get('content-type') or 'application/octet-stream'
+        try:
+            total = int(up.get('content-length') or 0)
+        except Exception:
+            total = 0
+        # Большой файл тянем кусками сразу: их немного, зато приезжают враз.
+        # Всё, что меньше порога (фото, значки, превью), отдаём одним потоком.
+        if (not rng) and total >= BIG_PIECES and total <= MAXBYTES:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            try:
+                data = _parallel_pull(u, ck, total)
+            except Exception as e:
+                _log('большой файл кусками не вышел:', type(e).__name__, str(e)[:60])
+                return self.js({'error': 'файл не скачался: ' + type(e).__name__}, 502)
+            try:
+                _save_cache(cp, data)
+            except Exception:
+                pass
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Content-Disposition', cd_header(fname, True))
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            if self.command != 'HEAD':
+                try:
+                    for i in range(0, len(data), 65536):
+                        self.wfile.write(data[i:i + 65536])
+                except Exception:
+                    pass
+            return
         self.send_response(r.status)
         self.send_header('Content-Type', ctype)
         if up.get('content-length'):
@@ -963,13 +1050,22 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
+        # Обычный путь: один поток, сразу в браузер. Небольшую вещь заодно
+        # кладём в копию — повторный показ обойдётся совсем без службы.
+        keep = None
+        if not rng and total and total <= BIG_PIECES:
+            keep = bytearray()
         try:
             self.wfile.write(head)
+            if keep is not None:
+                keep.extend(head)
             while True:
                 chunk = r.read(65536)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
+                if keep is not None and len(keep) < BIG_PIECES:
+                    keep.extend(chunk)
         except Exception:
             pass
         finally:
@@ -977,14 +1073,48 @@ class H(BaseHTTPRequestHandler):
                 conn.close()
             except Exception:
                 pass
+        if keep is not None and total and len(keep) == total:
+            try:
+                _save_cache(cp, bytes(keep))
+            except Exception:
+                pass
 
     def do_POST(self):
         _log("запрос POST", self.path[:120])
-        if urllib.parse.urlsplit(self.path).path in ("/session", "/tbview/session"):
+        sp = urllib.parse.urlsplit(self.path)
+        if sp.path in ("/session", "/tbview/session"):
             return _session_save(self)
+        if sp.path.rstrip('/') in ("/purge", "/tbview/purge"):
+            return self._purge(sp)
         self.send_response(405)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def _purge(self, sp):
+        """Стираем копии, которые держим на нашем сервере, чтобы беседа
+           собиралась прямо из хранилища — и была видна настоящая скорость.
+           «files»/«answers» — копии файлов беседы у веб-сервера;
+           «preview» — временные копии просмотра; «all» — и то и другое."""
+        if not _purge_allowed(self):
+            return self.js({'error': 'очистка недоступна'}, 403)
+        q = urllib.parse.parse_qs(sp.query)
+        what = (q.get('what', ['all'])[0] or 'all').strip().lower()
+        if what not in ('files', 'answers', 'preview', 'all'):
+            return self.js({'error': 'неизвестный кэш'}, 400)
+        out = {'ok': True, 'what': what}
+        if what in ('files', 'answers', 'all'):
+            out['файлы'] = _purge_dir(NGINX_CACHE)
+            # Веб-сервер держит в памяти список своих копий: после нашей уборки
+            # он иначе спотыкался бы об уже убранные файлы. Тихо перечитываем
+            # настройку — обслуживание при этом не прерывается.
+            try:
+                subprocess.run(['systemctl', 'reload', 'nginx'], capture_output=True, timeout=30)
+            except Exception:
+                pass
+        if what in ('preview', 'all'):
+            out['просмотр'] = _purge_dir(CACHE)
+        _log('очистка кэшей на сервере:', json.dumps(out, ensure_ascii=False))
+        return self.js(out)
 
     def do_GET(self):
         _log("запрос GET", self.path[:200], "от", self.client_address[0])
