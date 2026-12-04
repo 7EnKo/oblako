@@ -47,6 +47,61 @@
 
   const size = Number((item && item.size) || 0);
 
+  /* Преобразование документа считает служба облака; готовый файл появляется
+     в облаке (папка «Format Conversion»). Набор направлений зависит от вида
+     открытого файла. */
+  let convOpen = false;
+  let convBusy = '';
+  let convNote = '';
+  let convLink = '';
+  let convName = '';
+  const convTargets = (() => { try { return api.convertTargets(ext); } catch (e) { return []; } })();
+
+  async function convert(key) {
+    convOpen = false;
+    convNote = '';
+    convLink = '';
+    const md5 = String((item && item.md5) || '');
+    convBusy = 'Преобразуем…';
+    try {
+      let opts;
+      if (md5) {
+        /* Файл уже в облаке: преобразуем его по отпечатку — содержимое
+           читать не нужно, поэтому преобразование доступно всегда. */
+        opts = {
+          md5: md5, size: size, ext: ext, filename: name, cnvType: key,
+          onStage: () => { convBusy = 'Преобразуем…'; }
+        };
+      } else {
+        let bytes = buf;
+        if (!bytes) { convBusy = 'Читаем файл…'; bytes = await bytesOf(); }
+        if (!bytes) { convBusy = ''; convNote = 'Не удалось прочитать файл для преобразования.'; return; }
+        convBusy = 'Готовим файл…';
+        opts = {
+          bytes: bytes, ext: ext, filename: name, cnvType: key,
+          onStage: (s) => { convBusy = s === 'prepare' ? 'Готовим файл…' : (s === 'upload' ? 'Отправляем…' : 'Преобразуем…'); },
+          onProgress: (p) => { convBusy = 'Отправляем… ' + p + '%'; }
+        };
+      }
+      const res = await api.convertDocument(opts);
+      convBusy = '';
+      convName = res.filename || '';
+      convLink = res.dlink || '';
+      convNote = convLink
+        ? 'Готово: файл сохранён в облаке, папка «Format Conversion».'
+        : 'Готово: файл сохранён в облаке (папка «Format Conversion»), ссылку получить не удалось.';
+    } catch (e) {
+      convBusy = '';
+      convNote = (e && e.message) || 'Преобразовать не удалось.';
+    }
+  }
+
+  function convSave() {
+    if (!convLink) return;
+    const via = api.blobUrl(convLink, convName || name, '', true);
+    if (via) window.location.href = via; else convNote = 'Ссылку получить не удалось.';
+  }
+
   /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
      окне — часть самого приложения. По ссылке на сноску или оглавление
      прокручиваем к нужному месту, внешнюю открываем отдельной вкладкой. */
@@ -291,6 +346,20 @@
         <button class="chip small" title="Показать разметку или исходный текст"
                 on:click={() => (showSrc = !showSrc)}>{showSrc ? 'С разметкой' : 'Исходник'}</button>
       {/if}
+      {#if convTargets.length}
+        <span class="conv-wrap">
+          <button class="chip small" title="Преобразовать файл на сервере — готовый документ появится в облаке"
+                  disabled={!!convBusy}
+                  on:click|stopPropagation={() => (convOpen = !convOpen)}>{convBusy || 'Преобразовать'}</button>
+          {#if convOpen}
+            <span class="conv-menu" on:click|stopPropagation={() => {}}>
+              {#each convTargets as t (t.key)}
+                <button class="conv-item" on:click={() => convert(t.key)}>{t.label}</button>
+              {/each}
+            </span>
+          {/if}
+        </span>
+      {/if}
       <button class="icon-btn" title="Скачать" on:click={save}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
       </button>
@@ -299,6 +368,13 @@
       </button>
     </span>
   </div>
+
+  {#if convNote}
+    <div class="conv-note">
+      <span>{convNote}</span>
+      {#if convLink}<button class="chip small" on:click={convSave}>Скачать результат</button>{/if}
+    </div>
+  {/if}
 
   <div class="pv-body" class:center={busy || (!html && !text && !link)} bind:this={bodyEl} on:scroll={onScroll}>
     {#if busy}

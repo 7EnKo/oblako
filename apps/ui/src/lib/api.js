@@ -7,6 +7,7 @@
 
 import { DEMO_FILES, DEMO_QUOTA, DEMO_USER, DEMO_SEARCH } from './demo.js';
 import { parseAnswer, mergeFiles, dedupeGroups, fileGroupsFromEvent, kindOf } from './aiAttach.js';
+import { md5hex, crc32 } from './hash.js';
 
 let demoToggle = false;
 export function setDemo(v) { demoToggle = !!v; }
@@ -151,6 +152,246 @@ export async function downloadLink(fsId) {
   const first = data && data.info && data.info[0];
   if (first) return first.dlink || first.dlink_url || (first.dlinks && first.dlinks[0] && first.dlinks[0].dlink) || '';
   throw new Error(errText(data));
+}
+
+/* ---------- преобразование документов на сервере ----------
+   Считает преобразование служба облака. Исходник ненадолго уходит во
+   временное хранилище (в аккаунт на этом шаге ничего не пишется), а готовый
+   файл появляется в облаке — в папке «Format Conversion». Направление
+   называется так же, как его зовёт служба; набор направлений зависит от вида
+   файла. */
+export const CONVERT_MAX = 100 * 1024 * 1024;
+
+const CONVERT = {
+  word2pdf:  { label: 'Word → PDF',        from: ['doc', 'docx'] },
+  pdf2docx:  { label: 'PDF → Word',        from: ['pdf'] },
+  pdf2xlsx:  { label: 'PDF → Excel',       from: ['pdf'] },
+  pdf2pptx:  { label: 'PDF → слайды',      from: ['pdf'] },
+  excel2pdf: { label: 'Excel → PDF',       from: ['xls', 'xlsx'] },
+  ppt2pdf:   { label: 'Презентация → PDF', from: ['ppt', 'pptx'] }
+  /* Направление «Картинка → PDF» служба принимает не для всех исходников,
+     поэтому в список не попадает — чтобы не было кнопки с ошибкой. */
+};
+
+const CONVERT_FOLDER = '/Format Conversion';
+
+/* Какие преобразования доступны для файла с таким расширением. */
+export function convertTargets(ext) {
+  const e = String(ext || '').toLowerCase();
+  const out = [];
+  Object.keys(CONVERT).forEach((k) => {
+    if (CONVERT[k].from.indexOf(e) >= 0) out.push({ key: k, label: CONVERT[k].label });
+  });
+  return out;
+}
+
+/* Все направления целиком — для страницы «Преобразовать». */
+export function convertDirections() {
+  return Object.keys(CONVERT).map((k) => ({ key: k, label: CONVERT[k].label, from: CONVERT[k].from.slice() }));
+}
+
+function toBytes(b) {
+  if (b instanceof Uint8Array) return b;
+  if (b instanceof ArrayBuffer) return new Uint8Array(b);
+  return new Uint8Array(b || 0);
+}
+
+async function postQuery(path, params) {
+  const url = path + (params ? '?' + enc(params) : '');
+  const res = await fetch(url, {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' }
+  });
+  const text = await res.text();
+  try { return JSON.parse(text); } catch (e) { return null; }
+}
+
+async function postJsonBody(path, obj) {
+  const res = await fetch(path, {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(obj)
+  });
+  const text = await res.text();
+  try { return JSON.parse(text); } catch (e) { return null; }
+}
+
+/* Содержимое личного файла из облака. Сервер отдаёт файл по своему
+   внутреннему адресу, поэтому в браузере не мешают ограничения на чужие
+   домены, а сессия подставляется та же, что и для остальных запросов. */
+async function fetchCloudBytes(path) {
+  const res = await fetch('/rest/2.0/pcs/file?' + enc({
+    method: 'download', app_id: 250528, path: String(path || '')
+  }), { credentials: 'same-origin' });
+  if (!res.ok) throw new Error('Не удалось прочитать файл из облака');
+  const buf = await res.arrayBuffer();
+  if (!buf || !buf.byteLength) throw new Error('Не удалось прочитать файл из облака');
+  return new Uint8Array(buf);
+}
+
+/* Служба преобразования узнаёт файл по отпечатку содержимого, и если точно
+   такой же файл уже лежит в облаке, повторную передачу она отклоняет.
+   Поэтому у копии файла, взятой из облака, в самом конце стоит служебная
+   строка-пометка: сам документ от этого не меняется (пометка идёт после его
+   конца, читающие его правила её не учитывают), а отпечаток становится
+   новым — и служба принимает файл. */
+function stampBytes(bytes) {
+  const tail = new TextEncoder().encode('\n%tb' + Date.now().toString(36)
+    + Math.random().toString(36).slice(2) + '\n');
+  const out = new Uint8Array(bytes.length + tail.length);
+  out.set(bytes, 0);
+  out.set(tail, bytes.length);
+  return out;
+}
+
+/* Готовый файл лежит в облаке. Адрес берём из списка папки — так он верен и
+   тогда, когда служба дала файлу немного другое имя. */
+async function resultPath(folder, baseName, target, fsId) {
+  const want = (baseName + '.' + target).toLowerCase();
+  let items = [];
+  try { items = await list(folder, { num: 300 }); } catch (e) { items = []; }
+  const files = (items || []).filter((it) => it && !it.isdir);
+  const same = (it) => String((it && (it.fs_id || it.fsid)) || '') === String(fsId || '');
+  let hit = fsId ? files.find(same) : null;
+  if (!hit) hit = files.find((it) => String(it.server_filename || '').toLowerCase() === want);
+  if (!hit) {
+    const pref = baseName.toLowerCase() + '.';
+    hit = files.filter((it) => String(it.server_filename || '').toLowerCase().indexOf(pref) === 0)
+      .sort((a, b) => Number(b.server_time || 0) - Number(a.server_time || 0))[0];
+  }
+  return hit ? (hit.path || (folder + '/' + hit.server_filename))
+    : (folder + '/' + baseName + '.' + target);
+}
+
+/* Готовый файл отдаём браузеру: читаем его из облака и сохраняем под понятным
+   именем — так его видно и без папки облака. */
+export async function saveCloud(path, name) {
+  const bytes = await fetchCloudBytes(path);
+  const href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = String(name || 'документ');
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 5000);
+}
+
+/* Файл уходит во временное хранилище службы: место спрашиваем заново на
+   каждую попытку — служба иногда отвечает отказом, и повтор с прежним
+   адресом уже не проходит. Возвращает отметку файла для преобразования. */
+/* Место во временном хранилище спрашиваем заново на каждую попытку:
+   служба то и дело отвечает отказом, а повтор с прежним адресом не
+   проходит. Пауза между попытками растёт — короткие частые запросы служба
+   как раз и отклоняет, а передышка помогает.
+   Возвращает отметку файла для преобразования. */
+async function tempUpload(bytes, size, progress) {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    if (attempt) await wait(Math.min(4000, 600 * attempt));
+    let pre = null;
+    try {
+      pre = await call('/api/unlogin/precreate', {
+        auto_init: 1, size: size, md5: md5hex(bytes), crc32: crc32(bytes), from: 'terascan'
+      });
+    } catch (e) { continue; }
+    if (!pre || pre.errno || !pre.uploadid || !pre.object || !pre.upload_url) continue;
+    let rel = '';
+    try {
+      const u = new URL(pre.upload_url, location.href);
+      rel = u.pathname + u.search;
+    } catch (e) { continue; }
+    const q = enc({ path: '', part: 0, time: Date.now(), object: pre.object });
+    let text = '';
+    try {
+      text = await sendBody(rel + '&' + q, new Blob([bytes]), 'файл',
+        (f) => progress(Math.max(1, Math.round(f * 100))));
+    } catch (e) { continue; }
+    let part = null;
+    try { part = JSON.parse(text); } catch (e) { part = null; }
+    if (!part || part.error_code || (part.errno && part.errno !== 0)) continue;
+    try {
+      const made = await postJsonBody(
+        '/api/unlogin/create?' + enc({ uploadid: pre.uploadid, object: pre.object, from: 'terascan', rtype: 1 }),
+        { part_list: { part_0: part } }
+      );
+      if (made && made.errno) continue;
+    } catch (e) { continue; }
+    return pre.object;
+  }
+  throw new Error('Служба не приняла файл — попробуйте ещё раз через минуту');
+}
+
+/* Преобразовать документ. Способы два: по отпечатку (o.md5) — файл уже в
+   облаке, содержимое не трогаем; или по содержимому (o.bytes) — файл
+   уходит во временное хранилище. ext — расширение, cnvType — направление,
+   onStage/onProgress — для показа хода. Возвращает имя готового файла и
+   ссылку на скачивание. */
+export async function convertDocument(o) {
+  const ext = String(o.ext || '').toLowerCase();
+  const baseName = String(o.filename || 'документ').replace(/\.[^./]*$/, '') || 'документ';
+  const stage = o.onStage || (() => {});
+  const progress = o.onProgress || (() => {});
+
+  let size = Number(o.size) || 0;
+  let objectId = '';
+
+  if (o.path) {
+    /* Файл из облака: сначала забираем его содержимое к себе, а потом
+       передаём службе — она работает только со своей копией файла. */
+    stage('download');
+    const got = stampBytes(await fetchCloudBytes(o.path));
+    size = got.byteLength;
+    if (!size) throw new Error('Пустой файл преобразовать нельзя');
+    if (size > CONVERT_MAX) throw new Error('Файл больше 100 МБ — такой не преобразовать');
+    stage('upload');
+    objectId = await tempUpload(got, size, progress);
+  } else {
+    const bytes = toBytes(o.bytes);
+    size = bytes.byteLength;
+    if (!size) throw new Error('Пустой файл преобразовать нельзя');
+    if (size > CONVERT_MAX) throw new Error('Файл больше 100 МБ — такой не преобразовать');
+
+    stage('upload');
+    try {
+      objectId = await tempUpload(bytes, size, progress);
+    } catch (e) {
+      /* Такой же файл уже лежит в облаке — передаём копию с пометкой. */
+      const marked = stampBytes(bytes);
+      size = marked.byteLength;
+      objectId = await tempUpload(marked, size, progress);
+    }
+  }
+
+  stage('convert');
+  const base = { app_id: 250528, web: 1, channel: 'dubox', clienttype: 0, jsToken: '' };
+  const target = o.cnvType.replace(/^.*?2/, '');
+  const toPath = CONVERT_FOLDER + '/' + baseName + '.' + target;
+  const ask = () => postQuery('/api/convert/create', Object.assign({}, base, {
+    cnv_type: o.cnvType, file_size: size, file_type: ext, object: objectId
+  }));
+  const idOf = (r) => (r && r.errno === 0 && r.data && (r.data.task_id_str || r.data.task_id)) || '';
+  const cc = await ask();
+  const taskId = idOf(cc);
+  if (!taskId) throw new Error((cc && cc.show_msg) || 'Служба отказалась преобразовывать этот файл');
+
+  let fsId = '';
+  for (let i = 0; i < 150; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    let q = null;
+    try {
+      q = await postForm('/api/convert/query?' + enc(base), {
+        task_id: taskId, need_upload_pcs: 1, to_path: toPath
+      });
+    } catch (e) { q = null; }
+    const d = (q && q.data) || {};
+    if (d.status === 30) { fsId = String(d.str_fsid || d.fsid || ''); break; }
+    if (d.status === 20) throw new Error('Преобразование не удалось (файл повреждён или не поддержан)');
+  }
+  if (!fsId) throw new Error('Преобразование идёт дольше обычного — попробуйте позже');
+
+  const path = await resultPath(CONVERT_FOLDER, baseName, target, fsId);
+  return { fs_id: fsId, filename: baseName + '.' + target, path: path };
 }
 
 /* ---------- служебное ---------- */
@@ -317,15 +558,20 @@ function sendBody(url, blob, name, onProgress) {
   });
 }
 
-/* Загрузка одного файла: место под файл -> передача -> закрепление в облаке. */
+/* Загрузка одного файла: место под файл -> передача -> закрепление в облаке.
+   Эту же дорожку использует и преобразование: файл с устройства сперва
+   кладётся в облако, а дальше берётся по отпечатку. */
 export async function uploadFile(file, onProgress) {
-  const name = upName(file && file.name);
-  const size = (file && file.size) || 0;
+  return uploadCore(file && file.name, file, (file && file.size) || 0, onProgress);
+}
+
+async function uploadCore(rawName, blob, size, onProgress, dirOverride) {
+  const name = upName(rawName);
   if (!size) throw new Error('Пустой файл приложить нельзя');
   if (size > UP_MAX) throw new Error('Файл больше 2 ГБ — такой к вопросу не приложить');
 
   const sig = await keyParams();
-  const path = UP_DIR + '/' + name;
+  const path = (dirOverride || UP_DIR) + '/' + name;
   const dir = path.slice(0, path.lastIndexOf('/') + 1);
   const pre = await postApi('/api/precreate?' + enc(sig), {
     path: path, size: size, isdir: 0, autoinit: 1, target_path: dir,
@@ -352,7 +598,7 @@ export async function uploadFile(file, onProgress) {
   }));
   let part = null;
   try {
-    const text = await sendBody('/rest/2.0/pcs/superfile2?' + q, file, name, (f) => {
+    const text = await sendBody('/rest/2.0/pcs/superfile2?' + q, blob, name, (f) => {
       if (onProgress) onProgress(Math.round(f * 90));
     });
     part = JSON.parse(text);

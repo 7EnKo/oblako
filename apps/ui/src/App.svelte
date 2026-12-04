@@ -8,6 +8,7 @@
   import Ai from './views/Ai.svelte';
   import Share from './views/Share.svelte';
   import FileView from './views/FileView.svelte';
+  import Convert from './views/Convert.svelte';
   import * as accounts from './lib/accounts.js';
 
   export let demo = false;
@@ -105,6 +106,8 @@
       route = { name: 'ai', arg: rest ? decodeURIComponent(rest) : '' };
     } else if (h.indexOf('#/share') === 0) {
       route = { name: 'share', arg: h.slice(7).replace(/^[?]/, '') };
+    } else if (h.indexOf('#/convert') === 0) {
+      route = { name: 'convert', arg: '' };
     } else if (h.indexOf('#/files') === 0) {
       const rest = h.slice(7).replace(/^\//, '');
       route = { name: 'files', arg: rest ? decodeURIComponent(rest) : '/' };
@@ -314,6 +317,9 @@
     <button class="nav-item" class:on={route.name === 'ai'} on:click={() => go('#/ai')}>
       <span class="ico">✨</span> ИИ-агент
     </button>
+    <button class="nav-item" class:on={route.name === 'convert'} on:click={() => go('#/convert')}>
+      <span class="ico">🔁</span> Преобразовать
+    </button>
 
     {#if route.name === 'ai' && $msgNav}
       <button class="nav-item sub" class:on={$msgNav.open} on:click={$msgNav.toggle}>
@@ -467,6 +473,8 @@
         <Search key={route.arg} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {:else if route.name === 'ai'}
         <Ai {demo} chat={route.arg} />
+      {:else if route.name === 'convert'}
+        <Convert {demo} />
       {:else if route.name === 'share'}
         <Share arg={route.arg} />
       {:else}
