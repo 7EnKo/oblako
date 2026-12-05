@@ -1788,18 +1788,35 @@ export async function serviceShareUrl(f) {
   return location.origin + '/ai/share/agent?' + q.toString();
 }
 
-/* Адрес, по которому файл открывается у нас: своя страница с предпросмотром
-   и скачиванием. Она надёжнее страницы сервиса: та часто отвечает
-   «Сервер перегружен, попробуйте позже». */
-export function shareLink(f) {
+/* Публичная ссылка на файл: страница предпросмотра и прямой адрес самого
+   файла. Ссылку выдаёт наш сервер (по паролю сайта — выдаёт тот, кто делится),
+   а открывается она уже без пароля: доступ закрывает только сама метка и её
+   срок. В адресе нет слов, из-за которых ссылку срезают блокировщики рекламы.
+   Возвращает { url — страница предпросмотра, dl — прямая ссылка на файл }. */
+export async function shareLink(f, hours) {
   const src = (f && typeof f === 'object') ? f : { doc_id: f };
   const docId = String(src.doc_id || '');
-  if (!docId) return '';
-  const q = new URLSearchParams({ doc_id: docId });
-  const name = (src.filename || src.title || src.name || '');
-  if (name) q.set('name', String(name));
-  if (src.size) q.set('size', String(src.size));
-  return location.origin + '/cloud/#/share?' + q.toString();
+  if (!docId) return null;
+  const raw = await rawUrlOf(f, {
+    chatId: src.chat_id || src.chatId || '',
+    queryId: src.query_id || src.queryId || '',
+    filename: String(src.filename || src.title || src.name || '')
+  });
+  if (!raw) throw new Error('Служба не отдала этот файл — ссылку не собрать');
+  const body = { u: realUrl(raw) };
+  const name = String(src.filename || src.title || src.name || '');
+  if (name) body.name = name;
+  if (src.size) body.size = String(src.size);
+  if (hours) body.hours = String(hours);
+  const res = await fetch('/api/sharelink', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body)
+  });
+  let d = {};
+  try { d = await res.json(); } catch (e) { d = {}; }
+  if (!res.ok || !d || !d.url) throw new Error((d && d.msg) || 'Ссылку не выдало');
+  return { url: d.url, dl: d.dl, exp: d.exp };
 }
 
 /* ---------- просмотр содержимого через местного помощника ---------- */

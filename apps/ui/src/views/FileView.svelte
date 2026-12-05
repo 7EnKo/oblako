@@ -436,6 +436,23 @@
       else note = 'Ссылку на файл получить не удалось.';
     } catch (e) { note = 'Не удалось начать скачивание.'; }
   }
+
+  /* «Поделиться»: наш сервер выдаёт публичную ссылку, а открывается она уже
+     без пароля сайта. На странице есть предпросмотр и кнопка «Скачать». */
+  async function shareIt() {
+    if (!item || !item.fs_id) { note = 'У этого файла нет ссылки, которой можно поделиться.'; return; }
+    note = 'Готовим ссылку…';
+    try {
+      const s = await api.shareLink({ doc_id: item.fs_id, filename: name, size });
+      if (!s || !s.url) { note = 'Ссылку собрать не вышло.'; return; }
+      let on = false;
+      try { await navigator.clipboard.writeText(s.url); on = true; } catch (e) { on = false; }
+      note = (on ? 'Ссылка скопирована: ' : 'Ссылка: ') + s.url;
+      try { window.open(s.url, '_blank', 'noopener'); } catch (e) { /* вкладку мог заслонить запрет всплывающих окон — ссылка уже скопирована */ }
+    } catch (e) {
+      note = (e && e.message) ? e.message : 'Поделиться не получилось.';
+    }
+  }
 </script>
 
 <svelte:window on:keydown={onKey} />
@@ -457,6 +474,8 @@
     {#if size}<span class="pv-pages">{humanSize(size)}</span>{/if}
     {#if pageOn && pagesN > 1}<span class="pv-count">{page + 1} / {pagesN}</span>{/if}
     <span class="pv-tools">
+      <button class="chip small" title="Поделиться файлом — ссылка открывается без пароля сайта"
+              on:click|stopPropagation={shareIt}>Поделиться</button>
       {#if mode === 'docx' && buf}
         <button class="chip small" title="Упрощённый вид из стилей документа или страницы — как в Word"
                 on:click={toWord}>{pageOn ? 'Упрощённый вид' : 'Как в Word'}</button>

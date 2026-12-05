@@ -118,7 +118,7 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .f-meta{font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px}
 
 .rows{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;background:var(--panel)}
-.row{display:grid;grid-template-columns:34px 1fr 120px 130px 46px;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px}
+.row{display:grid;grid-template-columns:34px 1fr 120px 130px 82px;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px}
 .row:last-child{border-bottom:0}
 .row:hover{background:var(--panel-2)}
 .row.on{background:var(--accent-soft)}
@@ -128,7 +128,7 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .row .r-date{color:var(--muted);font-size:13px}
 .row .r-act{opacity:0;transition:opacity .15s}
 .row:hover .r-act{opacity:1}
-.rows-head{display:grid;grid-template-columns:34px 1fr 120px 130px 46px;gap:12px;padding:10px 14px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--line);background:var(--panel-2)}
+.rows-head{display:grid;grid-template-columns:34px 1fr 120px 130px 82px;gap:12px;padding:10px 14px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--line);background:var(--panel-2)}
 
 .ico-box{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;font-size:11px;font-weight:700;color:#0b1220;flex:0 0 auto}
 .i-folder{background:#5b7cfa}
@@ -165,7 +165,7 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   .side{position:fixed;left:0;top:0;bottom:0;width:260px;transform:translateX(-100%);transition:transform .2s;z-index:30}
   .side.open{transform:none;box-shadow:var(--shadow)}
   .burger{display:grid !important}
-  .row,.rows-head{grid-template-columns:30px 1fr 92px 46px}
+  .row,.rows-head{grid-template-columns:30px 1fr 92px 76px}
   .row .r-date,.rows-head .h-date{display:none}
   .quota{display:none}
 }

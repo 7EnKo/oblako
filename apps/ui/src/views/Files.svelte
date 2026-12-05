@@ -82,6 +82,26 @@
     picked = [];
   }
 
+  /* «Поделиться»: наш сервер выдаёт публичную ссылку, а открывается она уже
+     без пароля сайта. На самой странице есть предпросмотр и кнопка «Скачать»,
+     с которой тоже можно скопировать прямой адрес файла. */
+  async function share(item) {
+    notice = '';
+    if (demo) { notice = 'В предпросмотре «Поделиться» отключено — здесь только вид интерфейса.'; return; }
+    if (!item || !item.fs_id) { notice = 'У этого файла нет ссылки, которой можно поделиться.'; return; }
+    notice = 'Готовим ссылку…';
+    try {
+      const s = await api.shareLink({ doc_id: item.fs_id, filename: item.server_filename, size: item.size });
+      if (!s || !s.url) { notice = 'Ссылку собрать не вышло.'; return; }
+      let on = false;
+      try { await navigator.clipboard.writeText(s.url); on = true; } catch (e) { on = false; }
+      notice = (on ? 'Ссылка скопирована: ' : 'Ссылка: ') + s.url;
+      try { window.open(s.url, '_blank', 'noopener'); } catch (e) { /* вкладку мог заслонить запрет всплывающих окон — ссылка уже скопирована */ }
+    } catch (e) {
+      notice = (e && e.message) ? e.message : 'Поделиться не получилось.';
+    }
+  }
+
   function setSort(by) { if (sort === by) asc = !asc; else { sort = by; asc = false; } }
 
   function sizeOf(item) { return item.isdir ? '' : humanSize(item.size); }
@@ -153,12 +173,13 @@
           <span>{humanDate(item.server_ctime).slice(0, 10)}</span>
         </div>
 
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
           {#if item.isdir}
             <button class="chip" style="flex:1;justify-content:center" on:click={() => act(item)}>Открыть</button>
           {:else}
             <button class="chip" style="flex:1;justify-content:center" on:click={() => act(item)}>Открыть</button>
             <button class="chip" on:click={() => download(item)}>Скачать</button>
+            <button class="chip" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
             <button class="chip" class:on={isPicked(item)} title="Отметить файл для общего действия" on:click={() => toggle(item)}>{isPicked(item) ? '✓' : 'Выбрать'}</button>
           {/if}
         </div>
@@ -185,7 +206,10 @@
         <span class="r-size">{item.isdir ? 'папка' : sizeOf(item)}</span>
         <span class="r-date">{humanDate(item.server_ctime).slice(0, 16)}</span>
         {#if !item.isdir}
-          <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
+          <div class="r-acts" style="display:flex;gap:6px;justify-content:flex-end">
+            <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
+            <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
+          </div>
         {:else}
           <span></span>
         {/if}

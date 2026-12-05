@@ -1983,14 +1983,20 @@
     if (busy) { busy = false; syncCurrent(); }
   }
 
-  /* «Поделиться»: открываем доступ к файлу и сразу открываем вкладку
-     с нашей страницей файла — там есть предпросмотр и скачивание. */
+  /* «Поделиться»: открываем доступ к файлу, получаем публичную ссылку и сразу
+     кладём её в буфер обмена. Ссылка открывается без пароля сайта; на самой
+     странице есть предпросмотр и кнопка «Скачать», с которой тоже можно
+     скопировать прямой адрес файла. */
   async function share(f) {
     if (!f || !f.doc_id) { say('У этого файла нет ссылки, которой можно поделиться'); return; }
     try {
       await api.fileShare(f.doc_id, true);
-      const link = api.shareLink(f);
-      if (link) window.open(link, '_blank', 'noopener');
+      const s = await api.shareLink(f);
+      if (!s || !s.url) { say('Ссылку собрать не вышло'); return; }
+      let on = false;
+      try { await navigator.clipboard.writeText(s.url); on = true; } catch (e) { on = false; }
+      say((on ? 'Ссылка скопирована — откройте её кому нужно. ' : 'Ссылка: ') + s.url);
+      try { window.open(s.url, '_blank', 'noopener'); } catch (e) { /* вкладку мог заслонить запрет всплывающих окон — ссылка уже скопирована */ }
     } catch (e) {
       say((e && e.message) || 'Поделиться не получилось');
     }
