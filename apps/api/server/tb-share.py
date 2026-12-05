@@ -436,7 +436,8 @@ class H(BaseHTTPRequestHandler):
         try:
             with open(PLACEHOLDER, 'rb') as f:
                 data = f.read()
-            return self._out(200, data, 'text/html; charset=utf-8')
+            return self._out(200, data, 'text/html; charset=utf-8',
+                             {'Pragma': 'no-cache', 'Expires': '0'})
         except Exception:
             return self._out(200, TPL_EMPTY, 'text/html; charset=utf-8')
 
@@ -591,7 +592,8 @@ class H(BaseHTTPRequestHandler):
 
     def _plain(self, ref, p, query, want_html=False):
         nm = str(p.get('name') or 'file')
-        host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
+        # ссылки ведут на основной домен: страница открывается и с других наших адресов
+        host = MAIN_HOST
         dl = 'https://' + host + '/f/' + ref
         entry = _q(query, 'entry').strip()
         text = ''
@@ -736,7 +738,7 @@ class H(BaseHTTPRequestHandler):
             body = '<p class="note">%s</p>' % _h.escape(
                 note or 'Для таких файлов предпросмотра нет — скачайте файл кнопкой «Скачать».')
 
-        host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
+        host = MAIN_HOST
         direct = 'https://' + host + '/f/' + ref
         txturl = 'https://' + host + '/t/' + ref
         till = time.strftime('%d.%m.%Y %H:%M', time.localtime(exp)) if exp else ''
@@ -747,9 +749,11 @@ class H(BaseHTTPRequestHandler):
         if on_root:
             rootbox = ('<div class="foot" style="border-top:1px solid #2a2f3a">'
                        '<b>Этот файл сейчас показывается на главной странице.</b> '
-                       'Постоянный адрес, без пути и без параметров: <span class="url">%s</span>'
-                       '<div class="mini">Чтобы показать на главной другой файл — откройте его '
-                       'страницу и нажмите там кнопку «Показать этот файл на главной».</div></div>'
+                       'Постоянные адреса без пути и без параметров: <span class="url">%s</span>'
+                       '<div class="mini">Тот же файл открывается и по адресу <span class="url">'
+                       'https://konstant.tech/</span> — это свежий адрес, если читалка запомнила '
+                       'старую версию страницы. Чтобы показать другой файл — откройте его страницу '
+                       'и нажмите там кнопку «Показать этот файл на главной».</div></div>'
                        % _h.escape(bare))
         else:
             rootbox = ('<div class="foot" style="border-top:1px solid #2a2f3a">'
@@ -765,9 +769,11 @@ class H(BaseHTTPRequestHandler):
             kind=_h.escape(LABEL.get(kind, 'файл')) + ((' · ' + _sz(total)) if _sz(total) else ''),
             tok=ref, body=body, openbtn=openbtn, direct=_h.escape(direct),
             txturl=_h.escape(txturl), till=_h.escape(till), rootbox=rootbox)
-        hdr = ({} if on_root else {'X-Content-Type-Options': 'nosniff',
-                                   'Referrer-Policy': 'no-referrer',
-                                   'X-Robots-Tag': 'noindex, nofollow'})
+        # с «голого» корня отдаём как раньше и просим вообще не запоминать страницу
+        hdr = ({'Pragma': 'no-cache', 'Expires': '0'} if on_root else
+               {'X-Content-Type-Options': 'nosniff',
+                'Referrer-Policy': 'no-referrer',
+                'X-Robots-Tag': 'noindex, nofollow'})
         return self._out(200, page, 'text/html; charset=utf-8', hdr)
 
 
@@ -805,8 +811,9 @@ a{{color:#9fb4ff}}
 </style></head>
 <body><div class="wrap"><div class="card">
 <h1>Готово: на главной странице теперь файл «{nm}»</h1>
-<div>Адрес, который открывает именно этот файл (сам домен, без пути и без параметров):</div>
+<div>Адреса, которые открывают именно этот файл (сам домен, без пути и без параметров):</div>
 <span class="url">{bare}</span>
+<span class="url">https://konstant.tech/</span>
 <div class="mini">Обычная страница этого файла: <a href="{page}">{page}</a></div>
 <div class="mini">Чтобы показать на главной другой файл — откройте его страницу и нажмите на ней ту же кнопку.</div>
 <a class="btn" href="{bare}">Открыть главную</a>
