@@ -39,6 +39,7 @@ PORT = 8793
 KEY_FILE = '/etc/tb-share.key'
 STORE_FILE = '/etc/tb-share-links.json'   # короткий код -> сама метка
 STORE_LOCK = threading.Lock()
+SUB_HOST = os.environ.get('TB_SHARE_SUB', 'files.konstant.tech').strip()   # отдельный хост для ссылок
 VIEW = 'http://127.0.0.1:8790'          # служба показа: умеет отдать файл
 TTL_HOURS = 6 * 24                      # срок ссылки по умолчанию
 TEXT_LIMIT = 300000                     # сколько знаков файла показываем на странице
@@ -392,10 +393,13 @@ class H(BaseHTTPRequestHandler):
         host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
         base = 'https://' + host
         tail = '/' + _slug(name) if _slug(name) else ''
+        sub = ('https://' + SUB_HOST + '/?p=' + code) if SUB_HOST else ''
+        sub_t = ('https://' + SUB_HOST + '/?t=' + code) if SUB_HOST else ''
         return self._out(200, json.dumps({'errno': 0,
-                                          'url': base + '/p/' + code + '.html',
+                                          'url': sub or (base + '/p/' + code + '.html'),
+                                          'page': base + '/p/' + code + '.html',
                                           'dl': base + '/f/' + code,
-                                          'txt': base + '/t/' + code + '.html',
+                                          'txt': sub_t or (base + '/t/' + code + '.html'),
                                           'txt_raw': base + '/t/' + code,
                                           'tok': base + '/s/' + tok, 'exp': exp},
                                          ensure_ascii=False),
