@@ -493,6 +493,16 @@ class H(BaseHTTPRequestHandler):
         else:
             out = (head + '\nСодержимое простым текстом показать не вышло — '
                    'файл можно скачать по ссылке выше.\n')
+        # Если сюда заходит браузер или робот-читалка (они просят именно html),
+        # отдаём такую же безобидную страницу без скриптов — многие читалки
+        # разбирают только html, и простой текст для них выглядит как ошибка.
+        accept = (self.headers.get('Accept') or '').lower()
+        if 'text/html' in accept:
+            return self._out(200, TPL_MIN.format(nm=_h.escape(nm), dl=_h.escape(dl),
+                                                 body=_h.escape(out)),
+                             'text/html; charset=utf-8',
+                             {'X-Content-Type-Options': 'nosniff',
+                              'X-Robots-Tag': 'noindex, nofollow'})
         return self._out(200, out, 'text/plain; charset=utf-8',
                          {'X-Content-Type-Options': 'nosniff',
                           'X-Robots-Tag': 'noindex, nofollow'})
@@ -622,6 +632,30 @@ class H(BaseHTTPRequestHandler):
                          {'X-Content-Type-Options': 'nosniff',
                           'Referrer-Policy': 'no-referrer',
                           'X-Robots-Tag': 'noindex, nofollow'})
+
+
+TPL_MIN = """<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{nm} — текст файла</title>
+<style>
+body{{margin:0;padding:20px 14px 40px;background:#12141a;color:#e8eaf0;
+  font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}}
+.wrap{{max-width:900px;margin:0 auto}}
+h1{{font-size:17px;margin:0 0 6px;overflow-wrap:anywhere}}
+a{{color:#9fb4ff}}
+pre{{margin:14px 0 0;padding:12px;background:#0d0f14;border:1px solid #2a2f3a;border-radius:10px;
+  overflow:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;
+  overflow-wrap:anywhere}}
+</style></head>
+<body><div class="wrap">
+<h1>{nm}</h1>
+<div><a href="{dl}" download>Скачать файл</a></div>
+<pre>{body}</pre>
+</div></body></html>
+"""
 
 
 PAGE = """<!doctype html>
