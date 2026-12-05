@@ -7,11 +7,14 @@
 (share, pshare, share_id). Файл берёт служба показа, которая уже умеет
 отдавать файлы с печенками аккаунта, — своей работы с чужими ключами здесь нет.
 
-Адреса одной и той же ссылки:
-  /s/<метка>   — страница предпросмотра (без пароля)
-  /f/<метка>   — сам файл, на скачивание (без пароля, годится для копирования)
-  /v/<метка>   — те же байты, но для показа внутри страницы
-  /mint        — выдача ссылки (только по паролю сайта, зовётся из клиента)
+Адреса одной и той же ссылки (клиенту выдаётся короткий читаемый код,
+длинная метка остаётся для уже разосланных ссылок):
+  /p/<код>[/имя] — страница предпросмотра (без пароля, без скриптов)
+  /t/<код>[/имя] — тот же файл простым текстом (для читалок и роботов)
+  /f/<код>       — сам файл, на скачивание
+  /v/<код>       — те же байты, но для показа внутри страницы
+  /s/<метка>     — то же, что /p/, но по длинной метке (старые ссылки)
+  /mint          — выдача ссылки (только по паролю сайта, зовётся из клиента)
 """
 import base64
 import hashlib
@@ -20,6 +23,8 @@ import html as _h
 import json
 import os
 import re
+import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -29,8 +34,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8793
 KEY_FILE = '/etc/tb-share.key'
+STORE_FILE = '/etc/tb-share-links.json'   # короткий код -> сама метка
+STORE_LOCK = threading.Lock()
 VIEW = 'http://127.0.0.1:8790'          # служба показа: умеет отдать файл
 TTL_HOURS = 6 * 24                      # срок ссылки по умолчанию
+TEXT_LIMIT = 300000                     # сколько знаков файла показываем на странице
 MAX_HOURS = 6 * 24                      # подпись на сами файлы живёт около 7 суток
 
 IMG = set('jpg jpeg png gif webp bmp svg avif heic heif jfif ico'.split())
@@ -91,6 +99,66 @@ def check(token):
         return p
     except Exception:
         return None
+
+
+# ---------- короткие коды ----------
+
+def _store_read():
+    try:
+        with open(STORE_FILE, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _store_write(d):
+    tmp = STORE_FILE + '.new'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(d, f, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp, STORE_FILE)
+        os.chmod(STORE_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _store_make(payload):
+    now = time.time()
+    abc = 'abcdefghijkmnpqrstuvwxyz23456789'
+    with STORE_LOCK:
+        d = {k: v for k, v in _store_read().items() if int(v.get('exp', 0)) > now}
+        code = ''
+        for _ in range(60):
+            code = ''.join(secrets.choice(abc) for _ in range(10))
+            if code not in d:
+                break
+        d[code] = payload
+        _store_write(d)
+    return code
+
+
+def _store_get(code):
+    with STORE_LOCK:
+        d = _store_read()
+    p = d.get(code)
+    if not p or int(p.get('exp', 0)) < time.time():
+        return None
+    return p
+
+
+_TR = {'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e', 'ж': 'zh', 'з': 'z',
+       'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm', 'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r',
+       'с': 's', 'т': 't', 'у': 'u', 'ф': 'f', 'х': 'h', 'ц': 'c', 'ч': 'ch', 'ш': 'sh',
+       'щ': 'sch', 'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya'}
+
+
+def _slug(n):
+    """Читаемый хвост адреса: имя файла латиницей, без пробелов и лишних знаков."""
+    s = str(n or '').lower()
+    s = ''.join(_TR.get(ch, ch) for ch in s)
+    s = re.sub(r'[^a-z0-9._-]+', '-', s).strip('-._')
+    return s[:48]
 
 
 # ---------- мелочи ----------
@@ -234,18 +302,21 @@ class H(BaseHTTPRequestHandler):
         path = sp.path
         if path.startswith('/mint'):
             return self._mint(sp.query, None)
-        for pref, act in (('/s/', 'page'), ('/v/', 'view'), ('/f/', 'file')):
+        for pref, act in (('/s/', 'page'), ('/p/', 'page'), ('/v/', 'view'),
+                          ('/f/', 'file'), ('/t/', 'text')):
             if not path.startswith(pref):
                 continue
-            tok = path[len(pref):].split('/')[0].strip()
-            if not tok:
+            ref = urllib.parse.unquote(path[len(pref):].split('/')[0].strip())
+            if not ref:
                 return self._out(404, 'Ссылка не подходит.\n', 'text/plain; charset=utf-8')
-            p = check(tok)
+            p = check(ref) or _store_get(ref)
             if not p:
                 return self._out(403, 'Ссылка не подходит или срок её истёк.\n',
                                  'text/plain; charset=utf-8')
             if act == 'page':
-                return self._page(tok, p, sp.query)
+                return self._page(ref, p, sp.query)
+            if act == 'text':
+                return self._plain(ref, p, sp.query)
             return self._relay(p, _q(sp.query, 'entry'), inline=(act == 'view'))
         return self._out(404, 'Нет такой страницы.\n', 'text/plain; charset=utf-8')
 
@@ -294,11 +365,17 @@ class H(BaseHTTPRequestHandler):
             hours = TTL_HOURS
         hours = max(1, min(hours, MAX_HOURS))
         exp = int(time.time()) + hours * 3600
-        tok = sign({'u': u, 'name': name, 'size': size, 'exp': exp})
+        payload = {'u': u, 'name': name, 'size': size, 'exp': exp}
+        tok = sign(payload)
+        code = _store_make(payload)
         host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
         base = 'https://' + host
-        return self._out(200, json.dumps({'errno': 0, 'url': base + '/s/' + tok,
-                                          'dl': base + '/f/' + tok, 'exp': exp},
+        tail = '/' + _slug(name) if _slug(name) else ''
+        return self._out(200, json.dumps({'errno': 0,
+                                          'url': base + '/p/' + code + tail,
+                                          'dl': base + '/f/' + code,
+                                          'txt': base + '/t/' + code + tail,
+                                          'tok': base + '/s/' + tok, 'exp': exp},
                                          ensure_ascii=False),
                          'application/json; charset=utf-8')
 
@@ -351,9 +428,78 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    # ----- текст файла -----
+
+    def _direct_bytes(self, u, limit):
+        r = _hop(u, 'bytes=0-%d' % (limit - 1), 90)
+        try:
+            return r.read(limit)
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+    def _read_text(self, u, name, limit=TEXT_LIMIT):
+        """Возвращает (текст, вид): сперва спрашиваем службу показа, а если она
+        не справилась — читаем файл прямо по его адресу."""
+        d = _view_json('/inspect', u, name, {})
+        kind = (d or {}).get('kind') or ''
+        if kind == 'text':
+            parts = [d.get('text') or '']
+            nxt = d.get('next')
+            have = len(parts[0])
+            for _ in range(40):
+                if not nxt or have >= limit:
+                    break
+                d2 = _view_json('/more', u, name, {'from': nxt})
+                t = (d2 or {}).get('text') or ''
+                if not t:
+                    break
+                parts.append(t)
+                have += len(t)
+                nxt = (d2 or {}).get('next')
+            return ''.join(parts), 'text'
+        if _ext(name) in TXT:
+            try:
+                txt = self._direct_bytes(u, limit).decode('utf-8', 'replace')
+                if txt.strip():
+                    return txt, 'text'
+            except Exception:
+                pass
+        return '', kind
+
+    def _plain(self, ref, p, query):
+        nm = str(p.get('name') or 'file')
+        host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
+        dl = 'https://' + host + '/f/' + ref
+        entry = _q(query, 'entry').strip()
+        text = ''
+        if entry:
+            d = _view_json('/piece', p['u'], nm, {'entry': entry})
+            text = (d or {}).get('text') or ''
+        if not text.strip():
+            text, _k = self._read_text(p['u'], nm, 600000)
+        if not text.strip():
+            d = _view_json('/inspect', p['u'], nm, {})
+            if (d or {}).get('kind') == 'zip':
+                rows = [str(e.get('name') or '') + '\t' + _sz(e.get('size'))
+                        for e in (d.get('entries') or [])]
+                if rows:
+                    text = 'В архиве записей: %d\n' % len(rows) + '\n'.join(rows)
+        head = 'Файл: %s\nПрямая ссылка: %s\n' % (nm, dl)
+        if text.strip():
+            out = head + '\n' + text.rstrip('\n') + '\n'
+        else:
+            out = (head + '\nСодержимое простым текстом показать не вышло — '
+                   'файл можно скачать по ссылке выше.\n')
+        return self._out(200, out, 'text/plain; charset=utf-8',
+                         {'X-Content-Type-Options': 'nosniff',
+                          'X-Robots-Tag': 'noindex, nofollow'})
+
     # ----- страница предпросмотра -----
 
-    def _page(self, tok, p, query):
+    def _page(self, ref, p, query):
         nm = str(p.get('name') or 'file')
         e_nm = _h.escape(nm)
         ext = (_ext(nm) or 'файл').upper()[:4]
@@ -393,6 +539,17 @@ class H(BaseHTTPRequestHandler):
                 else:
                     note = 'Содержимое посмотреть не вышло — файл можно скачать.'
 
+        # текст показываем целиком: страницу читают и роботы, которым нужен
+        # весь файл, а не только первая порция
+        if kind != 'text' and _ext(nm) in TXT:
+            alt, k2 = self._read_text(p['u'], nm)
+            if k2 == 'text' and alt.strip():
+                kind, text, nxt, note = 'text', alt, None, ''
+        elif kind == 'text' and nxt:
+            more, _k = self._read_text(p['u'], nm)
+            if len(more) > len(text or ''):
+                text, nxt, note = more, None, ''
+
         if kind == 'archive' and entry:
             d = _view_json('/piece', p['u'], nm, {'entry': entry})
             text = (d or {}).get('text') or ''
@@ -403,22 +560,22 @@ class H(BaseHTTPRequestHandler):
         body = ''
         if kind == 'image':
             body = ('<p class="note">Если картинка не показалась — скачайте её кнопкой «Скачать».</p>'
-                    '<img class="media" src="/v/%s" alt="%s">' % (tok, e_nm))
+                    '<img class="media" src="/v/%s" alt="%s">' % (ref, e_nm))
         elif kind == 'video':
             body = ('<video class="media" controls playsinline preload="metadata" src="/v/%s"></video>'
-                    '<p class="note">Если видео не запускается — скачайте его кнопкой «Скачать».</p>' % tok)
+                    '<p class="note">Если видео не запускается — скачайте его кнопкой «Скачать».</p>' % ref)
         elif kind == 'audio':
             body = ('<audio controls src="/v/%s"></audio>'
-                    '<p class="note">Если звук не играет — скачайте файл кнопкой «Скачать».</p>' % tok)
+                    '<p class="note">Если звук не играет — скачайте файл кнопкой «Скачать».</p>' % ref)
         elif kind == 'pdf':
-            body = '<iframe class="pdf" src="/v/%s" title="%s"></iframe>' % (tok, e_nm)
+            body = '<iframe class="pdf" src="/v/%s" title="%s"></iframe>' % (ref, e_nm)
         elif kind == 'text':
             if text:
                 body = '<pre class="code">%s</pre>' % _h.escape(text)
                 if nxt:
                     body += ('<p class="note">Показано начало%s. '
-                             '<a class="btn" href="/s/%s?from=%s">Показать продолжение</a></p>'
-                             % ((' из ' + _sz(total)) if _sz(total) else '', tok, _h.escape(str(nxt))))
+                             '<a class="btn" href="/p/%s?from=%s">Показать продолжение</a></p>'
+                             % ((' из ' + _sz(total)) if _sz(total) else '', ref, _h.escape(str(nxt))))
                 elif _sz(total):
                     body += '<p class="note">Показан весь файл — %s.</p>' % _sz(total)
             else:
@@ -429,13 +586,13 @@ class H(BaseHTTPRequestHandler):
                 for e in entries:
                     n2 = str(e.get('name') or '')
                     enc = urllib.parse.quote(n2, safe='')
-                    rows += ('<div class="rowwrap"><a class="row%s" href="/s/%s?entry=%s">'
+                    rows += ('<div class="rowwrap"><a class="row%s" href="/p/%s?entry=%s">'
                              '<span class="ext2">%s</span><span class="nm2">%s</span>'
                              '<span class="sz">%s</span></a>'
                              '<a class="dlc" href="/f/%s?entry=%s">скачать</a></div>'
-                             % (' on' if n2 == entry else '', tok, enc,
+                             % (' on' if n2 == entry else '', ref, enc,
                                 _h.escape((_ext(n2) or 'файл').upper()[:4]), _h.escape(n2),
-                                _sz(e.get('size')), tok, enc))
+                                _sz(e.get('size')), ref, enc))
                 body = ('<div class="ziphead">В архиве записей: %d</div>%s'
                         % (len(entries), rows))
                 if text:
@@ -450,15 +607,17 @@ class H(BaseHTTPRequestHandler):
                 note or 'Для таких файлов предпросмотра нет — скачайте файл кнопкой «Скачать».')
 
         host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
-        direct = 'https://' + host + '/f/' + tok
+        direct = 'https://' + host + '/f/' + ref
+        txturl = 'https://' + host + '/t/' + ref
         till = time.strftime('%d.%m.%Y %H:%M', time.localtime(exp)) if exp else ''
         openbtn = ('<a class="btn" href="/v/%s" target="_blank" rel="noreferrer">Открыть отдельно</a>'
-                   % tok) if kind in ('image', 'video', 'audio', 'pdf') else ''
+                   % ref) if kind in ('image', 'video', 'audio', 'pdf') else ''
 
         page = PAGE.format(
             title=e_nm, ext=_h.escape(ext), name=e_nm,
             kind=_h.escape(LABEL.get(kind, 'файл')) + ((' · ' + _sz(total)) if _sz(total) else ''),
-            tok=tok, body=body, openbtn=openbtn, direct=_h.escape(direct), till=_h.escape(till))
+            tok=ref, body=body, openbtn=openbtn, direct=_h.escape(direct),
+            txturl=_h.escape(txturl), till=_h.escape(till))
         return self._out(200, page, 'text/html; charset=utf-8',
                          {'X-Content-Type-Options': 'nosniff',
                           'Referrer-Policy': 'no-referrer',
@@ -523,6 +682,7 @@ pre.code{{margin:0;padding:12px;background:#0d0f14;border:1px solid #2a2f3a;bord
 <div class="bd">{body}</div>
 <div class="foot">Прямая ссылка на файл — её можно копировать и открывать без входа на сайт:
   <span class="url">{direct}</span>
+  <div class="mini">Простой текст этого файла: <span class="url">{txturl}</span></div>
   <div class="mini">Ссылка действует до {till}.</div>
 </div>
 </div></div></body></html>
