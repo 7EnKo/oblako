@@ -15,6 +15,9 @@
   /v/<код>       — те же байты, но для показа внутри страницы
   /s/<метка>     — то же, что /p/, но по длинной метке (старые ссылки)
   /mint          — выдача ссылки (только по паролю сайта, зовётся из клиента)
+
+Клиенту выдаём адреса с окончанием .html: часть читалок открывает только то,
+что похоже на веб-страницу, а адрес без расширения считает файлом.
 """
 import base64
 import hashlib
@@ -281,6 +284,11 @@ class H(BaseHTTPRequestHandler):
     def _out(self, code, body, ctype, extra=None):
         if isinstance(body, str):
             body = body.encode('utf-8')
+        extra = dict(extra or {})
+        if code < 400:
+            # содержимое и так публичное: разрешаем читать его из браузера,
+            # иначе часть читалок получает «Failed to fetch» без ответа
+            extra.setdefault('Access-Control-Allow-Origin', '*')
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
@@ -302,11 +310,15 @@ class H(BaseHTTPRequestHandler):
         path = sp.path
         if path.startswith('/mint'):
             return self._mint(sp.query, None)
+        want_html = bool(re.search(r'\.html?$', urllib.parse.unquote(path), re.I))
         for pref, act in (('/s/', 'page'), ('/p/', 'page'), ('/v/', 'view'),
                           ('/f/', 'file'), ('/t/', 'text')):
             if not path.startswith(pref):
                 continue
-            ref = urllib.parse.unquote(path[len(pref):].split('/')[0].strip())
+            segs = [urllib.parse.unquote(s) for s in path[len(pref):].split('/') if s]
+            if not segs:
+                return self._out(404, 'Ссылка не подходит.\n', 'text/plain; charset=utf-8')
+            ref = re.sub(r'\.(html?|txt)$', '', segs[0], flags=re.I)
             if not ref:
                 return self._out(404, 'Ссылка не подходит.\n', 'text/plain; charset=utf-8')
             p = check(ref) or _store_get(ref)
@@ -316,7 +328,7 @@ class H(BaseHTTPRequestHandler):
             if act == 'page':
                 return self._page(ref, p, sp.query)
             if act == 'text':
-                return self._plain(ref, p, sp.query)
+                return self._plain(ref, p, sp.query, want_html)
             return self._relay(p, _q(sp.query, 'entry'), inline=(act == 'view'))
         return self._out(404, 'Нет такой страницы.\n', 'text/plain; charset=utf-8')
 
@@ -338,6 +350,15 @@ class H(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         self.do_GET()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Accept, Accept-Language, Range')
+        self.send_header('Access-Control-Max-Age', '600')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
     # ----- выдача ссылки -----
 
@@ -372,9 +393,10 @@ class H(BaseHTTPRequestHandler):
         base = 'https://' + host
         tail = '/' + _slug(name) if _slug(name) else ''
         return self._out(200, json.dumps({'errno': 0,
-                                          'url': base + '/p/' + code + tail,
+                                          'url': base + '/p/' + code + '.html',
                                           'dl': base + '/f/' + code,
-                                          'txt': base + '/t/' + code + tail,
+                                          'txt': base + '/t/' + code + '.html',
+                                          'txt_raw': base + '/t/' + code,
                                           'tok': base + '/s/' + tok, 'exp': exp},
                                          ensure_ascii=False),
                          'application/json; charset=utf-8')
@@ -469,7 +491,7 @@ class H(BaseHTTPRequestHandler):
                 pass
         return '', kind
 
-    def _plain(self, ref, p, query):
+    def _plain(self, ref, p, query, want_html=False):
         nm = str(p.get('name') or 'file')
         host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
         dl = 'https://' + host + '/f/' + ref
@@ -497,7 +519,7 @@ class H(BaseHTTPRequestHandler):
         # отдаём такую же безобидную страницу без скриптов — многие читалки
         # разбирают только html, и простой текст для них выглядит как ошибка.
         accept = (self.headers.get('Accept') or '').lower()
-        if 'text/html' in accept:
+        if want_html or 'text/html' in accept:
             return self._out(200, TPL_MIN.format(nm=_h.escape(nm), dl=_h.escape(dl),
                                                  body=_h.escape(out)),
                              'text/html; charset=utf-8',
