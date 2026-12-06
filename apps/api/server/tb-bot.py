@@ -57,6 +57,7 @@ DEFAULT_CONFIG = {
     'account': '1',
     'accounts': ['1', '2'],
     'default_chat': '',
+    'app_url': '',
     'access_code': '',
     'allowed': [],
     'settle_seconds': 8,
@@ -935,6 +936,10 @@ class Bot:
         self.offset = int(self.state.get('offset') or 0)
         self.agents = {}
         self.stop_all = threading.Event()
+        try:
+            self._cfg_mtime = os.path.getmtime(CONFIG_PATH)
+        except OSError:
+            self._cfg_mtime = None
         # Очередь отложенной отправки: её разбирает отдельный поток, поэтому
         # медленный ответ службы Telegram не задерживает приём сообщений.
         self.outq = []
@@ -942,6 +947,10 @@ class Bot:
         self.outq_cv = threading.Condition(self.outq_lock)
         self.sender = threading.Thread(target=self._sender_loop, daemon=True)
         self.sender.start()
+        # Отдельный сторож перечитывает настройки, как только их изменили
+        # из мини-приложения — тогда правки применяются за пару секунд.
+        self.watcher = threading.Thread(target=self._cfg_watch, daemon=True)
+        self.watcher.start()
 
     # ---------- состояние ----------
     def _load_state(self):
@@ -1025,6 +1034,36 @@ class Bot:
             except Exception as e:
                 log('опрос прервался:', str(e)[:150])
                 time.sleep(5)
+
+    # ---------- настройки на ходу ----------
+    def _cfg_watch(self):
+        """Лёгкий сторож: замечает правку настроек и сразу вводит её в дело."""
+        while not self.stop_all.is_set():
+            try:
+                self.reload_cfg()
+            except Exception as e:
+                log('настройки перечитать не удалось:', str(e)[:100])
+            time.sleep(3)
+
+    def reload_cfg(self):
+        """Перечитываем файл настроек, если он изменился: правки из мини-приложения
+        применяются без перезапуска. Работаем по ссылке на общий словарь."""
+        try:
+            m = os.path.getmtime(CONFIG_PATH)
+        except OSError:
+            return
+        if m == self._cfg_mtime:
+            return
+        self._cfg_mtime = m
+        new = load_config()
+        before = (self.cfg.get('bot_token'), self.cfg.get('telegram_host'),
+                  tuple(self.cfg.get('telegram_ips') or ()))
+        self.cfg.update(new)
+        after = (self.cfg.get('bot_token'), self.cfg.get('telegram_host'),
+                 tuple(self.cfg.get('telegram_ips') or ()))
+        if before != after:
+            self.tg = Telegram(self.cfg, good=getattr(self.tg, 'good', None))
+        log('настройки перечитаны')
 
     def post(self, fn, *args, **kw):
         """Отложенная отправка. Разбирает её отдельный поток, поэтому приём
@@ -1140,7 +1179,8 @@ class Bot:
                 '• ответ показываю по мере появления, готовые файлы присылаю отдельно.\n\n'
                 'Аккаунт и беседа:\n'
                 '• /acc — список аккаунтов; /acc <имя пользователя> — работать под выбранным;\n'
-                '• /chats — список бесед аккаунта; /chat <номер> — писать в выбранную; /new — начать новую.\n\n'
+                '• /chats — список бесед аккаунта; /chat <номер> — писать в выбранную; /new — начать новую;\n'
+                '• /app — открыть настройки бота кнопкой.\n\n'
                 'Ещё: /go — начать сразу, /stop — прервать, /status — что сейчас делается, /id — мой номер.')
             return
         if cmd == 'id':
@@ -1173,6 +1213,16 @@ class Bot:
             return
         if cmd == 'acc':
             self.cmd_acc(s, chat_id, args)
+            return
+        if cmd in ('app', 'menu', 'settings'):
+            url = str(self.cfg.get('app_url') or '')
+            if not url:
+                self.post(self.tg.send, chat_id, 'Приложение настройки ещё не подключено.')
+                return
+            kb = {'inline_keyboard': [[{'text': '⚙️ Настройки бота', 'web_app': {'url': url}}]]}
+            self.post(self.tg.call, 'sendMessage',
+                      {'chat_id': chat_id, 'text': 'Откройте настройки кнопкой ниже.',
+                       'reply_markup': kb}, tries=2)
             return
         if cmd == 'status':
             if s.running:

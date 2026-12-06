@@ -10,7 +10,8 @@
   "site_password": "пароль доступа к нашему серверу",
   "account": "1",
   "accounts": ["1", "2"],
-  "default_chat": ""
+  "default_chat": "",
+  "app_url": "https://<домен>/tbbot/ — адрес мини-приложения настроек",
   "access_code": "код приглашения: кому можно пользоваться ботом",
   "allowed": [],
   "settle_seconds": 8,
