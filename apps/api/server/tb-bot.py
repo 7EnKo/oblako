@@ -56,6 +56,7 @@ DEFAULT_CONFIG = {
     'site_password': '',
     'account': '1',
     'accounts': ['1', '2'],
+    'default_chat': '',
     'access_code': '',
     'allowed': [],
     'settle_seconds': 8,
@@ -91,6 +92,69 @@ def save_config(cfg, path=CONFIG_PATH):
         os.replace(tmp, path)
     except Exception as e:
         log('настройки сохранить не удалось:', str(e)[:120])
+
+
+# ------------------------------------------------- список аккаунтов
+
+ACCOUNTS_PATH = os.environ.get('TB_BOT_ACCOUNTS', '/etc/nginx/tb-accounts.json')
+
+
+def read_accounts(path=None):
+    """Список аккаунтов хранилища: номер, подпись и имя пользователя.
+    Берём из общей книги аккаунтов; если её нет — список пуст."""
+    out = []
+    try:
+        with open(path or ACCOUNTS_PATH, encoding='utf-8') as f:
+            d = json.load(f)
+        for a in (d.get('accounts') or []):
+            if isinstance(a, dict):
+                out.append({'id': str(a.get('id') or ''), 'label': str(a.get('label') or ''),
+                            'name': str(a.get('name') or '')})
+    except Exception:
+        out = []
+    return [a for a in out if a.get('id')]
+
+
+def account_hint(a, mark=''):
+    """Как показать аккаунт: подпись и имя пользователя."""
+    bits = []
+    if a.get('label'):
+        bits.append(str(a['label']))
+    if a.get('name'):
+        bits.append('@' + str(a['name']).lstrip('@'))
+    if not bits:
+        bits.append('аккаунт ' + str(a.get('id') or ''))
+    return '%s%s (номер %s)' % (mark, ' — '.join(bits), a.get('id') or '')
+
+
+def account_match(query, accs):
+    """Находим аккаунт по имени пользователя, подписи или номеру.
+    При неоднозначности возвращаем пусто — пусть человек уточнит."""
+    q = str(query or '').strip().lstrip('@').lower()
+    if not q:
+        return None
+    for a in accs:
+        if str(a.get('id') or '') == q:
+            return a
+    same = []
+    for a in accs:
+        for f in ('label', 'name'):
+            v = str(a.get(f) or '').strip().lstrip('@').lower()
+            if v and v == q:
+                same.append(a)
+                break
+    if len(same) == 1:
+        return same[0]
+    if len(same) > 1:
+        return None
+    part = []
+    for a in accs:
+        for f in ('label', 'name'):
+            v = str(a.get(f) or '').strip().lstrip('@').lower()
+            if v and q in v:
+                part.append(a)
+                break
+    return part[0] if len(part) == 1 else None
 
 
 # ------------------------------------------------------------------ связь
@@ -144,12 +208,14 @@ class Telegram:
     """Служба Telegram. Адреса перебираем сами: обычный вопрос имени на этой
     машине ведёт в сеть, откуда служба не отвечает."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, good=None):
         self.cfg = cfg
         self.host = cfg.get('telegram_host') or 'api.telegram.org'
         self.ips = [x for x in (cfg.get('telegram_ips') or []) if x]
         self.base = (cfg.get('api_base') or '').rstrip('/')
-        self.good = self.ips[0] if self.ips else None
+        # Последний рабочий адрес помним между запусками: перебор мёртвых
+        # адресов — главная причина задержек, а первый рабочий отвечает сразу.
+        self.good = (str(good) if good in self.ips else '') or (self.ips[0] if self.ips else None)
         self.lock = threading.Lock()
 
     def _conn(self, timeout, ip=None):
@@ -161,7 +227,7 @@ class Telegram:
         addr = ip or self.good or self.host
         return TlsTo(addr, self.host, 443, timeout, CTX)
 
-    def call(self, method, params=None, files=None, timeout=60):
+    def call(self, method, params=None, files=None, timeout=60, tries=1):
         token = self.cfg.get('bot_token') or ''
         path = '/bot%s/%s' % (token or 'test', method)
         headers = {'Host': self._host_header()}
@@ -173,28 +239,44 @@ class Telegram:
             headers['Content-Type'] = 'application/json'
         ip_list = [None] if self.base else ([self.good] + [x for x in self.ips if x != self.good] if self.good else self.ips)
         last = None
-        for ip in ip_list:
-            try:
-                conn = self._conn(timeout, ip)
-                conn.request('POST', path, body=body, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-                txt = raw.decode('utf-8', 'ignore')
+        for attempt in range(max(1, int(tries or 1))):
+            if attempt:
+                time.sleep(min(5, 1 + attempt))
+            for ip in ip_list:
                 try:
-                    obj = json.loads(txt)
-                except Exception:
-                    raise TgError('служба Telegram ответила непонятно: ' + txt[:120])
-                if not obj.get('ok'):
-                    raise TgError(obj.get('description') or 'служба отказала', obj.get('error_code'))
-                if ip:
-                    self.good = ip
-                return obj.get('result')
-            except TgError:
-                raise
-            except Exception as e:
-                last = e
-                if not self.base:
-                    log('адрес Telegram %s не отвечает: %s' % (ip or self.host, str(e)[:90]))
+                    conn = self._conn(timeout, ip)
+                    conn.request('POST', path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    txt = raw.decode('utf-8', 'ignore')
+                    try:
+                        obj = json.loads(txt)
+                    except Exception:
+                        raise TgError('служба Telegram ответила непонятно: ' + txt[:120])
+                    if not obj.get('ok'):
+                        code = obj.get('error_code')
+                        desc = obj.get('description') or 'служба отказала'
+                        # Служба просит подождать — это не отказ, а просьба;
+                        # выдерживаем паузу и идём дальше по списку адресов.
+                        if code == 429:
+                            ra = int((obj.get('parameters') or {}).get('retry_after') or 3)
+                            log('Telegram просит паузу %s с' % ra)
+                            time.sleep(min(60, max(1, ra)))
+                            last = TgError(desc, code)
+                            continue
+                        raise TgError(desc, code)
+                    if ip:
+                        self.good = ip
+                    return obj.get('result')
+                except TgError as e:
+                    if e.code == 429:
+                        last = e
+                        continue
+                    raise
+                except Exception as e:
+                    last = e
+                    if not self.base:
+                        log('адрес Telegram %s не отвечает: %s' % (ip or self.host, str(e)[:90]))
         raise TgError('служба Telegram недоступна: ' + str(last))
 
     def _host_header(self):
@@ -214,14 +296,14 @@ class Telegram:
             p['parse_mode'] = parse_mode
         if reply_to:
             p['reply_to_message_id'] = reply_to
-        return self.call('sendMessage', p, timeout=45)
+        return self.call('sendMessage', p, timeout=30, tries=2)
 
     def edit(self, chat_id, message_id, text, parse_mode=None):
         p = {'chat_id': chat_id, 'message_id': message_id, 'text': text,
              'disable_web_page_preview': True}
         if parse_mode:
             p['parse_mode'] = parse_mode
-        return self.call('editMessageText', p, timeout=45)
+        return self.call('editMessageText', p, timeout=30, tries=2)
 
     def delete(self, chat_id, message_id):
         try:
@@ -230,13 +312,13 @@ class Telegram:
             return None
 
     def get_file(self, file_id):
-        return self.call('getFile', {'file_id': file_id}, timeout=45)
+        return self.call('getFile', {'file_id': file_id}, timeout=45, tries=2)
 
     def send_document(self, chat_id, name, data, caption=None):
         fields = {'chat_id': chat_id}
         if caption:
             fields['caption'] = caption[:1000]
-        return self.call('sendDocument', fields, files={'document': (name, data)}, timeout=180)
+        return self.call('sendDocument', fields, files={'document': (name, data)}, timeout=240, tries=2)
 
     def download(self, file_path, limit=20 * 1024 * 1024):
         token = self.cfg.get('bot_token') or 'test'
@@ -825,8 +907,12 @@ class Session:
     def __init__(self, chat_id):
         self.chat_id = chat_id
         self.ai_chat_id = ''
+        self.chat_title = ''
         self.account = ''
         self.items = []
+        self.last_chats = []
+        self.status_text = ''
+        self.status_queued = False
         self.timer = None
         self.status_id = None
         self.running = False
@@ -840,15 +926,22 @@ class Session:
 class Bot:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.tg = Telegram(cfg)
+        self.state = self._load_state()
+        self.tg = Telegram(cfg, good=self.state.get('tg_ip'))
         self.sessions = {}
         self.queue = []
         self.queue_lock = threading.Lock()
         self.cv = threading.Condition(self.queue_lock)
-        self.state = self._load_state()
         self.offset = int(self.state.get('offset') or 0)
         self.agents = {}
         self.stop_all = threading.Event()
+        # Очередь отложенной отправки: её разбирает отдельный поток, поэтому
+        # медленный ответ службы Telegram не задерживает приём сообщений.
+        self.outq = []
+        self.outq_lock = threading.Lock()
+        self.outq_cv = threading.Condition(self.outq_lock)
+        self.sender = threading.Thread(target=self._sender_loop, daemon=True)
+        self.sender.start()
 
     # ---------- состояние ----------
     def _load_state(self):
@@ -860,7 +953,8 @@ class Bot:
 
     def _save_state(self):
         st = {'offset': self.offset, 'chats': self.state.get('chats') or {},
-              'allowed': self.cfg.get('allowed') or []}
+              'allowed': self.cfg.get('allowed') or [],
+              'tg_ip': getattr(self.tg, 'good', '') or ''}
         path = self.cfg['state_file']
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -882,14 +976,16 @@ class Bot:
         if key not in self.sessions:
             s = Session(chat_id)
             saved = (self.state.get('chats') or {}).get(key) or {}
-            s.ai_chat_id = str(saved.get('ai_chat_id') or '')
+            s.ai_chat_id = str(saved.get('ai_chat_id') or self.cfg.get('default_chat') or '')
+            s.chat_title = str(saved.get('chat_title') or '')
             s.account = str(saved.get('account') or self.cfg.get('account') or '1')
             self.sessions[key] = s
         return self.sessions[key]
 
     def remember(self, s):
         chats = self.state.setdefault('chats', {})
-        chats[str(s.chat_id)] = {'ai_chat_id': s.ai_chat_id, 'account': s.account}
+        chats[str(s.chat_id)] = {'ai_chat_id': s.ai_chat_id, 'account': s.account,
+                                 'chat_title': getattr(s, 'chat_title', '')}
 
     # ---------- доступ ----------
     def allowed(self, uid):
@@ -930,6 +1026,41 @@ class Bot:
                 log('опрос прервался:', str(e)[:150])
                 time.sleep(5)
 
+    def post(self, fn, *args, **kw):
+        """Отложенная отправка. Разбирает её отдельный поток, поэтому приём
+        сообщений не ждёт медленный ответ Telegram."""
+        with self.outq_lock:
+            self.outq.append((fn, args, kw))
+            self.outq_cv.notify()
+        return True
+
+    def _sender_loop(self):
+        while not self.stop_all.is_set():
+            with self.outq_lock:
+                if not self.outq:
+                    self.outq_cv.wait(1.0)
+                    continue
+                fn, args, kw = self.outq.pop(0)
+            for attempt in range(3):
+                try:
+                    fn(*args, **kw)
+                    break
+                except TgError as e:
+                    if 'not modified' in str(e).lower():
+                        break
+                    log('отправка не прошла (попытка %d): %s' % (attempt + 1, str(e)[:120]))
+                    time.sleep(min(8, 2 * (attempt + 1)))
+                except Exception as e:
+                    log('отправка не прошла (попытка %d): %s' % (attempt + 1, str(e)[:120]))
+                    time.sleep(min(8, 2 * (attempt + 1)))
+
+    def flush(self, seconds=6):
+        """Дать очереди отправки договорить — нужно на один проход опроса."""
+        end = time.time() + max(0.0, float(seconds))
+        while time.time() < end and self.outq:
+            time.sleep(0.2)
+        return True
+
     def _pending(self):
         for s in self.sessions.values():
             if s.items and not s.running:
@@ -964,7 +1095,7 @@ class Bot:
             self.command(chat_id, uid, m, text)
             return
         if not self.allowed(uid):
-            self.tg.send(chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
+            self.post(self.tg.send, chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
             return
         s = self.session(chat_id)
         low = text.strip().lower()
@@ -982,7 +1113,7 @@ class Bot:
         s = self.session(chat_id)
         if cmd == 'start':
             if self.allowed(uid):
-                self.tg.send(chat_id, 'На связи. Пришлите сообщения — можно сразу пачкой, в том числе пересланные. Я выполню по ним работу и пришлю результат.')
+                self.post(self.tg.send, chat_id, 'На связи. Пришлите сообщения — можно сразу пачкой, в том числе пересланные. Я выполню по ним работу и пришлю результат.')
                 return
             code = (args[0] if args else '')
             if code and code == str(self.cfg.get('access_code') or ''):
@@ -993,69 +1124,180 @@ class Bot:
                 save_config(self.cfg)
                 self._save_state()
                 log('доступ открыт для %s' % uid)
-                self.tg.send(chat_id, 'Доступ открыт. Пришлите сообщения (в том числе пересланные) — выполню работу и пришлю результат. Справка: /help')
+                self.post(self.tg.send, chat_id, 'Доступ открыт. Пришлите сообщения (в том числе пересланные) — выполню работу и пришлю результат. Справка: /help')
             else:
-                self.tg.send(chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
+                self.post(self.tg.send, chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
             return
         if not self.allowed(uid):
-            self.tg.send(chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
+            self.post(self.tg.send, chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
             return
         if cmd == 'help':
-            self.tg.send(chat_id,
+            self.post(self.tg.send, chat_id,
                 'Как я работаю:\n'
                 '• пришлите одно или несколько сообщений (можно пересланных) — соберу их вместе и выполню работу;\n'
                 '• если сообщения приходят с задержкой, жду несколько секунд и потом беру в работу;\n'
                 '• пришлите файл (документ, картинку, запись) — приложу его к заданию;\n'
                 '• ответ показываю по мере появления, готовые файлы присылаю отдельно.\n\n'
-                'Команды: /go — начать сразу, /new — новая беседа, /stop — прервать, '
-                '/chat — текущая беседа, /acc — какой аккаунт, /status — что сейчас делается, /id — мой номер.')
+                'Аккаунт и беседа:\n'
+                '• /acc — список аккаунтов; /acc <имя пользователя> — работать под выбранным;\n'
+                '• /chats — список бесед аккаунта; /chat <номер> — писать в выбранную; /new — начать новую.\n\n'
+                'Ещё: /go — начать сразу, /stop — прервать, /status — что сейчас делается, /id — мой номер.')
             return
         if cmd == 'id':
-            self.tg.send(chat_id, 'Ваш номер: %s' % uid)
+            self.post(self.tg.send, chat_id, 'Ваш номер: %s' % uid)
             return
         if cmd == 'new':
             s.ai_chat_id = ''
+            s.chat_title = ''
             s.last_ids = {}
             s.items = []
             self.remember(s)
             self._save_state()
-            self.tg.send(chat_id, 'Начал новую беседу. Присылайте сообщения.')
+            self.post(self.tg.send, chat_id, 'Начал новую беседу — следующие сообщения уйдут в новую. Присылайте.')
+            return
+        if cmd in ('chats', 'list'):
+            self.send_chats(s, chat_id)
             return
         if cmd == 'chat':
-            self.tg.send(chat_id, ('Текущая беседа: %s' % s.ai_chat_id) if s.ai_chat_id else 'Беседы пока нет — начнётся с первым сообщением.')
+            if not args:
+                if s.ai_chat_id:
+                    self.post(self.tg.send, chat_id,
+                        'Текущая беседа: «%s» (%s).\nСмена: /chats — список, /chat <номер> — выбрать, /new — новая.'
+                        % (s.chat_title or 'без названия', s.ai_chat_id))
+                else:
+                    self.post(self.tg.send, chat_id,
+                        'Беседа пока не выбрана — начнётся с первым сообщением.\n'
+                        'Выбрать готовую: /chats — список, /chat <номер>; новая: /new.')
+                return
+            self.select_chat(s, chat_id, ' '.join(args))
             return
         if cmd == 'acc':
-            if args and args[0] in [str(x) for x in (self.cfg.get('accounts') or ['1'])]:
-                s.account = args[0]
-                self.remember(s)
-                self._save_state()
-                self.tg.send(chat_id, 'Работаю под аккаунтом %s.' % args[0])
-            else:
-                who = ', '.join([str(x) for x in (self.cfg.get('accounts') or ['1'])])
-                self.tg.send(chat_id, 'Сейчас аккаунт %s. Доступные: %s. Чтобы сменить: /acc <номер>' % (s.account, who))
+            self.cmd_acc(s, chat_id, args)
             return
         if cmd == 'status':
             if s.running:
-                self.tg.send(chat_id, 'Сейчас выполняю задание. В очереди ещё: %d.' % len(s.items))
+                self.post(self.tg.send, chat_id, 'Сейчас выполняю задание. В очереди ещё: %d.' % len(s.items))
             elif s.items:
-                self.tg.send(chat_id, 'Собрано сообщений: %d — запущу через %s с или по /go.' % (len(s.items), self.cfg.get('settle_seconds')))
+                self.post(self.tg.send, chat_id, 'Собрано сообщений: %d — запущу через %s с или по /go.' % (len(s.items), self.cfg.get('settle_seconds')))
             else:
-                self.tg.send(chat_id, 'Свободен. Беседа: %s, аккаунт %s.' % (s.ai_chat_id or 'нет', s.account))
+                self.post(self.tg.send, chat_id, 'Свободен. Аккаунт %s, беседа %s.' % (
+                    self.account_show(s.account),
+                    ('«%s»' % s.chat_title) if s.ai_chat_id else 'не выбрана'))
             return
         if cmd == 'go':
             if s.items:
                 self.start_now(s)
             else:
-                self.tg.send(chat_id, 'Пока нечего выполнять — пришлите сообщения.')
+                self.post(self.tg.send, chat_id, 'Пока нечего выполнять — пришлите сообщения.')
             return
         if cmd == 'stop':
             if s.running:
                 s.stop_flag.set()
-                self.tg.send(chat_id, 'Останавливаю…')
+                self.post(self.tg.send, chat_id, 'Останавливаю…')
             else:
-                self.tg.send(chat_id, 'Сейчас ничего не выполняется.')
+                self.post(self.tg.send, chat_id, 'Сейчас ничего не выполняется.')
             return
-        self.tg.send(chat_id, 'Такой команды не знаю. Справка: /help')
+        self.post(self.tg.send, chat_id, 'Такой команды не знаю. Справка: /help')
+
+    # ---------- аккаунт и беседа ----------
+    def account_show(self, account):
+        for a in read_accounts():
+            if str(a.get('id') or '') == str(account or ''):
+                return account_hint(a)
+        return 'аккаунт %s' % (account or '?')
+
+    def cmd_acc(self, s, chat_id, args):
+        accs = read_accounts()
+        if not accs:
+            accs = [{'id': str(x), 'label': '', 'name': ''} for x in (self.cfg.get('accounts') or ['1'])]
+        if not args:
+            lines = ['Аккаунты хранилища (переключение: /acc <имя пользователя>):']
+            for a in accs:
+                lines.append(account_hint(a, mark=('▶ ' if str(a.get('id')) == str(s.account) else '   ')))
+            lines.append('Сейчас работаю под: ' + self.account_show(s.account))
+            self.post(self.tg.send, chat_id, '\n'.join(lines))
+            return
+        a = account_match(' '.join(args), accs)
+        if not a:
+            self.post(self.tg.send, chat_id, 'Не нашёл аккаунт «%s». Возьмите имя из списка /acc.' % ' '.join(args))
+            return
+        if str(a.get('id')) != str(s.account):
+            s.account = str(a.get('id'))
+            # Беседы у каждого аккаунта свои — прежняя сюда не подходит.
+            s.ai_chat_id = ''
+            s.chat_title = ''
+            s.last_ids = {}
+        self.remember(s)
+        self._save_state()
+        self.post(self.tg.send, chat_id, 'Работаю под аккаунтом %s.\nБеседа: %s. Список бесед — /chats.' % (
+            account_hint(a), ('«%s»' % s.chat_title) if s.ai_chat_id else 'начнётся с первым сообщением'))
+
+    def chats(self, account):
+        """Список бесед аккаунта: номер, название, время."""
+        a = self.agent(account)
+        q = {'app_id': 250528, 'web': 1, 'channel': 'dubox', 'clienttype': 0, 'lang': 'ru',
+             'client': 'web', 'pass_version': '2.8', 'clientfrom': 'h5', 'page_size': 20, 'cursor': ''}
+        raw = a.request('GET', '/ai/proxy/record/list?' + a.enc(q), timeout=60)
+        d = json.loads(raw.decode('utf-8', 'ignore'))
+        out = []
+        for rec in (d.get('data') or {}).get('record_list') or []:
+            r = (rec.get('record') if isinstance(rec, dict) else None) or rec
+            if not isinstance(r, dict):
+                continue
+            ft = r.get('feature_type')
+            if ft is not None and ft != 15:
+                continue
+            cid = str(r.get('record_id') or '')
+            if not cid:
+                continue
+            out.append({'id': cid, 'title': str(r.get('title') or 'Беседа'), 't': int(r.get('time') or 0)})
+        return out
+
+    def send_chats(self, s, chat_id):
+        try:
+            chats = self.chats(s.account)
+        except Exception as e:
+            self.post(self.tg.send, chat_id, 'Список бесед не получил: ' + str(e)[:200])
+            return
+        s.last_chats = chats
+        if not chats:
+            self.post(self.tg.send, chat_id, 'В этом аккаунте бесед пока нет. Пришлите сообщение — начнём новую, или /new.')
+            return
+        lines = ['Беседы аккаунта %s (всего %d):' % (self.account_show(s.account), len(chats))]
+        for i, c in enumerate(chats, 1):
+            mark = '▶ ' if c['id'] == s.ai_chat_id else '   '
+            when = time.strftime('%d.%m %H:%M', time.localtime(c['t'])) if c['t'] else ''
+            lines.append('%s%d. %s  %s' % (mark, i, str(c['title'])[:60], when))
+        lines.append('Писать в выбранную: /chat <номер>. Новая беседа: /new.')
+        self.post(self.tg.send, chat_id, '\n'.join(lines))
+
+    def select_chat(self, s, chat_id, q):
+        chats = getattr(s, 'last_chats', []) or []
+        if not chats:
+            try:
+                chats = self.chats(s.account)
+            except Exception as e:
+                self.post(self.tg.send, chat_id, 'Список бесед не получил: ' + str(e)[:200])
+                return
+            s.last_chats = chats
+        pick = None
+        qs = str(q or '').strip()
+        if qs.isdigit() and 1 <= int(qs) <= len(chats):
+            pick = chats[int(qs) - 1]
+        if pick is None and qs:
+            low = qs.lower()
+            for c in chats:
+                if low in str(c['title']).lower() or str(c['id']).startswith(qs):
+                    pick = c
+                    break
+        if pick is None:
+            self.post(self.tg.send, chat_id, 'Не нашёл беседу «%s». Возьмите номер из списка /chats.' % qs)
+            return
+        s.ai_chat_id = pick['id']
+        s.chat_title = pick['title']
+        self.remember(s)
+        self._save_state()
+        self.post(self.tg.send, chat_id, 'Теперь пишу в беседу «%s».\nСледующие сообщения уйдут в неё.' % pick['title'])
 
     # ---------- сбор ----------
     def collect(self, s, m, text):
@@ -1086,15 +1328,28 @@ class Bot:
             return 'now'
 
     def status(self, s, n):
-        txt = 'Собрал сообщений: %d. Запущу через %s с — или пришлите /go.' % (n, self.cfg.get('settle_seconds'))
+        """Подсказка «собрал N». Отправку выносим в очередь: сообщения
+        приходят вереницей, а ждать ответ Telegram на каждое нельзя."""
+        s.status_text = ('Собрал сообщений: %d. Запущу через %s с — или пришлите /go.'
+                         % (n, self.cfg.get('settle_seconds')))
+        if s.status_queued:
+            return
+        s.status_queued = True
+        self.post(self._status_do, s)
+
+    def _status_do(self, s):
+        s.status_queued = False
+        txt = s.status_text or ''
         try:
             if s.status_id is None:
                 r = self.tg.send(s.chat_id, txt)
-                s.status_id = (r or {}).get('message_id')
+                if s.status_id is None:
+                    s.status_id = (r or {}).get('message_id')
             else:
                 self.tg.edit(s.chat_id, s.status_id, txt)
         except Exception as e:
-            log('подсказку показать не вышло:', str(e)[:120])
+            if 'not modified' not in str(e).lower():
+                log('подсказку показать не вышло:', str(e)[:120])
         s.last_edit = time.time()
 
     def start_now(self, s):
@@ -1329,6 +1584,16 @@ class Bot:
                         pass
             if sent:
                 log('готовых файлов отправил: %d' % sent)
+        # Подтягиваем настоящее название беседы — оно нужно для /chat и /chats.
+        if s.ai_chat_id and not s.chat_title:
+            try:
+                for c in self.chats(s.account):
+                    if c['id'] == s.ai_chat_id:
+                        s.chat_title = c['title']
+                        self.remember(s)
+                        break
+            except Exception:
+                pass
         s.status_id = None
         s.last_edit = 0.0
 
@@ -1436,10 +1701,12 @@ def check(cfg):
     if cfg.get('site_password'):
         try:
             a = Agent(cfg, cfg.get('account') or '1')
-            col = Collector()
-            a.stream(col, 'Ответь одним словом: проверка', [], None, True, None,
-                     threading.Event(), 60, None)
-            log('агент отвечает:', (col.answer or col.error or '(пусто)')[:120])
+            q = {'app_id': 250528, 'web': 1, 'channel': 'dubox', 'clienttype': 0, 'lang': 'ru',
+                 'client': 'web', 'pass_version': '2.8', 'clientfrom': 'h5', 'page_size': 1, 'cursor': ''}
+            raw = a.request('GET', '/ai/proxy/record/list?' + a.enc(q), timeout=60)
+            d = json.loads(raw.decode('utf-8', 'ignore'))
+            n = len((d.get('data') or {}).get('record_list') or [])
+            log('агент отвечает, бесед в аккаунте:', n, '(проверка лишних бесед не создаёт)')
         except Exception as e:
             ok = False
             log('агент не ответил:', str(e)[:160])
@@ -1459,6 +1726,7 @@ def main(argv):
         for u in ups:
             b.offset = int(u.get('update_id', 0)) + 1
             b.handle_update(u)
+        b.flush(seconds=8)
         b._save_state()
         log('прошёл один опрос:', len(ups), 'сообщений')
         return 0
