@@ -346,7 +346,8 @@ class Collector:
                 for it in arr:
                     if isinstance(it, dict):
                         self.add_file({'doc_id': str(it.get('doc_id') or it.get('raw_docid') or ''),
-                                       'filename': str(it.get('filename') or it.get('name') or '')})
+                                       'filename': str(it.get('filename') or it.get('name') or ''),
+                                       'url': str(it.get('url') or '')})
         art = obj.get('artifacts')
         if isinstance(art, list):
             for u in art:
@@ -361,7 +362,7 @@ class Collector:
                     self.put_files(p, depth + 1)
 
     def add_file(self, item):
-        key = item.get('doc_id') or item.get('url') or item.get('filename')
+        key = item.get('url') or item.get('doc_id') or item.get('filename')
         if not key or key in self._files_seen:
             return
         self._files_seen.add(key)
