@@ -44,7 +44,8 @@ def log(*a):
 DEFAULT_CONFIG = {
     'bot_token': '',
     'telegram_host': 'api.telegram.org',
-    'telegram_ips': ['149.154.167.220'],
+    'telegram_ips': ['149.154.167.220', '149.154.167.197', '149.154.175.50',
+                    '149.154.175.100', '149.154.164.250', '91.108.4.251'],
     'api_base': '',
     'site_address': '127.0.0.1',
     'site_host': 'ai.konstant.tech',
@@ -55,9 +56,9 @@ DEFAULT_CONFIG = {
     'accounts': ['1', '2'],
     'access_code': '',
     'allowed': [],
-    'settle_seconds': 4,
-    'max_batch': 12,
-    'max_files': 6,
+    'settle_seconds': 6,
+    'max_batch': 60,
+    'max_files': 30,
     'workers': 1,
     'idle_seconds': 90,
     'lead_in': '',
@@ -193,7 +194,7 @@ class Telegram:
         return self.host
 
     def get_updates(self, offset, wait=25):
-        return self.call('getUpdates', {'offset': offset, 'timeout': wait, 'limit': 20,
+        return self.call('getUpdates', {'offset': offset, 'timeout': wait, 'limit': 100,
                                         'allowed_updates': ['message']}, timeout=wait + 25)
 
     def send(self, chat_id, text, parse_mode=None, reply_to=None):
@@ -629,6 +630,71 @@ class Agent:
         raise TgError('у файла нет адреса')
 
 
+def _default_media_name(m):
+    if m.get('voice'):
+        return 'voice.oga'
+    if m.get('video_note'):
+        return 'video_note.mp4'
+    if m.get('video'):
+        return 'video.mp4'
+    if m.get('animation'):
+        return 'animation.mp4'
+    if m.get('audio'):
+        return 'audio.mp3'
+    if m.get('sticker'):
+        return 'sticker.webp'
+    return 'file.bin'
+
+
+def _item_name(it, i):
+    n = (it.get('file_name') or '').strip()
+    if not n:
+        n = ('photo_%02d.jpg' % i) if it.get('is_photo') else ('file_%02d' % i)
+    return n
+
+
+def _build_task_content(items, cap, stamp, attach):
+    """Собирает текст задания по порядку сообщений и раскладывает вложения.
+
+    attach(up_name, item) -> номер файла в облаке (или бросает исключение).
+    Возвращает (content, atts, attached, limits).
+    """
+    atts = []
+    parts = []
+    attached = []
+    limits = []
+    for i, it in enumerate(items, 1):
+        if it.get('kind') == 'text':
+            t = (it.get('text') or '').strip()
+            if t:
+                parts.append('Сообщение %d:\n%s' % (i, t))
+            continue
+        name = _item_name(it, i)
+        note = (it.get('text') or '').strip()
+        tail = ('\n' + note) if note else ''
+        if len(atts) >= cap:
+            limits.append('%s (свыше %d вложений за раз)' % (name, cap))
+            parts.append('Сообщение %d — файл «%s» (не приложен: достигнут предел вложений за раз)%s' % (i, name, tail))
+            continue
+        up_name = '%s_%02d_%s' % (stamp, i, name)
+        try:
+            fs = attach(up_name, it)
+        except Exception as e:
+            limits.append('%s (%s)' % (name, str(e)[:70]))
+            parts.append('Сообщение %d — файл «%s» (не приложен)%s' % (i, name, tail))
+            continue
+        atts.append({'doc_id': fs, 'source': ''})
+        attached.append((len(atts), name))
+        parts.append('Сообщение %d — вложение №%d «%s»%s' % (i, len(atts), name, tail))
+    content = '\n\n'.join(p for p in parts if p.strip())
+    if content and attached:
+        content += '\n\n[Вложение: файлов %d, идут по порядку — %s]' % (
+            len(attached), '; '.join('№%d %s' % (n, nm) for n, nm in attached))
+    if content and limits:
+        content += '\n\n[Не удалось приложить: %s]' % ', '.join(limits)
+    return content, atts, attached, limits
+
+
 def _safe_name(name):
     s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', str(name or 'файл')).lstrip('.').strip()
     if not s:
@@ -927,15 +993,17 @@ class Bot:
     # ---------- сбор ----------
     def collect(self, s, m, text):
         item = None
-        doc = m.get('document') or m.get('audio') or m.get('voice') or m.get('video')
+        doc = (m.get('document') or m.get('audio') or m.get('voice') or m.get('video')
+               or m.get('animation') or m.get('video_note') or m.get('sticker'))
         photos = m.get('photo')
         if doc:
-            item = {'kind': 'file', 'file_id': doc.get('file_id'), 'file_name': doc.get('file_name') or 'файл',
+            base = doc.get('file_name') or _default_media_name(m)
+            item = {'kind': 'file', 'file_id': doc.get('file_id'), 'file_name': base,
                     'text': text or '', 'size': doc.get('file_size') or 0}
         elif photos:
             best = max(photos, key=lambda p: p.get('file_size') or p.get('width') or 0)
-            item = {'kind': 'file', 'file_id': best.get('file_id'), 'file_name': 'картинка.jpg',
-                    'text': text or '', 'size': best.get('file_size') or 0}
+            item = {'kind': 'file', 'file_id': best.get('file_id'), 'file_name': '',
+                    'is_photo': True, 'text': text or '', 'size': best.get('file_size') or 0}
         if item is None and text:
             item = {'kind': 'text', 'text': text}
         if item is None:
@@ -1017,43 +1085,26 @@ class Bot:
             len(items), len([x for x in items if x.get('kind') == 'text']),
             len([x for x in items if x.get('kind') != 'text']), s.ai_chat_id or 'новая', s.account))
         agent = self.agent(s.account)
-        atts = []
-        texts = []
-        limits = []
-        for it in items:
-            if it['kind'] == 'text':
-                texts.append(it['text'])
-                continue
-            if len(atts) >= int(self.cfg.get('max_files') or 6):
-                limits.append(it.get('file_name') or 'файл')
-                continue
-            name = it.get('file_name') or 'файл'
-            try:
-                f = self.tg.get_file(it.get('file_id')) or {}
-                data = self.tg.download(f.get('file_path') or '')
-                fs = agent.upload(name, data)
-                atts.append({'doc_id': fs, 'source': ''})
-                texts.append(('Файл во вложении: %s. ' % name) + (it.get('text') or ''))
-            except TgError as e:
-                limits.append('%s (%s)' % (name, str(e)[:60]))
-            except Exception as e:
-                limits.append('%s (%s)' % (name, str(e)[:60]))
-        if atts:
-            log('к заданию приложено файлов: %d' % len(atts))
-        if len(texts) > 1:
-            content = '\n\n'.join(('Сообщение %d:\n%s' % (i + 1, t.strip())) for i, t in enumerate(texts) if str(t).strip())
-        else:
-            content = (texts[0] if texts else '').strip()
+        cap = max(1, int(self.cfg.get('max_files') or 30))
+
+        def attach(up_name, it):
+            f = self.tg.get_file(it.get('file_id')) or {}
+            data = self.tg.download(f.get('file_path') or '')
+            return agent.upload(up_name, data)
+
+        stamp = time.strftime('%y%m%d-%H%M%S')
+        content, atts, attached, limits = _build_task_content(items, cap, stamp, attach)
+        nfiles = len([x for x in items if x.get('kind') != 'text'])
+        if nfiles:
+            log('к заданию приложено файлов: %d из %d' % (len(atts), nfiles))
         if not content and atts:
-            content = 'Посмотри приложенный файл и скажи, что в нём.'
+            content = 'Посмотри приложенные файлы и скажи, что в них.'
         if not content:
-            self.final_note(s, 'Нечего выполнять — сообщения без текста.')
+            self.final_note(s, 'Нечего выполнять — в сообщениях нет ни текста, ни файлов.')
             return
         lead = str(self.cfg.get('lead_in') or '').strip()
         if lead:
             content = lead + '\n\n' + content
-        if limits:
-            content += '\n\n(Не удалось приложить: %s)' % ', '.join(limits)
         col = Collector()
         self.stream_show(s, col, agent, content, atts)
         self.finish(s, agent, col, items)
