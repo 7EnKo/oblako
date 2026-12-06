@@ -56,9 +56,9 @@ DEFAULT_CONFIG = {
     'accounts': ['1', '2'],
     'access_code': '',
     'allowed': [],
-    'settle_seconds': 6,
-    'max_batch': 60,
-    'max_files': 30,
+    'settle_seconds': 8,
+    'max_batch': 200,
+    'max_files': 10,
     'workers': 1,
     'idle_seconds': 90,
     'lead_in': '',
@@ -653,46 +653,43 @@ def _item_name(it, i):
     return n
 
 
-def _build_task_content(items, cap, stamp, attach):
-    """Собирает текст задания по порядку сообщений и раскладывает вложения.
+def _build_task_content(items, stamp, upload):
+    """Собирает текст задания по порядку сообщений и загружает вложения.
 
-    attach(up_name, item) -> номер файла в облаке (или бросает исключение).
-    Возвращает (content, atts, attached, limits).
+    upload(item, i) -> номер файла в облаке (или бросает исключение).
+    Возвращает (content, uploaded, limits, nfiles): content перечисляет все
+    сообщения по порядку, а uploaded — список (номер_сообщения, имя, номер_в_облаке).
     """
-    atts = []
-    parts = []
-    attached = []
+    uploaded = []
     limits = []
+    parts = []
+    nfiles = 0
     for i, it in enumerate(items, 1):
         if it.get('kind') == 'text':
             t = (it.get('text') or '').strip()
             if t:
                 parts.append('Сообщение %d:\n%s' % (i, t))
             continue
+        nfiles += 1
         name = _item_name(it, i)
         note = (it.get('text') or '').strip()
         tail = ('\n' + note) if note else ''
-        if len(atts) >= cap:
-            limits.append('%s (свыше %d вложений за раз)' % (name, cap))
-            parts.append('Сообщение %d — файл «%s» (не приложен: достигнут предел вложений за раз)%s' % (i, name, tail))
-            continue
-        up_name = '%s_%02d_%s' % (stamp, i, name)
         try:
-            fs = attach(up_name, it)
+            fs = upload(it, i)
         except Exception as e:
             limits.append('%s (%s)' % (name, str(e)[:70]))
             parts.append('Сообщение %d — файл «%s» (не приложен)%s' % (i, name, tail))
             continue
-        atts.append({'doc_id': fs, 'source': ''})
-        attached.append((len(atts), name))
-        parts.append('Сообщение %d — вложение №%d «%s»%s' % (i, len(atts), name, tail))
+        k = len(uploaded) + 1
+        uploaded.append((i, name, fs))
+        parts.append('Сообщение %d — вложение №%d «%s»%s' % (i, k, name, tail))
     content = '\n\n'.join(p for p in parts if p.strip())
-    if content and attached:
+    if content and uploaded:
         content += '\n\n[Вложение: файлов %d, идут по порядку — %s]' % (
-            len(attached), '; '.join('№%d %s' % (n, nm) for n, nm in attached))
+            len(uploaded), '; '.join('№%d %s' % (n, nm) for n, (_, nm, _) in enumerate(uploaded, 1)))
     if content and limits:
         content += '\n\n[Не удалось приложить: %s]' % ', '.join(limits)
-    return content, atts, attached, limits
+    return content, uploaded, limits, nfiles
 
 
 def _safe_name(name):
@@ -788,6 +785,7 @@ class Session:
         self.status_id = None
         self.running = False
         self.stop_flag = threading.Event()
+        self.last_item = 0.0
         self.last_edit = 0.0
         self.last_ids = {}
         self.lock = threading.Lock()
@@ -858,8 +856,9 @@ class Bot:
             threading.Thread(target=self.worker, args=(i,), daemon=True).start()
         back = 2
         while not self.stop_all.is_set():
+            wait = 4 if self._pending() else 25
             try:
-                ups = self.tg.get_updates(self.offset, wait=25) or []
+                ups = self.tg.get_updates(self.offset, wait=wait) or []
                 back = 2
                 for u in ups:
                     self.offset = int(u.get('update_id', self.offset)) + 1
@@ -869,6 +868,10 @@ class Bot:
                         log('обновление обработать не удалось:', str(e)[:150])
                 if ups:
                     self._save_state()
+                # запускаем задание только после удачного опроса: если связь
+                # с Telegram оборвалась, часть пересылки ещё в очереди —
+                # дождёмся её, а не стартуем с половины.
+                self.settle_sweep()
             except TgError as e:
                 log('опрос не удался:', str(e)[:150])
                 if e.code == 409:
@@ -880,6 +883,24 @@ class Bot:
             except Exception as e:
                 log('опрос прервался:', str(e)[:150])
                 time.sleep(5)
+
+    def _pending(self):
+        for s in self.sessions.values():
+            if s.items and not s.running:
+                return True
+        return False
+
+    def settle_sweep(self):
+        now = time.time()
+        settle = float(self.cfg.get('settle_seconds') or 6)
+        due = []
+        for s in list(self.sessions.values()):
+            if s.running or not s.items:
+                continue
+            if now - s.last_item >= settle:
+                due.append(s)
+        for s in due:
+            self.start_now(s)
 
     def handle_update(self, u):
         m = u.get('message')
@@ -1010,18 +1031,12 @@ class Bot:
             return
         with s.lock:
             s.items.append(item)
-            if s.timer is not None:
-                s.timer.cancel()
-                s.timer = None
-            if not s.running:
-                s.timer = threading.Timer(float(self.cfg.get('settle_seconds') or 4), self.start_now, args=(s,))
-                s.timer.daemon = True
-                s.timer.start()
+            s.last_item = time.time()
             n = len(s.items)
         log('собрал %d: вид %s, «%s»' % (n, item.get('kind'), str(item.get('text') or item.get('file_name') or '').replace('\n', ' ')[:70]))
         if not s.running:
             self.status(s, n)
-        if n >= int(self.cfg.get('max_batch') or 12) and not s.running:
+        if n >= int(self.cfg.get('max_batch') or 60) and not s.running:
             return 'now'
 
     def status(self, s, n):
@@ -1038,9 +1053,6 @@ class Bot:
 
     def start_now(self, s):
         with s.lock:
-            if s.timer is not None:
-                s.timer.cancel()
-                s.timer = None
             if s.running or not s.items:
                 return
             s.running = True
@@ -1066,12 +1078,8 @@ class Bot:
             finally:
                 with s.lock:
                     s.running = False
-                    pending = bool(s.items)
-                if pending and not self.stop_all.is_set():
-                    with s.lock:
-                        s.timer = threading.Timer(1.0, self.start_now, args=(s,))
-                        s.timer.daemon = True
-                        s.timer.start()
+                # Если во время задания пришли новые сообщения, не стартуем
+                # сразу — пусть сработает обычное ожидание тишины.
 
     # ---------- выполнение ----------
     def run_task(self, s):
@@ -1085,19 +1093,19 @@ class Bot:
             len(items), len([x for x in items if x.get('kind') == 'text']),
             len([x for x in items if x.get('kind') != 'text']), s.ai_chat_id or 'новая', s.account))
         agent = self.agent(s.account)
-        cap = max(1, int(self.cfg.get('max_files') or 30))
+        cap = max(1, int(self.cfg.get('max_files') or 10))
+        stamp = time.strftime('%y%m%d-%H%M%S')
 
-        def attach(up_name, it):
+        def upload(it, i):
             f = self.tg.get_file(it.get('file_id')) or {}
             data = self.tg.download(f.get('file_path') or '')
+            up_name = '%s_%02d_%s' % (stamp, i, _item_name(it, i))
             return agent.upload(up_name, data)
 
-        stamp = time.strftime('%y%m%d-%H%M%S')
-        content, atts, attached, limits = _build_task_content(items, cap, stamp, attach)
-        nfiles = len([x for x in items if x.get('kind') != 'text'])
+        content, uploaded, limits, nfiles = _build_task_content(items, stamp, upload)
         if nfiles:
-            log('к заданию приложено файлов: %d из %d' % (len(atts), nfiles))
-        if not content and atts:
+            log('к заданию приложено файлов: %d из %d' % (len(uploaded), nfiles))
+        if not content and uploaded:
             content = 'Посмотри приложенные файлы и скажи, что в них.'
         if not content:
             self.final_note(s, 'Нечего выполнять — в сообщениях нет ни текста, ни файлов.')
@@ -1105,11 +1113,61 @@ class Bot:
         lead = str(self.cfg.get('lead_in') or '').strip()
         if lead:
             content = lead + '\n\n' + content
+
+        chat = s.ai_chat_id or None
+        first = not bool(s.ai_chat_id)
+
+        if len(uploaded) <= cap:
+            atts = [{'doc_id': fs, 'source': ''} for (_, _, fs) in uploaded]
+            col = Collector()
+            self.stream_show(s, col, agent, content, atts, chat, first)
+            self.finish(s, agent, col, items)
+            return
+
+        # Вложений больше, чем агент принимает за раз. Передаём их частями
+        # в одну и ту же беседу, а затем одним сообщением даём само задание.
+        groups = []
+        for start in range(0, len(uploaded), cap):
+            groups.append((start, uploaded[start:start + cap]))
+        total = len(groups)
+        log('вложений %d — передаю частями: %d' % (len(uploaded), total))
+        try:
+            self.tg.send(s.chat_id, 'Большая пересылка: вложений %d — передаю их агенту частями (%d), затем выполню задание.'
+                         % (len(uploaded), total))
+        except Exception:
+            pass
+        for gi, (start, g) in enumerate(groups, 1):
+            names = '; '.join('№%d «%s»' % (start + j + 1, nm) for j, (_, nm, _) in enumerate(g))
+            if gi == total:
+                part = ('Часть %d из %d (последняя). Приложены вложения %s. Больше вложений не будет.'
+                        % (gi, total, names))
+            else:
+                part = ('Часть %d из %d. Приложены вложения %s. Пока ничего не выполняй — '
+                        'это части одной большой пересылки, задание придёт отдельным сообщением в этой же беседе.'
+                        % (gi, total, names))
+            atts = [{'doc_id': fs, 'source': ''} for (_, _, fs) in g]
+            try:
+                newchat = self.ask_quiet(agent, part, atts, chat, first)
+                if newchat:
+                    chat = newchat
+                first = False
+            except Exception as e:
+                log('часть вложений %d не ушла: %s' % (gi, str(e)[:150]))
+        if chat and not s.ai_chat_id:
+            s.ai_chat_id = str(chat)
+            self.remember(s)
         col = Collector()
-        self.stream_show(s, col, agent, content, atts)
+        self.stream_show(s, col, agent, content, [], chat, first)
         self.finish(s, agent, col, items)
 
-    def stream_show(self, s, col, agent, content, atts):
+    def ask_quiet(self, agent, content, atts, chat, first):
+        """Вспомогательный заход к агенту без показа ответа в Telegram."""
+        col = Collector()
+        idle = float(self.cfg.get('idle_seconds') or 90)
+        agent.stream(col, content, atts, chat, first, None, threading.Event(), idle, None)
+        return str(col.ids.get('echat_id') or col.ids.get('chat_id') or chat or '')
+
+    def stream_show(self, s, col, agent, content, atts, chat=None, first=None):
         s.stop_flag.clear()
         idle = float(self.cfg.get('idle_seconds') or 90)
         state = {'text': ''}
@@ -1142,27 +1200,33 @@ class Bot:
                 s.status_id = (r or {}).get('message_id')
             except Exception as e:
                 log('сообщение о начале не ушло:', str(e)[:120])
-        is_first = not bool(s.ai_chat_id)
+        if chat is None:
+            chat = s.ai_chat_id or None
+        if first is None:
+            first = not bool(s.ai_chat_id)
         try:
-            agent.stream(col, content, atts, s.ai_chat_id, is_first, None, s.stop_flag,
+            agent.stream(col, content, atts, chat, first, None, s.stop_flag,
                          idle, growth)
         except TgError as e:
             log('первый заход к агенту не удался:', str(e)[:150])
-            ids = {'query_id': col.ids.get('query_id'), 'message_id': col.ids.get('message_id')}
+            ids = {'query_id': col.ids.get('equery_id') or col.ids.get('query_id'),
+                   'message_id': col.ids.get('message_id')}
             if ids.get('query_id') or ids.get('message_id'):
                 try:
-                    agent.stream(col, content, atts, s.ai_chat_id, False, ids, s.stop_flag,
+                    agent.stream(col, content, atts, chat, False, ids, s.stop_flag,
                                  idle, growth)
                 except TgError as e2:
                     col.error = col.error or str(e2)[:200]
             else:
                 col.error = col.error or str(e)[:200]
         state['text'] = col.answer
-        s.last_ids = {'chat_id': col.ids.get('chat_id') or col.ids.get('echat_id') or s.ai_chat_id,
-                      'query_id': col.ids.get('query_id') or col.ids.get('equery_id'),
+        cid = str(col.ids.get('echat_id') or col.ids.get('chat_id') or '')
+        if cid:
+            s.ai_chat_id = cid
+        s.last_ids = {'chat_id': s.ai_chat_id,
+                      'query_id': col.ids.get('equery_id') or col.ids.get('query_id'),
                       'message_id': col.ids.get('message_id')}
-        if s.last_ids['chat_id']:
-            s.ai_chat_id = str(s.last_ids['chat_id'])
+        if s.ai_chat_id:
             self.remember(s)
 
     def finish(self, s, agent, col, items):
