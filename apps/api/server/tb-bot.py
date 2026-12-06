@@ -18,6 +18,7 @@
 
 import base64
 import http.client
+import io
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import zipfile
 from html import escape as esc_html
 
 CTX = ssl.create_default_context()
@@ -59,6 +61,7 @@ DEFAULT_CONFIG = {
     'settle_seconds': 8,
     'max_batch': 200,
     'max_files': 10,
+    'max_out_files': 30,
     'workers': 1,
     'idle_seconds': 90,
     'lead_in': '',
@@ -653,16 +656,16 @@ def _item_name(it, i):
     return n
 
 
-def _build_task_content(items, stamp, upload):
-    """Собирает текст задания по порядку сообщений и загружает вложения.
+def _collect_task(items, download):
+    """Собирает текст по порядку сообщений и скачивает вложения.
 
-    upload(item, i) -> номер файла в облаке (или бросает исключение).
-    Возвращает (content, uploaded, limits, nfiles): content перечисляет все
-    сообщения по порядку, а uploaded — список (номер_сообщения, имя, номер_в_облаке).
+    download(item) -> байты файла (или бросает исключение).
+    Возвращает (content, files, limits, nfiles): content перечисляет все
+    сообщения по порядку, files — список (номер_сообщения, имя, данные).
     """
-    uploaded = []
-    limits = []
     parts = []
+    files = []
+    limits = []
     nfiles = 0
     for i, it in enumerate(items, 1):
         if it.get('kind') == 'text':
@@ -675,21 +678,42 @@ def _build_task_content(items, stamp, upload):
         note = (it.get('text') or '').strip()
         tail = ('\n' + note) if note else ''
         try:
-            fs = upload(it, i)
+            data = download(it)
         except Exception as e:
             limits.append('%s (%s)' % (name, str(e)[:70]))
             parts.append('Сообщение %d — файл «%s» (не приложен)%s' % (i, name, tail))
             continue
-        k = len(uploaded) + 1
-        uploaded.append((i, name, fs))
+        k = len(files) + 1
+        files.append((i, name, data))
         parts.append('Сообщение %d — вложение №%d «%s»%s' % (i, k, name, tail))
-    content = '\n\n'.join(p for p in parts if p.strip())
-    if content and uploaded:
-        content += '\n\n[Вложение: файлов %d, идут по порядку — %s]' % (
-            len(uploaded), '; '.join('№%d %s' % (n, nm) for n, (_, nm, _) in enumerate(uploaded, 1)))
-    if content and limits:
-        content += '\n\n[Не удалось приложить: %s]' % ', '.join(limits)
-    return content, uploaded, limits, nfiles
+    return '\n\n'.join(p for p in parts if p.strip()), files, limits, nfiles
+
+
+def _manifest(files):
+    return '; '.join('№%d %s' % (k, nm) for k, (_, nm, _) in enumerate(files, 1))
+
+
+def _make_zip(files, stamp):
+    """Сворачивает файлы в один архив — так же, как на странице при >10 файлах."""
+    raw = 0
+    for (_, _, d) in files:
+        raw += len(d or b'')
+    mode = zipfile.ZIP_DEFLATED if raw <= 50 * 1024 * 1024 else zipfile.ZIP_STORED
+    used = {}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', mode) as z:
+        for (_, name, data) in files:
+            n = name or 'файл'
+            if n in used:
+                used[n] += 1
+                d = n.rfind('.')
+                base = n[:d] if d > 0 else n
+                ext = n[d:] if d > 0 else ''
+                n = '%s (%d)%s' % (base, used[n], ext)
+            used.setdefault(n, 1)
+            z.writestr(n, data or b'')
+    zname = time.strftime('подборка %d.%m_%H-%M', time.localtime()) + '.zip'
+    return zname, buf.getvalue()
 
 
 def _safe_name(name):
@@ -767,12 +791,25 @@ def split_chunks(text, limit=3900):
 
 
 def to_tg_html(text):
-    out = esc_html(text or '')
+    t = str(text or '').replace('\u00a0', ' ')
+    out = esc_html(t, quote=False)
     out = re.sub(r'```([^`]*)```', lambda m: '<pre>' + m.group(1).strip('\n') + '</pre>', out, flags=re.S)
-    out = re.sub(r'`([^`\n]+)`', '<code>\1</code>', out)
-    out = re.sub(r'\*\*([^*\n]+)\*\*', '<b>\1</b>', out)
-    out = re.sub(r'\[([^\]\n]+)\]\((https?://[^)\s]+)\)', '<a href="\2">\1</a>', out)
+    out = re.sub(r'`([^`\n]+)`', r'<code>\1</code>', out)
+    out = re.sub(r'\*\*([^*\n]+)\*\*', r'<b>\1</b>', out)
+    out = re.sub(r'(?m)^\s{0,3}#{1,6}\s*(.+)$', r'<b>\1</b>', out)
+    out = re.sub(r'\[([^\]\n]+)\]\((https?://[^)\s]+)\)', r'<a href="\2">\1</a>', out)
     return out
+
+
+def to_plain(text):
+    """Аккуратный вид без разметки — на случай, если разметку служба не приняла."""
+    t = str(text or '').replace('\u00a0', ' ')
+    t = re.sub(r'```([^`]*)```', lambda m: m.group(1).strip('\n'), t, flags=re.S)
+    t = re.sub(r'`([^`\n]+)`', r'\1', t)
+    t = re.sub(r'(?m)^\s{0,3}#{1,6}\s*', '', t)
+    t = re.sub(r'\*\*([^*\n]+)\*\*', r'\1', t)
+    t = re.sub(r'\[([^\]\n]+)\]\((https?://[^)\s]+)\)', r'\1 (\2)', t)
+    return t
 
 
 class Session:
@@ -1096,16 +1133,74 @@ class Bot:
         cap = max(1, int(self.cfg.get('max_files') or 10))
         stamp = time.strftime('%y%m%d-%H%M%S')
 
-        def upload(it, i):
+        def download(it):
             f = self.tg.get_file(it.get('file_id')) or {}
-            data = self.tg.download(f.get('file_path') or '')
-            up_name = '%s_%02d_%s' % (stamp, i, _item_name(it, i))
-            return agent.upload(up_name, data)
+            return self.tg.download(f.get('file_path') or '')
 
-        content, uploaded, limits, nfiles = _build_task_content(items, stamp, upload)
+        content, files, limits, nfiles = _collect_task(items, download)
         if nfiles:
-            log('к заданию приложено файлов: %d из %d' % (len(uploaded), nfiles))
-        if not content and uploaded:
+            log('к заданию приложено файлов: %d из %d' % (len(files), nfiles))
+
+        atts = []
+        if files and len(files) <= cap:
+            for (i, name, data) in files:
+                try:
+                    fs = agent.upload('%s_%02d_%s' % (stamp, i, name), data)
+                except Exception as e:
+                    limits.append('%s (%s)' % (name, str(e)[:70]))
+                    continue
+                atts.append({'doc_id': fs, 'source': ''})
+            if content and atts:
+                content += '\n\n[Вложение: файлов %d, идут по порядку — %s]' % (len(atts), _manifest(files))
+        elif files:
+            # Файлов больше, чем служба принимает к одному вопросу: сворачиваем
+            # их в один архив — так же, как это делает страница при выборе >10 файлов.
+            try:
+                zname, zdata = _make_zip(files, stamp)
+                fs = agent.upload(zname, zdata)
+                atts.append({'doc_id': fs, 'source': ''})
+                if content:
+                    content += '\n\n[Файлы приложены одним архивом «%s» (файлов %d), внутри по порядку — %s]' % (
+                        zname, len(files), _manifest(files))
+                log('файлов %d — свернул в архив %s (%d байт)' % (len(files), zname, len(zdata)))
+            except Exception as e:
+                log('архив собрать не удалось: %s' % str(e)[:150])
+                # Запасной путь: шлём файлы частями в одну и ту же беседу.
+                chat0 = s.ai_chat_id or None
+                first0 = not bool(s.ai_chat_id)
+                up = []
+                for (i, name, data) in files:
+                    try:
+                        up.append((i, name, agent.upload('%s_%02d_%s' % (stamp, i, name), data)))
+                    except Exception as e2:
+                        limits.append('%s (%s)' % (name, str(e2)[:70]))
+                groups = [up[k:k + cap] for k in range(0, len(up), cap)]
+                try:
+                    self.tg.send(s.chat_id, 'Файлов %d — передаю их агенту частями (%d).' % (len(up), len(groups)))
+                except Exception:
+                    pass
+                for gi, g in enumerate(groups, 1):
+                    names = '; '.join('№%d %s' % (k + 1, nm) for k, (_, nm, _) in enumerate(g))
+                    part = 'Часть %d из %d. Приложены вложения %s.' % (gi, len(groups), names)
+                    part += (' Пока ничего не выполняй — задание придёт отдельным сообщением.'
+                             if gi < len(groups) else ' Больше вложений не будет.')
+                    try:
+                        nc = self.ask_quiet(agent, part,
+                                            [{'doc_id': fs, 'source': ''} for (_, _, fs) in g], chat0, first0)
+                        if nc:
+                            chat0 = nc
+                        first0 = False
+                    except Exception as e2:
+                        log('часть вложений %d не ушла: %s' % (gi, str(e2)[:150]))
+                if chat0 and not s.ai_chat_id:
+                    s.ai_chat_id = str(chat0)
+                    self.remember(s)
+                if content:
+                    content += '\n\n[Вложение: файлов %d, идут по порядку — %s]' % (len(up), _manifest(files))
+
+        if content and limits:
+            content += '\n\n[Не удалось приложить: %s]' % ', '.join(limits)
+        if not content and atts:
             content = 'Посмотри приложенные файлы и скажи, что в них.'
         if not content:
             self.final_note(s, 'Нечего выполнять — в сообщениях нет ни текста, ни файлов.')
@@ -1113,51 +1208,8 @@ class Bot:
         lead = str(self.cfg.get('lead_in') or '').strip()
         if lead:
             content = lead + '\n\n' + content
-
-        chat = s.ai_chat_id or None
-        first = not bool(s.ai_chat_id)
-
-        if len(uploaded) <= cap:
-            atts = [{'doc_id': fs, 'source': ''} for (_, _, fs) in uploaded]
-            col = Collector()
-            self.stream_show(s, col, agent, content, atts, chat, first)
-            self.finish(s, agent, col, items)
-            return
-
-        # Вложений больше, чем агент принимает за раз. Передаём их частями
-        # в одну и ту же беседу, а затем одним сообщением даём само задание.
-        groups = []
-        for start in range(0, len(uploaded), cap):
-            groups.append((start, uploaded[start:start + cap]))
-        total = len(groups)
-        log('вложений %d — передаю частями: %d' % (len(uploaded), total))
-        try:
-            self.tg.send(s.chat_id, 'Большая пересылка: вложений %d — передаю их агенту частями (%d), затем выполню задание.'
-                         % (len(uploaded), total))
-        except Exception:
-            pass
-        for gi, (start, g) in enumerate(groups, 1):
-            names = '; '.join('№%d «%s»' % (start + j + 1, nm) for j, (_, nm, _) in enumerate(g))
-            if gi == total:
-                part = ('Часть %d из %d (последняя). Приложены вложения %s. Больше вложений не будет.'
-                        % (gi, total, names))
-            else:
-                part = ('Часть %d из %d. Приложены вложения %s. Пока ничего не выполняй — '
-                        'это части одной большой пересылки, задание придёт отдельным сообщением в этой же беседе.'
-                        % (gi, total, names))
-            atts = [{'doc_id': fs, 'source': ''} for (_, _, fs) in g]
-            try:
-                newchat = self.ask_quiet(agent, part, atts, chat, first)
-                if newchat:
-                    chat = newchat
-                first = False
-            except Exception as e:
-                log('часть вложений %d не ушла: %s' % (gi, str(e)[:150]))
-        if chat and not s.ai_chat_id:
-            s.ai_chat_id = str(chat)
-            self.remember(s)
         col = Collector()
-        self.stream_show(s, col, agent, content, [], chat, first)
+        self.stream_show(s, col, agent, content, atts, s.ai_chat_id or None, not bool(s.ai_chat_id))
         self.finish(s, agent, col, items)
 
     def ask_quiet(self, agent, content, atts, chat, first):
@@ -1178,7 +1230,7 @@ class Bot:
                 return
             s.last_edit = now
             body = (state['text'] or '').strip() or 'Думаю над заданием…'
-            body = body[:4000]
+            body = to_plain(body)[:4000]
             try:
                 if s.status_id:
                     self.tg.edit(s.chat_id, s.status_id, body)
@@ -1241,10 +1293,7 @@ class Bot:
             chunks = split_chunks(answer)
             self.edit_final(s, chunks[0])
             for extra in chunks[1:]:
-                try:
-                    self.tg.send(s.chat_id, extra)
-                except Exception as e:
-                    log('продолжение ответа не ушло:', str(e)[:120])
+                self.send_md(s.chat_id, extra)
         elif note:
             self.edit_final(s, note)
         if note and answer:
@@ -1274,9 +1323,24 @@ class Bot:
         s.status_id = None
         s.last_edit = 0.0
 
+    def send_md(self, chat_id, text):
+        """Отправляет кусок ответа с разметкой, а при отказе — чистым текстом."""
+        body = str(text or '')[:3500]
+        if not body.strip():
+            return
+        for mode, payload in (('HTML', to_tg_html(body)), (None, to_plain(body))):
+            try:
+                self.tg.send(chat_id, payload, parse_mode=mode)
+                return
+            except TgError as e:
+                if 'not modified' in str(e).lower():
+                    return
+            except Exception:
+                pass
+
     def edit_final(self, s, text):
-        body = text[:4000] if text else 'Готово'
-        for mode, payload in (('HTML', to_tg_html(body)), (None, body)):
+        body = text[:3500] if text else 'Готово'
+        for mode, payload in (('HTML', to_tg_html(body)), (None, to_plain(body))):
             try:
                 if s.status_id:
                     self.tg.edit(s.chat_id, s.status_id, payload, parse_mode=mode)
@@ -1307,7 +1371,7 @@ class Bot:
         адресе вместо имени только отпечаток — пытаемся взять его из ответа."""
         out = []
         seen = []
-        cap = 5
+        cap = max(1, int(self.cfg.get('max_out_files') or 30))
         for it in col.files or []:
             url = ''
             if it.get('url'):
@@ -1332,6 +1396,7 @@ class Bot:
             seen.append(name)
             out.append((url, name))
             if len(out) >= cap:
+                log('готовых файлов больше предела показа: %d' % len(col.files or []))
                 break
         return out
 
