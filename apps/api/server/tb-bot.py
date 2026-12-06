@@ -1,0 +1,1289 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+«Работай по этим сообщениям» — бот для Telegram.
+
+Принимает обычные и пересланные сообщения, а также приложенные к ним файлы,
+складывает их в пачку и выполняет работу нашим ИИ-агентом тем же путём, что
+использует наш клиент. Ответ приходит потоком, поэтому бот показывает его по
+мере появления и присылает файлы, которые сделал агент.
+
+Наружу ничего не слушает: сам спрашивает службу Telegram (длинный опрос) и
+обращается к нашему серверу как обычный клиент.
+
+Запуск: tb-bot.py            — обычная работа
+        tb-bot.py --check    — проверка настроек, связи и агента
+        tb-bot.py --once     — один проход опроса (для проверок)
+"""
+
+import base64
+import http.client
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from html import escape as esc_html
+
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
+
+CONFIG_PATH = os.environ.get('TB_BOT_CONFIG', '/etc/tb-bot/config.json')
+
+
+def log(*a):
+    print(time.strftime('%Y-%m-%d %H:%M:%S'), *a, flush=True)
+
+
+DEFAULT_CONFIG = {
+    'bot_token': '',
+    'telegram_host': 'api.telegram.org',
+    'telegram_ips': ['149.154.167.220'],
+    'api_base': '',
+    'site_address': '127.0.0.1',
+    'site_host': 'ai.konstant.tech',
+    'site_port': 443,
+    'site_user': '',
+    'site_password': '',
+    'account': '1',
+    'accounts': ['1', '2'],
+    'access_code': '',
+    'allowed': [],
+    'settle_seconds': 4,
+    'max_batch': 12,
+    'max_files': 6,
+    'workers': 1,
+    'idle_seconds': 90,
+    'lead_in': '',
+    'state_file': '/var/lib/tb-bot/state.json',
+    'work_dir': '/var/lib/tb-bot/incoming',
+}
+
+
+def load_config(path=CONFIG_PATH):
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(path, encoding='utf-8') as f:
+            cfg.update(json.load(f) or {})
+    except FileNotFoundError:
+        log('настройки не найдены, работаю на значениях по умолчанию:', path)
+    except Exception as e:
+        log('настройки прочитать не удалось:', str(e)[:120])
+    return cfg
+
+
+def save_config(cfg, path=CONFIG_PATH):
+    try:
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception as e:
+        log('настройки сохранить не удалось:', str(e)[:120])
+
+
+# ------------------------------------------------------------------ связь
+
+class TlsTo(http.client.HTTPSConnection):
+    """Соединение по одному адресу, но TLS-имя другого: нужно, чтобы адрес
+    службы можно было задать самому, а шифрование осталось настоящим."""
+
+    def __init__(self, addr, tls_name, port, timeout, context):
+        super().__init__(addr, port, timeout=timeout, context=context)
+        self._tls_name = tls_name
+
+    def connect(self):
+        s = socket.create_connection((self.host, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(s, server_hostname=self._tls_name)
+
+
+class TgError(Exception):
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
+def _multipart(fields, files):
+    bd = '----tb' + uuid.uuid4().hex[:16]
+    out = []
+    for k, v in (fields or {}).items():
+        out.append(b'--' + bd.encode() + b'\r\n')
+        out.append(('Content-Disposition: form-data; name="%s"\r\n\r\n' % k).encode())
+        out.append(str(v).encode('utf-8') + b'\r\n')
+    for k, item in (files or {}).items():
+        name, body = item
+        safe = re.sub(r'[^\x20-\x7e]', '_', str(name)).replace('"', '_') or 'file'
+        out.append(b'--' + bd.encode() + b'\r\n')
+        out.append(('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' % (k, safe)).encode())
+        out.append(b'Content-Type: application/octet-stream\r\n\r\n')
+        out.append(body + b'\r\n')
+    out.append(b'--' + bd.encode() + b'--\r\n')
+    return bd, b''.join(out)
+
+
+class Telegram:
+    """Служба Telegram. Адреса перебираем сами: обычный вопрос имени на этой
+    машине ведёт в сеть, откуда служба не отвечает."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.host = cfg.get('telegram_host') or 'api.telegram.org'
+        self.ips = [x for x in (cfg.get('telegram_ips') or []) if x]
+        self.base = (cfg.get('api_base') or '').rstrip('/')
+        self.good = self.ips[0] if self.ips else None
+        self.lock = threading.Lock()
+
+    def _conn(self, timeout, ip=None):
+        if self.base:
+            u = urllib.parse.urlsplit(self.base)
+            if u.scheme == 'https':
+                return TlsTo(u.hostname, u.hostname, u.port or 443, timeout, CTX)
+            return http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+        addr = ip or self.good or self.host
+        return TlsTo(addr, self.host, 443, timeout, CTX)
+
+    def call(self, method, params=None, files=None, timeout=60):
+        token = self.cfg.get('bot_token') or ''
+        path = '/bot%s/%s' % (token or 'test', method)
+        headers = {'Host': self._host_header()}
+        if files:
+            bd, body = _multipart(params, files)
+            headers['Content-Type'] = 'multipart/form-data; boundary=' + bd
+        else:
+            body = json.dumps(params or {}, ensure_ascii=False).encode('utf-8')
+            headers['Content-Type'] = 'application/json'
+        ip_list = [None] if self.base else ([self.good] + [x for x in self.ips if x != self.good] if self.good else self.ips)
+        last = None
+        for ip in ip_list:
+            try:
+                conn = self._conn(timeout, ip)
+                conn.request('POST', path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                txt = raw.decode('utf-8', 'ignore')
+                try:
+                    obj = json.loads(txt)
+                except Exception:
+                    raise TgError('служба Telegram ответила непонятно: ' + txt[:120])
+                if not obj.get('ok'):
+                    raise TgError(obj.get('description') or 'служба отказала', obj.get('error_code'))
+                if ip:
+                    self.good = ip
+                return obj.get('result')
+            except TgError:
+                raise
+            except Exception as e:
+                last = e
+                if not self.base:
+                    log('адрес Telegram %s не отвечает: %s' % (ip or self.host, str(e)[:90]))
+        raise TgError('служба Telegram недоступна: ' + str(last))
+
+    def _host_header(self):
+        """Имя службы, которое видит Telegram: по нему он выбирает нужный
+        раздел. Без него в ответ приходит просто перенаправление страницы."""
+        if self.base:
+            return urllib.parse.urlsplit(self.base).netloc or self.base
+        return self.host
+
+    def get_updates(self, offset, wait=25):
+        return self.call('getUpdates', {'offset': offset, 'timeout': wait, 'limit': 20,
+                                        'allowed_updates': ['message']}, timeout=wait + 25)
+
+    def send(self, chat_id, text, parse_mode=None, reply_to=None):
+        p = {'chat_id': chat_id, 'text': text, 'disable_web_page_preview': True}
+        if parse_mode:
+            p['parse_mode'] = parse_mode
+        if reply_to:
+            p['reply_to_message_id'] = reply_to
+        return self.call('sendMessage', p, timeout=45)
+
+    def edit(self, chat_id, message_id, text, parse_mode=None):
+        p = {'chat_id': chat_id, 'message_id': message_id, 'text': text,
+             'disable_web_page_preview': True}
+        if parse_mode:
+            p['parse_mode'] = parse_mode
+        return self.call('editMessageText', p, timeout=45)
+
+    def delete(self, chat_id, message_id):
+        try:
+            return self.call('deleteMessage', {'chat_id': chat_id, 'message_id': message_id}, timeout=30)
+        except Exception:
+            return None
+
+    def get_file(self, file_id):
+        return self.call('getFile', {'file_id': file_id}, timeout=45)
+
+    def send_document(self, chat_id, name, data, caption=None):
+        fields = {'chat_id': chat_id}
+        if caption:
+            fields['caption'] = caption[:1000]
+        return self.call('sendDocument', fields, files={'document': (name, data)}, timeout=180)
+
+    def download(self, file_path, limit=20 * 1024 * 1024):
+        token = self.cfg.get('bot_token') or 'test'
+        path = '/file/bot%s/%s' % (token, file_path)
+        ip_list = [None] if self.base else ([self.good] + [x for x in self.ips if x != self.good] if self.good else self.ips)
+        last = None
+        for ip in ip_list:
+            try:
+                conn = self._conn(120, ip)
+                conn.request('GET', path, headers={'Host': self._host_header()})
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raise TgError('файл не отдался (код %s)' % resp.status)
+                size = int(resp.getheader('Content-Length') or 0)
+                if size and size > limit:
+                    raise TgError('файл больше %d МБ' % (limit // (1024 * 1024)))
+                out = resp.read(limit + 1)
+                if len(out) > limit:
+                    raise TgError('файл больше %d МБ' % (limit // (1024 * 1024)))
+                return out
+            except TgError:
+                raise
+            except Exception as e:
+                last = e
+        raise TgError('файл из Telegram не забрать: ' + str(last))
+
+
+# ------------------------------------------------------------------- агент
+
+def _jloads(v):
+    if isinstance(v, str) and v.strip()[:1] in ('{', '['):
+        try:
+            return json.loads(v)
+        except Exception:
+            return None
+    return None
+
+
+def _text_piece(x):
+    if isinstance(x, str):
+        return x
+    if not isinstance(x, dict):
+        return ''
+    for k in ('text', 'delta', 'content', 'answer', 'message'):
+        v = x.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return ''
+
+
+class Collector:
+    """Сборка ответа из потока. Повторные куски служба присылает дважды,
+    поэтому склеиваем так же, как это делает наш клиент."""
+
+    def __init__(self):
+        self.shown = ''
+        self.parts = []
+        self.ids = {}
+        self.files = []
+        self._files_seen = set()
+        self.error = ''
+        self.steps = 0
+
+    def text(self, t, delta):
+        if not t:
+            return
+        s = str(t)
+        shown = self.shown
+        if delta is not False:
+            if len(s) >= 8 and s in shown:
+                return
+            self.shown += s
+            self.parts.append(s)
+            return
+        if s == shown or shown.startswith(s):
+            return
+        if s.startswith(shown):
+            add = s[len(shown):]
+            self.shown = s
+            self.parts.append(add)
+            return
+        if len(s) >= 8 and s in shown:
+            return
+        piece = ('\n\n' if shown else '') + s
+        self.shown += piece
+        self.parts.append(piece)
+
+    def put_ids(self, box):
+        for k in ('echat_id', 'chat_id', 'equery_id', 'query_id', 'message_id'):
+            v = box.get(k)
+            if v and not self.ids.get(k):
+                self.ids[k] = str(v)
+
+    def put_files(self, obj, depth=0):
+        """Собираем всё, что агент выдал готовым файлом: и записи с номерами
+        (files/file_details), и прямые ссылки (artifacts). Лежат они на разной
+        глубине кадра, поэтому обходим его целиком."""
+        if depth > 9 or not isinstance(obj, (dict, list)):
+            return
+        if isinstance(obj, list):
+            for x in obj:
+                self.put_files(x, depth + 1)
+            return
+        for key in ('files', 'file_details'):
+            arr = obj.get(key)
+            if isinstance(arr, list):
+                for it in arr:
+                    if isinstance(it, dict):
+                        self.add_file({'doc_id': str(it.get('doc_id') or it.get('raw_docid') or ''),
+                                       'filename': str(it.get('filename') or it.get('name') or '')})
+        art = obj.get('artifacts')
+        if isinstance(art, list):
+            for u in art:
+                if isinstance(u, str) and u.startswith('http'):
+                    self.add_file({'url': u})
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                self.put_files(v, depth + 1)
+            elif isinstance(v, str) and v.strip()[:1] in '{[':
+                p = _jloads(v)
+                if p is not None:
+                    self.put_files(p, depth + 1)
+
+    def add_file(self, item):
+        key = item.get('doc_id') or item.get('url') or item.get('filename')
+        if not key or key in self._files_seen:
+            return
+        self._files_seen.add(key)
+        self.files.append(item)
+
+    def feed(self, raw_text):
+        """Один кадр потока: строка после data:. Возвращает новый кусок ответа."""
+        s = raw_text.strip()
+        if s.startswith('data:'):
+            s = s[5:].strip()
+        if not s.startswith('{'):
+            return ''
+        try:
+            root = json.loads(s)
+        except Exception:
+            return ''
+        name = root.get('event') or root.get('type') or 'answer_delta'
+        before = self.shown
+        self.put_ids(root)
+        self.put_files(root)
+        box = root.get('data')
+        if isinstance(box, str):
+            box = _jloads(box)
+        if isinstance(box, dict):
+            self.put_ids(box)
+        if name == 'error':
+            self.error = _error_text(root) or 'агент отказал'
+            return ''
+        if name in ('answer_delta', 'text'):
+            self.text(_text_piece(root.get('data')) or _text_piece(root), root.get('delta') is True)
+        if isinstance(box, dict):
+            res = box.get('result')
+            if isinstance(res, str):
+                res = _jloads(res)
+            if isinstance(res, dict):
+                self.put_ids(res)
+                if res.get('type') == 'text':
+                    self.text(_text_piece(res), res.get('delta') is True)
+                st = res.get('status')
+                if st in ('in_progress', 'running'):
+                    self.steps += 1
+            for u in (box.get('artifacts') or []):
+                if isinstance(u, str) and u.startswith('http'):
+                    self.add_file({'url': u})
+        if name == 'generating':
+            self.steps += 1
+        return self.shown[len(before):]
+
+    @property
+    def answer(self):
+        return ''.join(self.parts).strip()
+
+
+def _error_text(frame):
+    words = []
+    queue = [frame, frame.get('data')]
+    seen = []
+    while queue:
+        b = queue.pop(0)
+        if not isinstance(b, dict) or b in seen:
+            continue
+        seen.append(b)
+        for k in ('show_msg', 'showMsg', 'desc', 'description', 'reason', 'msg', 'message'):
+            v = b.get(k)
+            if isinstance(v, str) and v.strip() and len(v) <= 200:
+                words.append(v.strip())
+        for k in ('result', 'data', 'error', 'errors', 'detail'):
+            v = b.get(k)
+            if isinstance(v, str):
+                v = _jloads(v)
+            if isinstance(v, dict):
+                queue.append(v)
+    return words[0] if words else ''
+
+
+class Agent:
+    """Наш сервер: тот же путь, которым пользуется клиент в браузере."""
+
+    def __init__(self, cfg, account):
+        self.cfg = cfg
+        self.account = str(account or cfg.get('account') or '1')
+        self._keys = None
+
+    def _conn(self, timeout):
+        return TlsTo(self.cfg['site_address'], self.cfg['site_host'], int(self.cfg['site_port']),
+                     timeout, CTX)
+
+    def _headers(self, ctype=None):
+        h = {'Host': self.cfg['site_host'], 'Cookie': 'tb_acc=' + self.account,
+             'Accept': 'application/json'}
+        user = self.cfg.get('site_user') or ''
+        pw = self.cfg.get('site_password') or ''
+        if pw:
+            h['Authorization'] = 'Basic ' + base64.b64encode(('%s:%s' % (user, pw)).encode()).decode()
+        if ctype:
+            h['Content-Type'] = ctype
+        return h
+
+    def request(self, method, path, body=None, ctype=None, timeout=60):
+        conn = self._conn(timeout)
+        conn.request(method, path, body=body, headers=self._headers(ctype))
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            raise TgError('наш сервер ответил кодом %s' % resp.status)
+        return raw
+
+    @staticmethod
+    def param(value):
+        if value is True:
+            return '1'
+        if value is False:
+            return '0'
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    def enc(self, params):
+        return urllib.parse.urlencode({k: self.param(v) for k, v in params.items()})
+
+    def keys(self):
+        """Подписи для загрузки файла берём со страницы сайта — как клиент."""
+        if self._keys:
+            return self._keys
+        html = self.request('GET', '/russian/main', timeout=60).decode('utf-8', 'ignore')
+        self._keys = {'jsToken': _pick_key(html, 'jsToken'), 'bdstoken': _pick_key(html, 'bdstoken')}
+        return self._keys
+
+    def sig(self):
+        k = self.keys()
+        s = {'app_id': 250528, 'web': 1, 'channel': 'dubox', 'clienttype': 0,
+             'jsToken': k.get('jsToken', ''), 'bdstoken': k.get('bdstoken', '')}
+        try:
+            raw = open('/etc/nginx/tb-accounts.json', encoding='utf-8').read()
+            acc = (json.loads(raw).get('accounts') or [])[max(0, int(self.account) - 1)]
+            m = re.search(r'browserid=([^;]+)', acc.get('cookies', ''))
+            if m:
+                s['devuid'] = m.group(1)
+        except Exception:
+            pass
+        return s
+
+    def upload(self, name, data):
+        """Кладём файл в облако аккаунта и получаем его номер для вложения."""
+        name = _safe_name(name)
+        path = '/Upload/' + name
+        sig = self.sig()
+        pre = json.loads(self.request('POST', '/api/precreate?' + self.enc(sig),
+            self.enc({'path': path, 'size': len(data), 'isdir': 0, 'autoinit': 1,
+                      'target_path': '/Upload/', 'local_mtime': int(time.time()),
+                      'block_list': json.dumps(['5910a591dd8fc18c32a8f3df4fdc1761']),
+                      'file_limit_switch_v34': True}).encode(),
+            'application/x-www-form-urlencoded; charset=UTF-8', timeout=90).decode('utf-8', 'ignore'))
+        if pre.get('errno'):
+            raise TgError('облако не дало место под файл (код %s)' % pre.get('errno'))
+        if int(pre.get('return_type') or 0) == 1 and (pre.get('fs_id') or pre.get('file_id')):
+            return str(pre.get('fs_id') or pre.get('file_id'))
+        bd2 = '----tb' + uuid.uuid4().hex[:12]
+        safe = re.sub(r'[^\x20-\x7e]', '_', name).replace('"', '_') or 'file'
+        mp = (('--' + bd2 + '\r\nContent-Disposition: form-data; name="file"; filename="' + safe +
+              '"\r\nContent-Type: application/octet-stream\r\n\r\n').encode() + data +
+              ('\r\n--' + bd2 + '--\r\n').encode())
+        q = self.enc(dict(sig, method='upload', path=path, uploadid=str(pre.get('uploadid')),
+                          uploadsign=str(pre.get('uploadsign', 0)), partseq=0))
+        part = json.loads(self.request('POST', '/rest/2.0/pcs/superfile2?' + q, mp,
+            'multipart/form-data; boundary=' + bd2, timeout=600).decode('utf-8', 'ignore'))
+        if part.get('error_code') or part.get('errno'):
+            raise TgError('файл не дошёл до облака (код %s)' % (part.get('error_code') or part.get('errno')))
+        done = json.loads(self.request('POST', '/api/create?' + self.enc(sig),
+            self.enc({'path': path, 'size': len(data), 'isdir': 0, 'uploadid': str(pre.get('uploadid')),
+                      'target_path': '/Upload/', 'block_list': json.dumps([part.get('md5') or ''])}).encode(),
+            'application/x-www-form-urlencoded; charset=UTF-8', timeout=90).decode('utf-8', 'ignore'))
+        fs = str(done.get('fs_id') or done.get('file_id') or '')
+        if not fs:
+            raise TgError('облако не закрепило файл (код %s)' % done.get('errno'))
+        return fs
+
+    def stream(self, collector, content, attachments, chat_id, is_first, resume_ids,
+               stop_flag, idle, on_growth):
+        """Один заход к агенту. Текст складывается в collector."""
+        q = self.enc({'language': 'ru', 'client_source': 1, 'clienttype': 0})
+        body = {'messages': [{'role': 'user', 'content': content, 'attachments': attachments}],
+                'is_first': bool(is_first), 'is_rechat': False,
+                'chat_id': chat_id or None, 'chat_scene': 0}
+        if resume_ids:
+            body['is_first'] = False
+            body['is_resume'] = True
+            if resume_ids.get('query_id'):
+                body['query_id'] = resume_ids['query_id']
+            if resume_ids.get('message_id'):
+                body['id'] = resume_ids['message_id']
+        conn = self._conn(idle + 30)
+        conn.request('POST', '/ai/proxy/agent/stream?' + q,
+                     body=json.dumps(body, ensure_ascii=False).encode('utf-8'),
+                     headers=self._headers('application/json'))
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise TgError('агент ответил кодом %s' % resp.status)
+        buf = ''
+        last = time.time()
+        while True:
+            if stop_flag is not None and stop_flag.is_set():
+                break
+            try:
+                chunk = resp.read1(4096)
+            except socket.timeout:
+                col.error = col.error or ('ответ получен не полностью' if col.parts else 'агент молчит')
+                break
+            except Exception as e:
+                raise TgError('связь с агентом оборвалась: ' + str(e)[:80])
+            if not chunk:
+                break
+            last = time.time()
+            buf += chunk.decode('utf-8', 'ignore')
+            lines = re.split(r'\r?\n', buf)
+            buf = lines.pop()
+            for line in lines:
+                grew = collector.feed(line)
+                if grew and on_growth:
+                    on_growth(grew)
+                if line.strip() == 'data: {"event":"end"}' or '"event":"end"' in line:
+                    return collector
+            if time.time() - last > idle:
+                collector.error = collector.error or 'агент молчит'
+                break
+        return collector
+
+    def stop(self, ids):
+        try:
+            body = {'client_source': 1, 'chat_id': ids.get('chat_id'),
+                    'query_id': ids.get('query_id'), 'message_id': ids.get('message_id')}
+            self.request('POST', '/ai/proxy/agent/querycancel?' + self.enc({'client_source': 1}),
+                         json.dumps(body, ensure_ascii=False).encode('utf-8'),
+                         'application/json', timeout=30)
+        except Exception as e:
+            log('остановку агент не принял:', str(e)[:100])
+
+    def file_link(self, item, chat_id=None, query_id=None):
+        for k in ('url', 'raw', 'preview', 'dlink', 'download_url', 'link', 'src'):
+            v = item.get(k)
+            if isinstance(v, str) and v.startswith('http'):
+                return v
+        for k in ('doc_id', 'raw_docid', 'raw_id', 'db_doc_id'):
+            v = str(item.get(k) or '')
+            if not v:
+                continue
+            q = {'client_source': 1, 'doc_id': v, 'transfer_path': '/',
+                 'filename': item.get('filename') or ''}
+            if chat_id:
+                q['chat_id'] = chat_id
+            if query_id:
+                q['query_id'] = query_id
+            try:
+                data = json.loads(self.request('POST', '/ai/proxy/agent/filedownload?' + self.enc(q),
+                                               timeout=60).decode('utf-8', 'ignore'))
+                if data.get('dlink'):
+                    return data['dlink']
+            except Exception:
+                continue
+        return ''
+
+    def fetch(self, url, limit=50 * 1024 * 1024):
+        """Забираем готовый файл агента. Адрес хранилища берём как есть:
+        машина до него доходит, а если нет — идём через наш запасной путь."""
+        if url.startswith('http'):
+            u = urllib.parse.urlsplit(url)
+            conn = TlsTo(u.hostname, u.hostname, u.port or (443 if u.scheme == 'https' else 80),
+                         120, CTX) if u.scheme == 'https' else http.client.HTTPConnection(u.hostname, u.port or 80, timeout=120)
+            conn.request('GET', u.path + ('?' + u.query if u.query else ''))
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise TgError('файл ответа не отдался (код %s)' % resp.status)
+            data = resp.read(limit + 1)
+            if len(data) > limit:
+                raise TgError('файл больше %d МБ' % (limit // (1024 * 1024)))
+            return data
+        raise TgError('у файла нет адреса')
+
+
+def _safe_name(name):
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', str(name or 'файл')).lstrip('.').strip()
+    if not s:
+        s = 'файл'
+    if len(s) > 120:
+        d = s.rfind('.')
+        s = (s[:100] + s[d:]) if 0 < d <= 100 else s[:120]
+    return s
+
+
+def _ext_of(url):
+    tail = urllib.parse.unquote(urllib.parse.urlsplit(str(url or '')).path.split('/')[-1])
+    for cut in ('?', '#'):
+        tail = tail.split(cut)[0]
+    d = tail.rfind('.')
+    ext = tail[d + 1:].lower() if d > 0 else ''
+    return ext if re.match(r'^[a-z0-9]{1,6}$', ext) else ''
+
+
+def _name_from_url(url, ext):
+    """Имя из адреса. Если там только отпечаток (только цифры и буквы без
+    по-нятного имени), собираем своё: «готовый-файл-1.<вид>»."""
+    tail = urllib.parse.unquote(urllib.parse.urlsplit(str(url or '')).path.split('/')[-1])
+    tail = re.sub(r'[^\w\-._ ]+', '_', tail).strip('_ ')
+    d = tail.rfind('.')
+    body = tail[:d] if d > 0 else tail
+    if not body or re.match(r'^[0-9a-fA-F_]{16,}$', body) or len(body) > 60:
+        body = 'готовый-файл' if not ext else 'готовый-файл'
+    return (body + ('.' + ext if ext and not tail.lower().endswith('.' + ext) else '')) or 'файл'
+
+
+def _name_from_answer(answer, ext):
+    """Имя файла часто упомянуто в самом ответе — берём оттуда."""
+    if not answer or not ext:
+        return ''
+    m = re.findall(r'[\w\u0400-\u04ff\-._ ]{2,60}\.' + re.escape(ext) + r'(?![\w])', answer, flags=re.I)
+    if not m:
+        return ''
+    got = m[-1].strip(' .')
+    got = re.sub(r'[^\w\u0400-\u04ff\-._ ]+', '', got).strip()
+    return got if got and len(got) <= 60 else ''
+
+
+def _pick_key(html, name):
+    m = re.search('"' + name + '":"([^"]+)"', html) or re.search(name + r"\s*[:=]\s*[\"']([^\"']+)", html)
+    v = urllib.parse.unquote(m.group(1)) if m else ''
+    inner = re.search(r"fn\(\s*[\"']([0-9A-Fa-f]{32,})[\"']\s*\)", v) or re.search(r"[\"']([0-9A-Fa-f]{32,})[\"']", v)
+    if inner:
+        return inner.group(1)
+    if re.match(r'^[0-9A-Fa-f]{32,}$', v):
+        return v
+    b = re.search(r'[0-9A-Fa-f]{96,}', html)
+    return b.group(0) if b else v
+
+
+# -------------------------------------------------------------- сам бот
+
+TRIGGERS = ('/go', 'выполни', 'выполняй', 'запускай', 'поехали', 'готово')
+
+
+def split_chunks(text, limit=3900):
+    out = []
+    rest = str(text or '')
+    while len(rest) > limit:
+        cut = rest.rfind('\n', 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        out.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip('\n')
+    if rest.strip():
+        out.append(rest)
+    return out or ['']
+
+
+def to_tg_html(text):
+    out = esc_html(text or '')
+    out = re.sub(r'```([^`]*)```', lambda m: '<pre>' + m.group(1).strip('\n') + '</pre>', out, flags=re.S)
+    out = re.sub(r'`([^`\n]+)`', '<code>\1</code>', out)
+    out = re.sub(r'\*\*([^*\n]+)\*\*', '<b>\1</b>', out)
+    out = re.sub(r'\[([^\]\n]+)\]\((https?://[^)\s]+)\)', '<a href="\2">\1</a>', out)
+    return out
+
+
+class Session:
+    def __init__(self, chat_id):
+        self.chat_id = chat_id
+        self.ai_chat_id = ''
+        self.account = ''
+        self.items = []
+        self.timer = None
+        self.status_id = None
+        self.running = False
+        self.stop_flag = threading.Event()
+        self.last_edit = 0.0
+        self.last_ids = {}
+        self.lock = threading.Lock()
+
+
+class Bot:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.tg = Telegram(cfg)
+        self.sessions = {}
+        self.queue = []
+        self.queue_lock = threading.Lock()
+        self.cv = threading.Condition(self.queue_lock)
+        self.state = self._load_state()
+        self.offset = int(self.state.get('offset') or 0)
+        self.agents = {}
+        self.stop_all = threading.Event()
+
+    # ---------- состояние ----------
+    def _load_state(self):
+        try:
+            with open(self.cfg['state_file'], encoding='utf-8') as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
+
+    def _save_state(self):
+        st = {'offset': self.offset, 'chats': self.state.get('chats') or {},
+              'allowed': self.cfg.get('allowed') or []}
+        path = self.cfg['state_file']
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(st, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception as e:
+            log('состояние сохранить не удалось:', str(e)[:100])
+
+    def agent(self, account):
+        key = str(account)
+        if key not in self.agents:
+            self.agents[key] = Agent(self.cfg, key)
+        return self.agents[key]
+
+    def session(self, chat_id):
+        key = str(chat_id)
+        if key not in self.sessions:
+            s = Session(chat_id)
+            saved = (self.state.get('chats') or {}).get(key) or {}
+            s.ai_chat_id = str(saved.get('ai_chat_id') or '')
+            s.account = str(saved.get('account') or self.cfg.get('account') or '1')
+            self.sessions[key] = s
+        return self.sessions[key]
+
+    def remember(self, s):
+        chats = self.state.setdefault('chats', {})
+        chats[str(s.chat_id)] = {'ai_chat_id': s.ai_chat_id, 'account': s.account}
+
+    # ---------- доступ ----------
+    def allowed(self, uid):
+        return str(uid) in [str(x) for x in (self.cfg.get('allowed') or [])]
+
+    # ---------- приём ----------
+    def poll_forever(self):
+        workers = max(1, int(self.cfg.get('workers') or 1))
+        for i in range(workers):
+            threading.Thread(target=self.worker, args=(i,), daemon=True).start()
+        back = 2
+        while not self.stop_all.is_set():
+            try:
+                ups = self.tg.get_updates(self.offset, wait=25) or []
+                back = 2
+                for u in ups:
+                    self.offset = int(u.get('update_id', self.offset)) + 1
+                    try:
+                        self.handle_update(u)
+                    except Exception as e:
+                        log('обновление обработать не удалось:', str(e)[:150])
+                if ups:
+                    self._save_state()
+            except TgError as e:
+                log('опрос не удался:', str(e)[:150])
+                if e.code == 409:
+                    log('кто-то ещё читает очередь этого бота — выдерживаю паузу')
+                    time.sleep(20)
+                    continue
+                time.sleep(back)
+                back = min(30, back * 2)
+            except Exception as e:
+                log('опрос прервался:', str(e)[:150])
+                time.sleep(5)
+
+    def handle_update(self, u):
+        m = u.get('message')
+        if not isinstance(m, dict):
+            return
+        if m.get('from', {}).get('is_bot'):
+            return
+        chat = m.get('chat') or {}
+        chat_id = chat.get('id')
+        uid = (m.get('from') or {}).get('id')
+        if chat_id is None or uid is None:
+            return
+        text = m.get('text') or m.get('caption') or ''
+        if text.startswith('/'):
+            self.command(chat_id, uid, m, text)
+            return
+        if not self.allowed(uid):
+            self.tg.send(chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
+            return
+        s = self.session(chat_id)
+        low = text.strip().lower()
+        if low in TRIGGERS and (s.items or s.running):
+            self.start_now(s)
+            return
+        decided = self.collect(s, m, text)
+        if decided == 'now':
+            self.start_now(s)
+
+    def command(self, chat_id, uid, m, text):
+        parts = text.strip().split()
+        cmd = parts[0][1:].split('@')[0].lower()
+        args = parts[1:]
+        s = self.session(chat_id)
+        if cmd == 'start':
+            if self.allowed(uid):
+                self.tg.send(chat_id, 'На связи. Пришлите сообщения — можно сразу пачкой, в том числе пересланные. Я выполню по ним работу и пришлю результат.')
+                return
+            code = (args[0] if args else '')
+            if code and code == str(self.cfg.get('access_code') or ''):
+                allow = [str(x) for x in (self.cfg.get('allowed') or [])]
+                if str(uid) not in allow:
+                    allow.append(str(uid))
+                self.cfg['allowed'] = allow
+                save_config(self.cfg)
+                self._save_state()
+                log('доступ открыт для %s' % uid)
+                self.tg.send(chat_id, 'Доступ открыт. Пришлите сообщения (в том числе пересланные) — выполню работу и пришлю результат. Справка: /help')
+            else:
+                self.tg.send(chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
+            return
+        if not self.allowed(uid):
+            self.tg.send(chat_id, 'Доступ закрыт. Пришлите команду с кодом: /start <код>')
+            return
+        if cmd == 'help':
+            self.tg.send(chat_id,
+                'Как я работаю:\n'
+                '• пришлите одно или несколько сообщений (можно пересланных) — соберу их вместе и выполню работу;\n'
+                '• если сообщения приходят с задержкой, жду несколько секунд и потом беру в работу;\n'
+                '• пришлите файл (документ, картинку, запись) — приложу его к заданию;\n'
+                '• ответ показываю по мере появления, готовые файлы присылаю отдельно.\n\n'
+                'Команды: /go — начать сразу, /new — новая беседа, /stop — прервать, '
+                '/chat — текущая беседа, /acc — какой аккаунт, /status — что сейчас делается, /id — мой номер.')
+            return
+        if cmd == 'id':
+            self.tg.send(chat_id, 'Ваш номер: %s' % uid)
+            return
+        if cmd == 'new':
+            s.ai_chat_id = ''
+            s.last_ids = {}
+            s.items = []
+            self.remember(s)
+            self._save_state()
+            self.tg.send(chat_id, 'Начал новую беседу. Присылайте сообщения.')
+            return
+        if cmd == 'chat':
+            self.tg.send(chat_id, ('Текущая беседа: %s' % s.ai_chat_id) if s.ai_chat_id else 'Беседы пока нет — начнётся с первым сообщением.')
+            return
+        if cmd == 'acc':
+            if args and args[0] in [str(x) for x in (self.cfg.get('accounts') or ['1'])]:
+                s.account = args[0]
+                self.remember(s)
+                self._save_state()
+                self.tg.send(chat_id, 'Работаю под аккаунтом %s.' % args[0])
+            else:
+                who = ', '.join([str(x) for x in (self.cfg.get('accounts') or ['1'])])
+                self.tg.send(chat_id, 'Сейчас аккаунт %s. Доступные: %s. Чтобы сменить: /acc <номер>' % (s.account, who))
+            return
+        if cmd == 'status':
+            if s.running:
+                self.tg.send(chat_id, 'Сейчас выполняю задание. В очереди ещё: %d.' % len(s.items))
+            elif s.items:
+                self.tg.send(chat_id, 'Собрано сообщений: %d — запущу через %s с или по /go.' % (len(s.items), self.cfg.get('settle_seconds')))
+            else:
+                self.tg.send(chat_id, 'Свободен. Беседа: %s, аккаунт %s.' % (s.ai_chat_id or 'нет', s.account))
+            return
+        if cmd == 'go':
+            if s.items:
+                self.start_now(s)
+            else:
+                self.tg.send(chat_id, 'Пока нечего выполнять — пришлите сообщения.')
+            return
+        if cmd == 'stop':
+            if s.running:
+                s.stop_flag.set()
+                self.tg.send(chat_id, 'Останавливаю…')
+            else:
+                self.tg.send(chat_id, 'Сейчас ничего не выполняется.')
+            return
+        self.tg.send(chat_id, 'Такой команды не знаю. Справка: /help')
+
+    # ---------- сбор ----------
+    def collect(self, s, m, text):
+        item = None
+        doc = m.get('document') or m.get('audio') or m.get('voice') or m.get('video')
+        photos = m.get('photo')
+        if doc:
+            item = {'kind': 'file', 'file_id': doc.get('file_id'), 'file_name': doc.get('file_name') or 'файл',
+                    'text': text or '', 'size': doc.get('file_size') or 0}
+        elif photos:
+            best = max(photos, key=lambda p: p.get('file_size') or p.get('width') or 0)
+            item = {'kind': 'file', 'file_id': best.get('file_id'), 'file_name': 'картинка.jpg',
+                    'text': text or '', 'size': best.get('file_size') or 0}
+        if item is None and text:
+            item = {'kind': 'text', 'text': text}
+        if item is None:
+            return
+        with s.lock:
+            s.items.append(item)
+            if s.timer is not None:
+                s.timer.cancel()
+                s.timer = None
+            if not s.running:
+                s.timer = threading.Timer(float(self.cfg.get('settle_seconds') or 4), self.start_now, args=(s,))
+                s.timer.daemon = True
+                s.timer.start()
+            n = len(s.items)
+        log('собрал %d: вид %s, «%s»' % (n, item.get('kind'), str(item.get('text') or item.get('file_name') or '').replace('\n', ' ')[:70]))
+        if not s.running:
+            self.status(s, n)
+        if n >= int(self.cfg.get('max_batch') or 12) and not s.running:
+            return 'now'
+
+    def status(self, s, n):
+        txt = 'Собрал сообщений: %d. Запущу через %s с — или пришлите /go.' % (n, self.cfg.get('settle_seconds'))
+        try:
+            if s.status_id is None:
+                r = self.tg.send(s.chat_id, txt)
+                s.status_id = (r or {}).get('message_id')
+            else:
+                self.tg.edit(s.chat_id, s.status_id, txt)
+        except Exception as e:
+            log('подсказку показать не вышло:', str(e)[:120])
+        s.last_edit = time.time()
+
+    def start_now(self, s):
+        with s.lock:
+            if s.timer is not None:
+                s.timer.cancel()
+                s.timer = None
+            if s.running or not s.items:
+                return
+            s.running = True
+        with self.queue_lock:
+            self.queue.append(s)
+            self.cv.notify()
+
+    def worker(self, n):
+        while not self.stop_all.is_set():
+            with self.queue_lock:
+                if not self.queue:
+                    self.cv.wait(1.0)
+                    continue
+                s = self.queue.pop(0)
+            try:
+                self.run_task(s)
+            except Exception as e:
+                log('задание упало:', str(e)[:200])
+                try:
+                    self.tg.send(s.chat_id, 'Не вышло выполнить задание: ' + str(e)[:300])
+                except Exception:
+                    pass
+            finally:
+                with s.lock:
+                    s.running = False
+                    pending = bool(s.items)
+                if pending and not self.stop_all.is_set():
+                    with s.lock:
+                        s.timer = threading.Timer(1.0, self.start_now, args=(s,))
+                        s.timer.daemon = True
+                        s.timer.start()
+
+    # ---------- выполнение ----------
+    def run_task(self, s):
+        with s.lock:
+            items = list(s.items)
+            s.items = []
+            s.stop_flag.clear()
+        if not items:
+            return
+        log('задание: записей %d (текст %d, файл %d), беседа %s, аккаунт %s' % (
+            len(items), len([x for x in items if x.get('kind') == 'text']),
+            len([x for x in items if x.get('kind') != 'text']), s.ai_chat_id or 'новая', s.account))
+        agent = self.agent(s.account)
+        atts = []
+        texts = []
+        limits = []
+        for it in items:
+            if it['kind'] == 'text':
+                texts.append(it['text'])
+                continue
+            if len(atts) >= int(self.cfg.get('max_files') or 6):
+                limits.append(it.get('file_name') or 'файл')
+                continue
+            name = it.get('file_name') or 'файл'
+            try:
+                f = self.tg.get_file(it.get('file_id')) or {}
+                data = self.tg.download(f.get('file_path') or '')
+                fs = agent.upload(name, data)
+                atts.append({'doc_id': fs, 'source': ''})
+                texts.append(('Файл во вложении: %s. ' % name) + (it.get('text') or ''))
+            except TgError as e:
+                limits.append('%s (%s)' % (name, str(e)[:60]))
+            except Exception as e:
+                limits.append('%s (%s)' % (name, str(e)[:60]))
+        if atts:
+            log('к заданию приложено файлов: %d' % len(atts))
+        if len(texts) > 1:
+            content = '\n\n'.join(('Сообщение %d:\n%s' % (i + 1, t.strip())) for i, t in enumerate(texts) if str(t).strip())
+        else:
+            content = (texts[0] if texts else '').strip()
+        if not content and atts:
+            content = 'Посмотри приложенный файл и скажи, что в нём.'
+        if not content:
+            self.final_note(s, 'Нечего выполнять — сообщения без текста.')
+            return
+        lead = str(self.cfg.get('lead_in') or '').strip()
+        if lead:
+            content = lead + '\n\n' + content
+        if limits:
+            content += '\n\n(Не удалось приложить: %s)' % ', '.join(limits)
+        col = Collector()
+        self.stream_show(s, col, agent, content, atts)
+        self.finish(s, agent, col, items)
+
+    def stream_show(self, s, col, agent, content, atts):
+        s.stop_flag.clear()
+        idle = float(self.cfg.get('idle_seconds') or 90)
+        state = {'text': ''}
+
+        def show(force=False):
+            now = time.time()
+            if not force and now - s.last_edit < 1.3:
+                return
+            s.last_edit = now
+            body = (state['text'] or '').strip() or 'Думаю над заданием…'
+            body = body[:4000]
+            try:
+                if s.status_id:
+                    self.tg.edit(s.chat_id, s.status_id, body)
+                else:
+                    r = self.tg.send(s.chat_id, body)
+                    s.status_id = (r or {}).get('message_id')
+            except TgError as e:
+                if 'not modified' in str(e).lower():
+                    return
+                log('показ ответа не удался:', str(e)[:120])
+
+        def growth(piece):
+            state['text'] = col.answer
+            show()
+
+        if s.status_id is None:
+            try:
+                r = self.tg.send(s.chat_id, 'Взял в работу. Думаю над заданием…')
+                s.status_id = (r or {}).get('message_id')
+            except Exception as e:
+                log('сообщение о начале не ушло:', str(e)[:120])
+        is_first = not bool(s.ai_chat_id)
+        try:
+            agent.stream(col, content, atts, s.ai_chat_id, is_first, None, s.stop_flag,
+                         idle, growth)
+        except TgError as e:
+            log('первый заход к агенту не удался:', str(e)[:150])
+            ids = {'query_id': col.ids.get('query_id'), 'message_id': col.ids.get('message_id')}
+            if ids.get('query_id') or ids.get('message_id'):
+                try:
+                    agent.stream(col, content, atts, s.ai_chat_id, False, ids, s.stop_flag,
+                                 idle, growth)
+                except TgError as e2:
+                    col.error = col.error or str(e2)[:200]
+            else:
+                col.error = col.error or str(e)[:200]
+        state['text'] = col.answer
+        s.last_ids = {'chat_id': col.ids.get('chat_id') or col.ids.get('echat_id') or s.ai_chat_id,
+                      'query_id': col.ids.get('query_id') or col.ids.get('equery_id'),
+                      'message_id': col.ids.get('message_id')}
+        if s.last_ids['chat_id']:
+            s.ai_chat_id = str(s.last_ids['chat_id'])
+            self.remember(s)
+
+    def finish(self, s, agent, col, items):
+        answer = col.answer
+        note = ''
+        if col.error:
+            note = 'Агент сообщил: ' + col.error
+        if not answer and not note:
+            note = 'Ответа не получил. Попробуйте ещё раз или /new.'
+        files = self.pick_files(col, s, agent)
+        if answer:
+            chunks = split_chunks(answer)
+            self.edit_final(s, chunks[0])
+            for extra in chunks[1:]:
+                try:
+                    self.tg.send(s.chat_id, extra)
+                except Exception as e:
+                    log('продолжение ответа не ушло:', str(e)[:120])
+        elif note:
+            self.edit_final(s, note)
+        if note and answer:
+            try:
+                self.tg.send(s.chat_id, note)
+            except Exception:
+                pass
+        if files:
+            sent = 0
+            for url, name in files:
+                try:
+                    data = agent.fetch(url)
+                    self.tg.send_document(s.chat_id, name, data)
+                    sent += 1
+                except TgError as e:
+                    try:
+                        self.tg.send(s.chat_id, 'Файл «%s» приложу ссылкой: %s (%s)' % (name, url[:200], str(e)[:60]))
+                    except Exception:
+                        pass
+                except Exception as e:
+                    try:
+                        self.tg.send(s.chat_id, 'Файл «%s» не удалось забрать: %s' % (name, str(e)[:80]))
+                    except Exception:
+                        pass
+            if sent:
+                log('готовых файлов отправил: %d' % sent)
+        s.status_id = None
+        s.last_edit = 0.0
+
+    def edit_final(self, s, text):
+        body = text[:4000] if text else 'Готово'
+        for mode, payload in (('HTML', to_tg_html(body)), (None, body)):
+            try:
+                if s.status_id:
+                    self.tg.edit(s.chat_id, s.status_id, payload, parse_mode=mode)
+                else:
+                    r = self.tg.send(s.chat_id, payload, parse_mode=mode)
+                    s.status_id = (r or {}).get('message_id')
+                return
+            except TgError as e:
+                if 'not modified' in str(e).lower():
+                    return
+                log('итоговый показ не удался (%s): %s' % (mode, str(e)[:100]))
+            except Exception as e:
+                log('итоговый показ не удался: %s' % str(e)[:100])
+
+    def final_note(self, s, text):
+        try:
+            if s.status_id:
+                self.tg.edit(s.chat_id, s.status_id, text)
+            else:
+                self.tg.send(s.chat_id, text)
+        except Exception:
+            pass
+        s.status_id = None
+
+    def pick_files(self, col, s, agent):
+        """Готовые файлы агента: у каждой записи есть либо прямой адрес, либо
+        номер, по которому адрес надо спросить. Имя берём понятное, а если в
+        адресе вместо имени только отпечаток — пытаемся взять его из ответа."""
+        out = []
+        seen = []
+        cap = 5
+        for it in col.files or []:
+            url = ''
+            if it.get('url'):
+                url = str(it['url'])
+            else:
+                try:
+                    url = agent.file_link(it, s.last_ids.get('chat_id'), s.last_ids.get('query_id'))
+                except Exception:
+                    url = ''
+            if not url:
+                continue
+            ext = _ext_of(url)
+            name = _safe_name(it.get('filename') or it.get('name') or '')
+            if not name or name == 'файл':
+                name = _name_from_url(url, ext)
+                better = _name_from_answer(col.answer, ext)
+                if better:
+                    name = better
+            name = _safe_name(name)
+            if name in seen:
+                continue
+            seen.append(name)
+            out.append((url, name))
+            if len(out) >= cap:
+                break
+        return out
+
+
+# --------------------------------------------------------------- проверка
+
+def check(cfg):
+    ok = True
+    log('настройки:', CONFIG_PATH)
+    log('ключ бота:', 'задан' if cfg.get('bot_token') else 'НЕ ЗАДАН')
+    log('доступ разрешён для:', cfg.get('allowed') or 'никого (нужен код)')
+    tok = Telegram(cfg)
+    try:
+        if cfg.get('bot_token'):
+            me = tok.call('getMe', {}, timeout=30)
+            log('бот представлен:', '@' + str((me or {}).get('username')))
+        else:
+            try:
+                tok.call('getMe', {}, timeout=30)
+            except TgError as e:
+                if e.code in (401, 404):
+                    log('служба Telegram доступна (ключ пока не задан)')
+                else:
+                    raise
+    except Exception as e:
+        ok = False
+        log('связи с Telegram нет:', str(e)[:160])
+    if cfg.get('site_password'):
+        try:
+            a = Agent(cfg, cfg.get('account') or '1')
+            col = Collector()
+            a.stream(col, 'Ответь одним словом: проверка', [], None, True, None,
+                     threading.Event(), 60, None)
+            log('агент отвечает:', (col.answer or col.error or '(пусто)')[:120])
+        except Exception as e:
+            ok = False
+            log('агент не ответил:', str(e)[:160])
+    else:
+        ok = False
+        log('не задан пароль доступа к нашему серверу')
+    return ok
+
+
+def main(argv):
+    cfg = load_config()
+    if '--check' in argv:
+        return 0 if check(cfg) else 1
+    if '--once' in argv:
+        b = Bot(cfg)
+        ups = b.tg.get_updates(b.offset, wait=0)
+        for u in ups:
+            b.offset = int(u.get('update_id', 0)) + 1
+            b.handle_update(u)
+        b._save_state()
+        log('прошёл один опрос:', len(ups), 'сообщений')
+        return 0
+    bot = Bot(cfg)
+    log('бот запущен в', CONFIG_PATH)
+    try:
+        bot.poll_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        bot.stop_all.set()
+        log('бот остановлен')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

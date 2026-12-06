@@ -1,0 +1,23 @@
+{
+  "bot_token": "ключ бота от @BotFather",
+  "telegram_host": "api.telegram.org",
+  "telegram_ips": ["149.154.167.220"],
+  "api_base": "",
+  "site_address": "127.0.0.1",
+  "site_host": "ai.konstant.tech",
+  "site_port": 443,
+  "site_user": "cloud",
+  "site_password": "пароль доступа к нашему серверу",
+  "account": "1",
+  "accounts": ["1", "2"],
+  "access_code": "код приглашения: кому можно пользоваться ботом",
+  "allowed": [],
+  "settle_seconds": 4,
+  "max_batch": 12,
+  "max_files": 6,
+  "workers": 1,
+  "idle_seconds": 90,
+  "lead_in": "",
+  "state_file": "/var/lib/tb-bot/state.json",
+  "work_dir": "/var/lib/tb-bot/incoming"
+}
