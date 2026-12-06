@@ -21,6 +21,10 @@
   "workers": 1,
   "idle_seconds": 90,
   "lead_in": "",
+  "single_chat": true,
+  "zip_batch": true,
+  "send_files": true,
+  "inbox_file": "/var/lib/tb-bot/inbox.json",
   "state_file": "/var/lib/tb-bot/state.json",
   "work_dir": "/var/lib/tb-bot/incoming"
 }

@@ -17,6 +17,8 @@
 """
 
 import base64
+import hashlib
+import hmac
 import http.client
 import io
 import json
@@ -39,6 +41,38 @@ CTX.verify_mode = ssl.CERT_NONE
 CONFIG_PATH = os.environ.get('TB_BOT_CONFIG', '/etc/tb-bot/config.json')
 
 
+def sign_app_token(secret, value, ttl_days=30):
+    """Подписанная ссылка на мини-приложение для конкретного разговора: по ней
+    приложение понимает, к какой беседе применять настройки, а подпись не даёт
+    подделать номер разговора."""
+    raw = json.dumps({'v': str(value), 't': int(time.time())},
+                     ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    payload = base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+    sig = hmac.new(str(secret).encode('utf-8'), payload.encode('ascii'),
+                   hashlib.sha256).hexdigest()[:40]
+    return payload + '.' + sig
+
+
+def check_app_token(secret, token, ttl_days=30):
+    """Проверяем подпись ссылки и возвращаем номер разговора (или пусто)."""
+    try:
+        payload, sig = str(token or '').split('.', 1)
+    except ValueError:
+        return ''
+    want = hmac.new(str(secret).encode('utf-8'), payload.encode('ascii'),
+                    hashlib.sha256).hexdigest()[:40]
+    if not hmac.compare_digest(want, sig):
+        return ''
+    try:
+        pad = '=' * (-len(payload) % 4)
+        d = json.loads(base64.urlsafe_b64decode(payload + pad).decode('utf-8'))
+    except Exception:
+        return ''
+    if ttl_days and time.time() - int(d.get('t') or 0) > ttl_days * 86400:
+        return ''
+    return str(d.get('v') or '')
+
+
 def log(*a):
     print(time.strftime('%Y-%m-%d %H:%M:%S'), *a, flush=True)
 
@@ -58,6 +92,10 @@ DEFAULT_CONFIG = {
     'accounts': ['1', '2'],
     'default_chat': '',
     'app_url': '',
+    'inbox_file': '/var/lib/tb-bot/inbox.json',
+    'single_chat': True,
+    'zip_batch': True,
+    'send_files': True,
     'access_code': '',
     'allowed': [],
     'settle_seconds': 8,
@@ -1037,13 +1075,50 @@ class Bot:
 
     # ---------- настройки на ходу ----------
     def _cfg_watch(self):
-        """Лёгкий сторож: замечает правку настроек и сразу вводит её в дело."""
+        """Лёгкий сторож: замечает правку настроек и заявки из мини-приложения."""
         while not self.stop_all.is_set():
             try:
                 self.reload_cfg()
+                self.process_inbox()
             except Exception as e:
-                log('настройки перечитать не удалось:', str(e)[:100])
+                log('фоновая проверка не удалась:', str(e)[:100])
             time.sleep(3)
+
+    def process_inbox(self):
+        """Заявки из мини-приложения: сменить аккаунт и беседу у конкретного
+        разговора. Файл пишет служба настроек, читает и убирает — сам бот,
+        поэтому состояние по-прежнему пишет только он."""
+        path = str(self.cfg.get('inbox_file') or '')
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, encoding='utf-8') as f:
+                d = json.load(f) or {}
+        except Exception:
+            return
+        actions = d.get('actions') if isinstance(d, dict) else None
+        for a in (actions or []):
+            if not isinstance(a, dict) or not a.get('chat'):
+                continue
+            s = self.session(str(a.get('chat')))
+            newacc = str(a.get('account') or '')
+            if newacc and newacc != str(s.account):
+                s.account = newacc
+                s.ai_chat_id = ''
+                s.chat_title = ''
+                s.last_ids = {}
+            s.ai_chat_id = str(a.get('ai_chat_id') or '')
+            s.chat_title = str(a.get('title') or '')
+            s.last_ids = {}
+            self.remember(s)
+            log('из мини-приложения: разговор %s — аккаунт %s, беседа %s' % (
+                s.chat_id, s.account or '?', s.ai_chat_id or 'новая'))
+        if actions:
+            self._save_state()
+        try:
+            os.remove(path)
+        except Exception:
+            pass
 
     def reload_cfg(self):
         """Перечитываем файл настроек, если он изменился: правки из мини-приложения
@@ -1219,9 +1294,13 @@ class Bot:
             if not url:
                 self.post(self.tg.send, chat_id, 'Приложение настройки ещё не подключено.')
                 return
-            kb = {'inline_keyboard': [[{'text': '⚙️ Настройки бота', 'web_app': {'url': url}}]]}
+            tok = sign_app_token(self.cfg.get('bot_token') or '', chat_id)
+            sep = '&' if '?' in url else '?'
+            full = url + sep + 'c=' + urllib.parse.quote(tok)
+            kb = {'inline_keyboard': [[{'text': '⚙️ Настройки бота', 'web_app': {'url': full}}]]}
             self.post(self.tg.call, 'sendMessage',
-                      {'chat_id': chat_id, 'text': 'Откройте настройки кнопкой ниже.',
+                      {'chat_id': chat_id, 'text': 'Откройте настройки кнопкой ниже. '
+                       'Если открыть отсюда, изменения можно применить прямо к этой беседе.',
                        'reply_markup': kb}, tries=2)
             return
         if cmd == 'status':
@@ -1440,6 +1519,11 @@ class Bot:
             s.stop_flag.clear()
         if not items:
             return
+        if not self.cfg.get('single_chat', True):
+            # Настройка выключена: каждый заход начинается с новой беседы.
+            s.ai_chat_id = ''
+            s.chat_title = ''
+            s.last_ids = {}
         log('задание: записей %d (текст %d, файл %d), беседа %s, аккаунт %s' % (
             len(items), len([x for x in items if x.get('kind') == 'text']),
             len([x for x in items if x.get('kind') != 'text']), s.ai_chat_id or 'новая', s.account))
@@ -1456,6 +1540,42 @@ class Bot:
             log('к заданию приложено файлов: %d из %d' % (len(files), nfiles))
 
         atts = []
+
+        def send_parts():
+            # Запасной путь: шлём файлы частями в одну и ту же беседу.
+            nonlocal content
+            chat0 = s.ai_chat_id or None
+            first0 = not bool(s.ai_chat_id)
+            up = []
+            for (i, name, data) in files:
+                try:
+                    up.append((i, name, agent.upload('%s_%02d_%s' % (stamp, i, name), data)))
+                except Exception as e2:
+                    limits.append('%s (%s)' % (name, str(e2)[:70]))
+            groups = [up[k:k + cap] for k in range(0, len(up), cap)]
+            try:
+                self.tg.send(s.chat_id, 'Файлов %d — передаю их агенту частями (%d).' % (len(up), len(groups)))
+            except Exception:
+                pass
+            for gi, g in enumerate(groups, 1):
+                names = '; '.join('№%d %s' % (k + 1, nm) for k, (_, nm, _) in enumerate(g))
+                part = 'Часть %d из %d. Приложены вложения %s.' % (gi, len(groups), names)
+                part += (' Пока ничего не выполняй — задание придёт отдельным сообщением.'
+                         if gi < len(groups) else ' Больше вложений не будет.')
+                try:
+                    nc = self.ask_quiet(agent, part,
+                                        [{'doc_id': fs, 'source': ''} for (_, _, fs) in g], chat0, first0)
+                    if nc:
+                        chat0 = nc
+                    first0 = False
+                except Exception as e2:
+                    log('часть вложений %d не ушла: %s' % (gi, str(e2)[:150]))
+            if chat0 and not s.ai_chat_id:
+                s.ai_chat_id = str(chat0)
+                self.remember(s)
+            if content:
+                content += '\n\n[Вложение: файлов %d, идут по порядку — %s]' % (len(up), _manifest(files))
+
         if files and len(files) <= cap:
             for (i, name, data) in files:
                 try:
@@ -1466,7 +1586,7 @@ class Bot:
                 atts.append({'doc_id': fs, 'source': ''})
             if content and atts:
                 content += '\n\n[Вложение: файлов %d, идут по порядку — %s]' % (len(atts), _manifest(files))
-        elif files:
+        elif files and bool(self.cfg.get('zip_batch', True)):
             # Файлов больше, чем служба принимает к одному вопросу: сворачиваем
             # их в один архив — так же, как это делает страница при выборе >10 файлов.
             try:
@@ -1479,38 +1599,10 @@ class Bot:
                 log('файлов %d — свернул в архив %s (%d байт)' % (len(files), zname, len(zdata)))
             except Exception as e:
                 log('архив собрать не удалось: %s' % str(e)[:150])
-                # Запасной путь: шлём файлы частями в одну и ту же беседу.
-                chat0 = s.ai_chat_id or None
-                first0 = not bool(s.ai_chat_id)
-                up = []
-                for (i, name, data) in files:
-                    try:
-                        up.append((i, name, agent.upload('%s_%02d_%s' % (stamp, i, name), data)))
-                    except Exception as e2:
-                        limits.append('%s (%s)' % (name, str(e2)[:70]))
-                groups = [up[k:k + cap] for k in range(0, len(up), cap)]
-                try:
-                    self.tg.send(s.chat_id, 'Файлов %d — передаю их агенту частями (%d).' % (len(up), len(groups)))
-                except Exception:
-                    pass
-                for gi, g in enumerate(groups, 1):
-                    names = '; '.join('№%d %s' % (k + 1, nm) for k, (_, nm, _) in enumerate(g))
-                    part = 'Часть %d из %d. Приложены вложения %s.' % (gi, len(groups), names)
-                    part += (' Пока ничего не выполняй — задание придёт отдельным сообщением.'
-                             if gi < len(groups) else ' Больше вложений не будет.')
-                    try:
-                        nc = self.ask_quiet(agent, part,
-                                            [{'doc_id': fs, 'source': ''} for (_, _, fs) in g], chat0, first0)
-                        if nc:
-                            chat0 = nc
-                        first0 = False
-                    except Exception as e2:
-                        log('часть вложений %d не ушла: %s' % (gi, str(e2)[:150]))
-                if chat0 and not s.ai_chat_id:
-                    s.ai_chat_id = str(chat0)
-                    self.remember(s)
-                if content:
-                    content += '\n\n[Вложение: файлов %d, идут по порядку — %s]' % (len(up), _manifest(files))
+                send_parts()
+        elif files:
+            # Сворачивание в архив выключено — передаём файлы частями.
+            send_parts()
 
         if content and limits:
             content += '\n\n[Не удалось приложить: %s]' % ', '.join(limits)
@@ -1602,7 +1694,7 @@ class Bot:
             note = 'Агент сообщил: ' + col.error
         if not answer and not note:
             note = 'Ответа не получил. Попробуйте ещё раз или /new.'
-        files = self.pick_files(col, s, agent)
+        files = self.pick_files(col, s, agent) if self.cfg.get('send_files', True) else []
         if answer:
             chunks = split_chunks(answer)
             self.edit_final(s, chunks[0])

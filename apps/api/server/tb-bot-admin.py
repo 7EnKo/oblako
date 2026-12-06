@@ -59,6 +59,9 @@ def settings_view():
         'max_out_files': int(cfg.get('max_out_files') or 30),
         'settle_seconds': int(cfg.get('settle_seconds') or 8),
         'lead_in': str(cfg.get('lead_in') or ''),
+        'single_chat': bool(cfg.get('single_chat', True)),
+        'zip_batch': bool(cfg.get('zip_batch', True)),
+        'send_files': bool(cfg.get('send_files', True)),
         'allowed': [str(x) for x in (cfg.get('allowed') or [])],
     }
 
@@ -101,6 +104,32 @@ def chats_of(account):
     return out
 
 
+def current_chat(chat_id):
+    """Что сейчас выбрано у разговора — читаем состояние бота (только чтение)."""
+    try:
+        with open(str(BOT.load_config().get('state_file')), encoding='utf-8') as f:
+            st = json.load(f) or {}
+    except Exception:
+        return {}
+    return ((st.get('chats') or {}).get(str(chat_id))) or {}
+
+
+def write_inbox(chat_id, account, ai_chat_id, title=''):
+    """Заявка боту: сменить аккаунт и беседу у разговора. Пишем отдельным файлом,
+    чтобы не мешать боту вести общее состояние."""
+    cfg = BOT.load_config()
+    path = str(cfg.get('inbox_file') or '/var/lib/tb-bot/inbox.json')
+    d = {'actions': [{'chat': str(chat_id), 'account': str(account or ''),
+                      'ai_chat_id': str(ai_chat_id or ''), 'title': str(title or '')}]}
+    tmp = path + '.tmp'
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return path
+
+
 def apply_settings(patch):
     cfg = BOT.load_config()
     ids = {str(a.get('id')) for a in accounts_list()}
@@ -133,6 +162,13 @@ def apply_settings(patch):
     if 'lead_in' in patch:
         cfg['lead_in'] = str(patch.get('lead_in') or '')[:1000]
         changed.append('lead_in')
+    for key in ('single_chat', 'zip_batch', 'send_files'):
+        if key in patch:
+            v = patch.get(key)
+            if isinstance(v, str):
+                v = v.strip().lower() in ('1', 'true', 'on', 'да', 'yes')
+            cfg[key] = bool(v)
+            changed.append(key)
     if 'allowed' in patch:
         raw = patch.get('allowed') or []
         if isinstance(raw, str):
@@ -173,7 +209,7 @@ def verify(init_data):
     if not user.get('id'):
         return None
     allow = [str(x) for x in (BOT.load_config().get('allowed') or [])]
-    if allow and str(user['id']) not in allow:
+    if str(user['id']) not in allow:
         return None
     return user
 
@@ -249,6 +285,16 @@ h2{font-size:15px;margin:0 0 10px;color:var(--text)}
 .status b{color:var(--text);font-weight:600}
 .pill{display:inline-flex;align-items:center;gap:6px}
 .pill i{width:8px;height:8px;border-radius:50%;background:#28c76f;display:inline-block}
+.chip .x{border:0;background:transparent;color:inherit;font:inherit;margin-left:6px;opacity:.85;cursor:pointer;padding:0 2px}
+.mini{border:1px solid var(--line);background:var(--bg);color:var(--text);border-radius:10px;padding:9px 12px;font:inherit;font-size:14px;cursor:pointer}
+.mini.wide{width:100%;margin-top:8px}
+.mini.ghost{background:transparent}
+.sw{position:relative;width:46px;height:28px;flex:none;display:inline-block}
+.sw input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.sw i{position:absolute;inset:0;border-radius:999px;background:var(--line);transition:.15s;pointer-events:none}
+.sw i:after{content:'';position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:.15s}
+.sw input:checked + i{background:var(--btn)}
+.sw input:checked + i:after{left:21px}
 """
 
 JS = r"""
@@ -258,7 +304,9 @@ if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor && tg.setHeaderColor(
   tg.setBackgroundColor && tg.setBackgroundColor('bg_color'); } catch (e) {} }
 var initData = tg ? (tg.initData || '') : '';
 var app = document.getElementById('app');
-var ST = { accounts: [], settings: {}, chats: [], status: {} };
+var ST = { accounts: [], settings: {}, chats: [], status: {}, me: '', linked: false, current: {} };
+var CHAT_TOKEN = '';
+try { CHAT_TOKEN = new URLSearchParams(location.search).get('c') || ''; } catch (e) { CHAT_TOKEN = ''; }
 
 function el(tag, cls, text) {
   var e = document.createElement(tag);
@@ -273,7 +321,7 @@ function toast(msg) {
   setTimeout(function () { t.classList.remove('on'); setTimeout(function () { t.remove(); }, 250); }, 1600);
 }
 async function api(path, extra) {
-  var body = Object.assign({ initData: initData }, extra || {});
+  var body = Object.assign({ initData: initData, chat: CHAT_TOKEN }, extra || {});
   var r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
@@ -340,18 +388,97 @@ function renderBehavior() {
   var ta = el('textarea'); ta.dataset.key = 'lead_in'; ta.value = String(ST.settings.lead_in || '');
   w.appendChild(ta);
   s.appendChild(w);
+  var togs = [
+    ['single_chat', 'Все сообщения — в одну беседу'],
+    ['zip_batch', 'Сворачивать пачку файлов в архив'],
+    ['send_files', 'Присылать готовые файлы от агента']
+  ];
+  togs.forEach(function (t) {
+    var f = el('div', 'field');
+    f.appendChild(el('label', null, t[1]));
+    var sw = el('label', 'sw');
+    var cb = el('input'); cb.type = 'checkbox'; cb.dataset.key = t[0];
+    cb.checked = ST.settings[t[0]] !== false;
+    sw.appendChild(cb); sw.appendChild(el('i'));
+    f.appendChild(sw);
+    s.appendChild(f);
+  });
   return s;
 }
 
 function renderAccess() {
   var s = section('Кому разрешено');
-  s.appendChild(el('div', 'muted', 'Номера пользователей Telegram через запятую. Пусто — разрешено только по коду доступа.'));
-  var w = el('div', 'field wide');
-  var ta = el('textarea'); ta.dataset.key = 'allowed';
-  ta.value = (ST.settings.allowed || []).join(', ');
-  w.appendChild(ta);
-  s.appendChild(w);
+  s.appendChild(el('div', 'muted', 'Нажмите ✕, чтобы убрать. Вход в приложение разрешён только этим людям.'));
+  var wrap = el('div', 'chips');
+  var list = (ST.settings.allowed || []).map(String);
+  list.forEach(function (id) {
+    var c = el('span', 'chip on');
+    c.appendChild(el('span', null, id));
+    if (String(id) === String(ST.me)) {
+      c.appendChild(el('span', 's', ' — вы'));
+    } else {
+      var x = el('button', 'x', '✕');
+      x.addEventListener('click', function () {
+        ST.settings.allowed = list.filter(function (v) { return v !== id; });
+        render();
+      });
+      c.appendChild(x);
+    }
+    wrap.appendChild(c);
+  });
+  if (!list.length) wrap.appendChild(el('span', 'muted', 'Список пуст.'));
+  s.appendChild(wrap);
+  var add = el('div', 'field');
+  add.appendChild(el('label', null, 'Добавить по номеру'));
+  var inp = el('input'); inp.type = 'text'; inp.placeholder = 'номер';
+  add.appendChild(inp);
+  var ab = el('button', 'mini', 'Добавить');
+  ab.addEventListener('click', function () {
+    var v = (inp.value || '').trim();
+    if (v && list.indexOf(v) < 0) { ST.settings.allowed = list.concat([v]); render(); }
+  });
+  add.appendChild(ab);
+  s.appendChild(add);
+  if (ST.me && list.indexOf(String(ST.me)) < 0) {
+    var mb = el('button', 'mini wide', 'Разрешить себя (' + ST.me + ')');
+    mb.addEventListener('click', function () {
+      ST.settings.allowed = list.concat([String(ST.me)]); render();
+    });
+    s.appendChild(mb);
+  }
   return s;
+}
+
+function renderCurrent() {
+  if (!ST.linked) return null;
+  var s = section('Эта беседа');
+  var acc = ST.current.account || ST.settings.account || '?';
+  var title = ST.current.chat_title
+    ? '«' + ST.current.chat_title + '»'
+    : (ST.current.ai_chat_id ? String(ST.current.ai_chat_id).slice(0, 10) + '…' : 'новая беседа');
+  s.appendChild(el('div', 'muted', 'Сейчас здесь: аккаунт ' + acc + ', ' + title + '.'));
+  var b1 = el('button', 'mini wide', 'Применить выбранные аккаунт и беседу сюда');
+  b1.addEventListener('click', function () { applyCurrent(false); });
+  s.appendChild(b1);
+  var b2 = el('button', 'mini wide ghost', 'Здесь начать новую беседу');
+  b2.addEventListener('click', function () { applyCurrent(true); });
+  s.appendChild(b2);
+  s.appendChild(el('div', 'muted', 'Аккаунт и беседа берутся из выбора выше; ниже их можно сохранить как значения по умолчанию.'));
+  return s;
+}
+
+async function applyCurrent(newChat) {
+  var b = document.querySelector('.bar button'); if (b) b.disabled = true;
+  try {
+    var r = await api('api/apply', {
+      account: String(ST.settings.account || ''),
+      ai_chat_id: newChat ? '' : String(ST.settings.default_chat || '')
+    });
+    ST.current = (r && r.current) || {};
+    toast((r && r.applied) ? 'Применено к этой беседе' : 'Отправлено, применится через пару секунд');
+    render();
+  } catch (e) { toast('Не удалось применить'); }
+  finally { var bb = document.querySelector('.bar button'); if (bb) bb.disabled = false; }
 }
 
 function render() {
@@ -366,7 +493,12 @@ function render() {
     p2.appendChild(el('b', null, ST.status.tg_ip)); row.appendChild(p2);
   }
   st.appendChild(row);
+  if (!ST.linked) {
+    st.appendChild(el('div', 'muted', 'Чтобы менять аккаунт и беседу конкретного разговора, откройте приложение командой /app прямо в этом разговоре.'));
+  }
   app.appendChild(st);
+  var curBlock = renderCurrent();
+  if (curBlock) app.appendChild(curBlock);
   app.appendChild(renderAccounts());
   app.appendChild(renderChats());
   app.appendChild(renderBehavior());
@@ -379,10 +511,11 @@ function render() {
 }
 
 function collect() {
-  var out = { account: ST.settings.account, default_chat: ST.settings.default_chat };
+  var out = { account: ST.settings.account, default_chat: ST.settings.default_chat,
+              allowed: (ST.settings.allowed || []).map(String) };
   document.querySelectorAll('input[data-key],textarea[data-key]').forEach(function (f) {
     var k = f.dataset.key;
-    if (k === 'allowed') { out.allowed = f.value; }
+    if (f.type === 'checkbox') { out[k] = f.checked; }
     else if (k === 'lead_in') { out.lead_in = f.value; }
     else { out[k] = f.value; }
   });
@@ -424,6 +557,9 @@ async function boot() {
     ST.settings = r.settings || {};
     ST.status = r.status || {};
     ST.chats = r.chats || [];
+    ST.me = String(r.me || '');
+    ST.linked = !!r.linked;
+    ST.current = r.current || {};
     render();
   } catch (e) { note('Не удалось загрузить настройки (' + e.message + ').'); }
 }
@@ -492,7 +628,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split('?')[0]
         payload = self._body()
-        if self._auth(payload) is None:
+        user = self._auth(payload)
+        if user is None:
             return
         try:
             if path == '/api/data':
@@ -503,11 +640,30 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     chats = []
                     sys.stderr.write('беседы не получены: %s\n' % str(e)[:150])
+                secret = str(BOT.load_config().get('bot_token') or '')
+                chat_id = BOT.check_app_token(secret, str((payload or {}).get('chat') or ''))
                 return self._json({'accounts': accounts_list(), 'settings': cur,
-                                   'status': status_view(), 'chats': chats})
+                                   'status': status_view(), 'chats': chats,
+                                   'linked': bool(chat_id),
+                                   'current': current_chat(chat_id) if chat_id else {},
+                                   'me': str(user.get('id') or '')})
             if path == '/api/chats':
                 acc = str((payload or {}).get('account') or settings_view()['account'])
                 return self._json({'chats': chats_of(acc)})
+            if path == '/api/apply':
+                secret = str(BOT.load_config().get('bot_token') or '')
+                chat_id = BOT.check_app_token(secret, str((payload or {}).get('chat') or ''))
+                if not chat_id:
+                    return self._json({'error': 'беседа не распознана — откройте приложение командой /app в этом разговоре'}, 400)
+                with LOCK:
+                    p = write_inbox(chat_id, (payload or {}).get('account'),
+                                    (payload or {}).get('ai_chat_id'),
+                                    (payload or {}).get('title'))
+                deadline = time.time() + 10
+                while time.time() < deadline and os.path.exists(p):
+                    time.sleep(0.4)
+                return self._json({'ok': True, 'applied': not os.path.exists(p),
+                                   'current': current_chat(chat_id)})
             if path == '/api/save':
                 patch = (payload or {}).get('settings') or {}
                 with LOCK:
