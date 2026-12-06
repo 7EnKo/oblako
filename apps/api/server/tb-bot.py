@@ -114,6 +114,14 @@ class TgError(Exception):
         self.code = code
 
 
+def _mp_filename(name):
+    """Имя файла для multipart: сохраняем буквы любых языков, убираем только
+    то, что ломает заголовок (перевод строки и кавычки)."""
+    s = str(name if name not in (None, '') else 'file')
+    s = s.replace('\r', ' ').replace('\n', ' ').replace('"', '_').strip()
+    return s or 'file'
+
+
 def _multipart(fields, files):
     bd = '----tb' + uuid.uuid4().hex[:16]
     out = []
@@ -123,9 +131,9 @@ def _multipart(fields, files):
         out.append(str(v).encode('utf-8') + b'\r\n')
     for k, item in (files or {}).items():
         name, body = item
-        safe = re.sub(r'[^\x20-\x7e]', '_', str(name)).replace('"', '_') or 'file'
+        safe = _mp_filename(name)
         out.append(b'--' + bd.encode() + b'\r\n')
-        out.append(('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' % (k, safe)).encode())
+        out.append(('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' % (k, safe)).encode('utf-8'))
         out.append(b'Content-Type: application/octet-stream\r\n\r\n')
         out.append(body + b'\r\n')
     out.append(b'--' + bd.encode() + b'--\r\n')
