@@ -114,13 +114,17 @@ def current_chat(chat_id):
     return ((st.get('chats') or {}).get(str(chat_id))) or {}
 
 
-def write_inbox(chat_id, account, ai_chat_id, title=''):
-    """Заявка боту: сменить аккаунт и беседу у разговора. Пишем отдельным файлом,
-    чтобы не мешать боту вести общее состояние."""
+def write_inbox(chat_id, account, ai_chat_id, title='', do='', limit=0):
+    """Заявка боту: сменить аккаунт и беседу у разговора или выгрузить
+    переписку. Пишем отдельным файлом, чтобы не мешать боту вести состояние."""
     cfg = BOT.load_config()
     path = str(cfg.get('inbox_file') or '/var/lib/tb-bot/inbox.json')
-    d = {'actions': [{'chat': str(chat_id), 'account': str(account or ''),
-                      'ai_chat_id': str(ai_chat_id or ''), 'title': str(title or '')}]}
+    action = {'chat': str(chat_id), 'account': str(account or ''),
+              'ai_chat_id': str(ai_chat_id or ''), 'title': str(title or '')}
+    if do:
+        action['do'] = str(do)
+        action['limit'] = int(limit or 0)
+    d = {'actions': [action]}
     tmp = path + '.tmp'
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(tmp, 'w', encoding='utf-8') as f:
@@ -246,7 +250,7 @@ CSS = r"""
 body{margin:0;background:var(--bg);color:var(--text);
   font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
   -webkit-font-smoothing:antialiased}
-#app{padding:12px 12px 96px;max-width:640px;margin:0 auto}
+#app{padding:12px 12px 78px;max-width:640px;margin:0 auto}
 h1{font-size:22px;margin:6px 4px 12px}
 h2{font-size:15px;margin:0 0 10px;color:var(--text)}
 .card{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px}
@@ -273,12 +277,12 @@ h2{font-size:15px;margin:0 0 10px;color:var(--text)}
 .field textarea{width:100%;text-align:left;min-height:64px;resize:vertical}
 .field.wide{display:block}
 .field.wide textarea{margin-top:8px}
-.bar{position:fixed;left:0;right:0;bottom:0;padding:10px 12px calc(10px + env(safe-area-inset-bottom));
+.bar{position:fixed;left:0;right:0;bottom:0;padding:6px 12px calc(6px + env(safe-area-inset-bottom));
   background:var(--bg);border-top:1px solid var(--line)}
-.bar button{width:100%;max-width:640px;margin:0 auto;display:block;border:0;border-radius:12px;
-  padding:14px;font:inherit;font-weight:600;background:var(--btn);color:var(--btntx)}
+.bar button{width:100%;max-width:640px;margin:0 auto;display:block;border:0;border-radius:9px;
+  padding:9px 12px;font:inherit;font-size:15px;line-height:1.25;font-weight:600;background:var(--btn);color:var(--btntx)}
 .bar button:disabled{opacity:.5}
-.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:84px;background:#111;color:#fff;
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:64px;background:#111;color:#fff;
   padding:10px 16px;border-radius:10px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.on{opacity:.92}
 .status{display:flex;gap:14px;flex-wrap:wrap;color:var(--hint);font-size:13px}
@@ -290,7 +294,7 @@ h2{font-size:15px;margin:0 0 10px;color:var(--text)}
 .mini.wide{width:100%;margin-top:8px}
 .mini.ghost{background:transparent}
 .sw{position:relative;width:46px;height:28px;flex:none;display:inline-block}
-.sw input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.sw input{position:absolute;inset:0;width:100%;border:0;padding:0;margin:0;opacity:0;text-align:left;cursor:pointer}
 .sw i{position:absolute;inset:0;border-radius:999px;background:var(--line);transition:.15s;pointer-events:none}
 .sw i:after{content:'';position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:.15s}
 .sw input:checked + i{background:var(--btn)}
@@ -463,6 +467,10 @@ function renderCurrent() {
   var b2 = el('button', 'mini wide ghost', 'Здесь начать новую беседу');
   b2.addEventListener('click', function () { applyCurrent(true); });
   s.appendChild(b2);
+  var b3 = el('button', 'mini wide', 'Выгрузить переписку этой беседы в чат');
+  b3.addEventListener('click', function () { exportHistory(); });
+  s.appendChild(b3);
+  s.appendChild(el('div', 'muted', 'Пришлю сюда все сообщения беседы — можно будет посмотреть старые.'));
   s.appendChild(el('div', 'muted', 'Аккаунт и беседа берутся из выбора выше; ниже их можно сохранить как значения по умолчанию.'));
   return s;
 }
@@ -478,6 +486,15 @@ async function applyCurrent(newChat) {
     toast((r && r.applied) ? 'Применено к этой беседе' : 'Отправлено, применится через пару секунд');
     render();
   } catch (e) { toast('Не удалось применить'); }
+  finally { var bb = document.querySelector('.bar button'); if (bb) bb.disabled = false; }
+}
+
+async function exportHistory() {
+  var b = document.querySelector('.bar button'); if (b) b.disabled = true;
+  try {
+    var r = await api('api/history', { limit: 100 });
+    toast((r && r.queued) ? 'Выгружаю — сообщения придут в чат' : 'Не удалось запустить выгрузку');
+  } catch (e) { toast('Не удалось запустить выгрузку'); }
   finally { var bb = document.querySelector('.bar button'); if (bb) bb.disabled = false; }
 }
 
@@ -664,6 +681,21 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(0.4)
                 return self._json({'ok': True, 'applied': not os.path.exists(p),
                                    'current': current_chat(chat_id)})
+            if path == '/api/history':
+                secret = str(BOT.load_config().get('bot_token') or '')
+                chat_id = BOT.check_app_token(secret, str((payload or {}).get('chat') or ''))
+                if not chat_id:
+                    return self._json({'error': 'беседа не распознана — откройте приложение командой /app в этом разговоре'}, 400)
+                try:
+                    lim = int((payload or {}).get('limit') or 0)
+                except (TypeError, ValueError):
+                    lim = 0
+                with LOCK:
+                    p = write_inbox(chat_id, None, None, None, do='history', limit=lim)
+                deadline = time.time() + 10
+                while time.time() < deadline and os.path.exists(p):
+                    time.sleep(0.2)
+                return self._json({'ok': True, 'queued': not os.path.exists(p)})
             if path == '/api/save':
                 patch = (payload or {}).get('settings') or {}
                 with LOCK:

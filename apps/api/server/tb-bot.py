@@ -907,12 +907,24 @@ TRIGGERS = ('/go', 'выполни', 'выполняй', 'запускай', 'п
 
 
 def split_chunks(text, limit=3900):
+    """Режем длинный ответ на части, стараясь не рвать абзацы и кодовые блоки."""
     out = []
     rest = str(text or '')
     while len(rest) > limit:
-        cut = rest.rfind('\n', 0, limit)
-        if cut < limit // 2:
-            cut = limit
+        window = rest[:limit]
+        cut = limit
+        block = window.rfind('\n\n')
+        if block >= limit // 2:
+            cut = block
+        else:
+            line = window.rfind('\n')
+            if line >= limit // 2:
+                cut = line
+        if window.count('```') % 2:
+            end = rest.find('```', limit - 3)
+            if end != -1 and end - limit < 3000:
+                stop = rest.find('\n', end + 3)
+                cut = stop + 1 if stop != -1 else end + 3
         out.append(rest[:cut].rstrip())
         rest = rest[cut:].lstrip('\n')
     if rest.strip():
@@ -920,10 +932,104 @@ def split_chunks(text, limit=3900):
     return out or ['']
 
 
-def to_tg_html(text):
-    t = str(text or '').replace('\u00a0', ' ')
-    out = esc_html(t, quote=False)
-    out = re.sub(r'```([^`]*)```', lambda m: '<pre>' + m.group(1).strip('\n') + '</pre>', out, flags=re.S)
+def _plural(n, one, few, many):
+    n10, n100 = int(n) % 10, int(n) % 100
+    if n10 == 1 and n100 != 11:
+        return one
+    if 2 <= n10 <= 4 and not 12 <= n100 <= 14:
+        return few
+    return many
+
+
+TG_WRAP = 36          # до какой ширины (в знаках) укладываем строку, чтобы отступ продолжения держался
+TG_TABLE = 36         # предельная ширина таблицы в моноширинном виде
+
+
+def _split_row(line):
+    s = line.strip()
+    if s.startswith('|'):
+        s = s[1:]
+    if s.endswith('|'):
+        s = s[:-1]
+    return [c.strip() for c in s.split('|')]
+
+
+def _is_sep_row(line):
+    if '|' not in line:
+        return False
+    s = line.strip().strip('|').strip()
+    return bool(s) and '-' in s and all(ch in '-:| ' for ch in s)
+
+
+def _is_table_start(lines, i):
+    if '|' not in lines[i] or lines[i].count('|') < 2:
+        return False
+    return i + 1 < len(lines) and _is_sep_row(lines[i + 1])
+
+
+def _wrap_words(text, width):
+    """Переносим по словам, укладываясь в width знаков."""
+    width = max(6, int(width))
+    out, cur = [], ''
+    for w in str(text or '').split(' '):
+        if not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= width:
+            cur += ' ' + w
+        else:
+            out.append(cur)
+            cur = w
+    out.append(cur)
+    return out or ['']
+
+
+def _indent_lines(lines, width=TG_WRAP):
+    """Сохраняем отступы: перенесённая часть строки встаёт под текстом, а не под
+    номером пункта. Неразрывные пробелы помогают отступу не пропасть."""
+    out = []
+    for raw in lines:
+        line = str(raw or '').rstrip()
+        if not line.strip():
+            out.append('')
+            continue
+        lead = len(line) - len(line.lstrip(' '))
+        body = line.strip()
+        m = re.match(r'^([-*•]\s+|\d+[.)]\s+)', body)
+        marker = m.group(1) if m else ''
+        head = '\u00a0' * lead + marker
+        tail = '\u00a0' * (lead + len(marker))
+        rest = body[len(marker):] if marker else body
+        for num, chunk in enumerate(_wrap_words(rest, width - (lead + len(marker))) or ['']):
+            out.append((head if num == 0 else tail) + chunk)
+    return out
+
+
+def _render_table(rows, width=TG_TABLE):
+    """Таблицу из ответа показываем ровными столбцами — иначе строки слипаются."""
+    cols = max(len(r) for r in rows)
+    nat = [max((len(r[i]) if i < len(r) else 0) for r in rows) for i in range(cols)]
+    room = width - 3 * (cols - 1)
+    while sum(nat) > room and max(nat) > 4:
+        nat[nat.index(max(nat))] -= 1
+    out = []
+    for r in rows:
+        cells = [_wrap_words(r[i] if i < len(r) else '', nat[i]) or [''] for i in range(cols)]
+        for h in range(max(len(c) for c in cells)):
+            out.append(' | '.join((c[h] if h < len(c) else '').ljust(nat[i])
+                                  for i, c in enumerate(cells)).rstrip())
+    return out
+
+
+def _needs_indent(line):
+    """Строку показываем с отступами, если у неё уже есть отступ или это длинный
+    пункт списка — иначе перенос потеряет ровный край."""
+    if line[:1] in (' ', '\t'):
+        return True
+    return bool(re.match(r'^([-*•]\s+|\d+[.)]\s+)', line.strip())) and len(line) > TG_WRAP
+
+
+def _inline_md(text):
+    out = esc_html(text, quote=False)
     out = re.sub(r'`([^`\n]+)`', r'<code>\1</code>', out)
     out = re.sub(r'\*\*([^*\n]+)\*\*', r'<b>\1</b>', out)
     out = re.sub(r'(?m)^\s{0,3}#{1,6}\s*(.+)$', r'<b>\1</b>', out)
@@ -931,9 +1037,51 @@ def to_tg_html(text):
     return out
 
 
+def to_tg_html(text):
+    t = str(text or '').replace('\u00a0', ' ').replace('\r\n', '\n').replace('\r', '\n')
+    lines = t.split('\n')
+    total = len(lines)
+    out = []
+    i = 0
+    while i < total:
+        line = lines[i]
+        if line.strip().startswith('```'):
+            i += 1
+            buf = []
+            while i < total and not lines[i].strip().startswith('```'):
+                buf.append(lines[i])
+                i += 1
+            i += 1
+            out.append('<pre>' + esc_html('\n'.join(buf).strip('\n'), quote=False) + '</pre>')
+            continue
+        if not line.strip():
+            out.append('')
+            i += 1
+            continue
+        if _is_table_start(lines, i):
+            rows = []
+            while i < total and lines[i].strip() and '|' in lines[i]:
+                if not _is_sep_row(lines[i]):
+                    rows.append(_split_row(lines[i]))
+                i += 1
+            if rows:
+                out.append('<pre>' + esc_html('\n'.join(_render_table(rows)), quote=False) + '</pre>')
+            continue
+        buf = []
+        while i < total and lines[i].strip():
+            buf.append(lines[i])
+            i += 1
+        if any(_needs_indent(x) for x in buf):
+            out.append(_inline_md('\n'.join(_indent_lines(buf))))
+        else:
+            out.append(_inline_md('\n'.join(buf)))
+    return '\n'.join(out)
+
+
 def to_plain(text):
     """Аккуратный вид без разметки — на случай, если разметку служба не приняла."""
-    t = str(text or '').replace('\u00a0', ' ')
+    t = str(text or '').replace('\u00a0', ' ').replace('\r\n', '\n').replace('\r', '\n')
+    t = '\n'.join(l for l in t.split('\n') if not _is_sep_row(l))
     t = re.sub(r'```([^`]*)```', lambda m: m.group(1).strip('\n'), t, flags=re.S)
     t = re.sub(r'`([^`\n]+)`', r'\1', t)
     t = re.sub(r'(?m)^\s{0,3}#{1,6}\s*', '', t)
@@ -1100,6 +1248,14 @@ class Bot:
         for a in (actions or []):
             if not isinstance(a, dict) or not a.get('chat'):
                 continue
+            if str(a.get('do') or '') == 'history':
+                try:
+                    lim = int(a.get('limit') or 0)
+                except (TypeError, ValueError):
+                    lim = 0
+                self.start_history(str(a.get('chat')), lim if lim > 0 else 100)
+                log('из мини-приложения: выгрузка переписки в %s' % a.get('chat'))
+                continue
             s = self.session(str(a.get('chat')))
             newacc = str(a.get('account') or '')
             if newacc and newacc != str(s.account):
@@ -1255,6 +1411,7 @@ class Bot:
                 'Аккаунт и беседа:\n'
                 '• /acc — список аккаунтов; /acc <имя пользователя> — работать под выбранным;\n'
                 '• /chats — список бесед аккаунта; /chat <номер> — писать в выбранную; /new — начать новую;\n'
+                '• /history — прислать сюда переписку беседы (последние 100; /history all — всю, /history 50 — только последние 50);\n'
                 '• /app — открыть настройки бота кнопкой.\n\n'
                 'Ещё: /go — начать сразу, /stop — прервать, /status — что сейчас делается, /id — мой номер.')
             return
@@ -1272,6 +1429,16 @@ class Bot:
             return
         if cmd in ('chats', 'list'):
             self.send_chats(s, chat_id)
+            return
+        if cmd in ('history', 'hist', 'история', 'выгрузка'):
+            limit = 100
+            arg = (args[0].lower() if args else '')
+            if arg in ('all', 'все', 'всё', 'полностью'):
+                limit = None
+            elif arg.isdigit():
+                limit = max(1, int(arg))
+            self.post(self.tg.send, chat_id, 'Начинаю выгрузку переписки — сообщения придут следом.')
+            self.start_history(chat_id, limit)
             return
         if cmd == 'chat':
             if not args:
@@ -1427,6 +1594,160 @@ class Bot:
         self.remember(s)
         self._save_state()
         self.post(self.tg.send, chat_id, 'Теперь пишу в беседу «%s».\nСледующие сообщения уйдут в неё.' % pick['title'])
+
+    # ---------- выгрузка переписки ----------
+    def fetch_history(self, account, chat_id, page_size=50, max_pages=100):
+        """Все сообщения беседы, от старых к новым."""
+        a = self.agent(account)
+        pages = []
+        page = 1
+        while page <= max_pages:
+            q = {'app_id': 250528, 'web': 1, 'channel': 'dubox', 'clienttype': 0, 'lang': 'ru',
+                 'client': 'web', 'pass_version': '2.8', 'clientfrom': 'h5', 'client_source': 1,
+                 'language': 'ru', 'chat_id': chat_id, 'page_no': page, 'page_size': page_size,
+                 'create_time': int(time.time() * 1000)}
+            raw = a.request('GET', '/ai/proxy/agent/messagelist?' + a.enc(q), timeout=90)
+            d = json.loads(raw.decode('utf-8', 'ignore'))
+            data = d.get('data') or {}
+            part = data.get('message_list') or []
+            if not part:
+                break
+            pages.append(part)
+            if not data.get('has_more'):
+                break
+            page += 1
+        got = []
+        for block in reversed(pages):
+            got.extend(block)
+        return got
+
+    def _fetch_answer(self, agent, msg, cap=3 * 1024 * 1024):
+        """Ответ нейросети служба хранит отдельным потоком — достаём из него текст."""
+        try:
+            obj = json.loads(str(msg.get('data') or '{}'))
+        except Exception:
+            return ''
+        url = str(obj.get('allURL') or '')
+        if not url or obj.get('is_success') is False:
+            return ''
+        try:
+            raw = agent.fetch(url, limit=cap).decode('utf-8', 'ignore')
+        except Exception:
+            return ''
+        parts = []
+        for line in raw.split('\n'):
+            line = line.strip()
+            if not line.startswith('{'):
+                continue
+            try:
+                res = json.loads(line).get('result')
+            except Exception:
+                continue
+            if isinstance(res, str):
+                res = _jloads(res)
+            if not isinstance(res, dict):
+                continue
+            if str(res.get('object')) != 'content' or str(res.get('type')) != 'text':
+                continue
+            if res.get('delta') is not True:
+                continue
+            piece = str(res.get('text') or '')
+            if piece:
+                parts.append(piece)
+        return ''.join(parts).strip()
+
+    def _hist_piece(self, msg, agent=None):
+        """Одно сообщение беседы в двух видах: с разметкой и без."""
+        who = 'Вы' if str(msg.get('role') or '') == 'user' else 'Нейросеть'
+        when = ''
+        try:
+            stamp = int(msg.get('ctime') or msg.get('query_time') or 0)
+            if stamp:
+                when = time.strftime('%d.%m %H:%M', time.localtime(stamp))
+        except Exception:
+            when = ''
+        text = str(msg.get('content') or '').strip()
+        if not text and agent is not None and str(msg.get('role') or '') != 'user':
+            text = self._fetch_answer(agent, msg)
+        if not text:
+            cnt = len(msg.get('attachments') or [])
+            if not cnt:
+                return None
+            text = '[вложение: %d]' % cnt
+        head = ('%s · %s' % (when, who)) if when else who
+        return ('<b>%s</b>\n%s' % (esc_html(head, quote=False), to_tg_html(text)),
+                '%s\n%s' % (head, to_plain(text)))
+
+    def _send_hist_part(self, chat_id, html, plain):
+        for mode, payload in (('HTML', html), (None, plain)):
+            try:
+                self.tg.send(chat_id, payload, parse_mode=mode)
+                time.sleep(0.35)
+                return
+            except Exception as e:
+                if 'not modified' in str(e).lower():
+                    return
+        log('кусок истории не ушёл в %s' % chat_id)
+
+    def send_history(self, s, chat_id, limit=None):
+        """Выгружаем переписку выбранной беседы в этот разговор."""
+        if not s.account:
+            self.post(self.tg.send, chat_id, 'Сначала выберите аккаунт: /acc <имя пользователя>.')
+            return
+        if not s.ai_chat_id:
+            self.post(self.tg.send, chat_id, 'Сначала выберите беседу: /chats — список, /chat <номер>.')
+            return
+        title = s.chat_title or s.ai_chat_id
+        self.post(self.tg.send, chat_id, 'Собираю сообщения беседы «%s»…' % title)
+        agent = self.agent(s.account)
+        msgs = self.fetch_history(s.account, s.ai_chat_id)
+        if not msgs:
+            self.post(self.tg.send, chat_id, 'В беседе «%s» сообщений не нашёл.' % title)
+            return
+        total = len(msgs)
+        if limit and limit > 0:
+            msgs = msgs[-limit:]
+        tail = '.' if len(msgs) >= total else ' (показываю последние %d).' % len(msgs)
+        self.post(self.tg.send, chat_id, 'Беседа «%s»: всего %d %s%s' % (
+            title, total, _plural(total, 'сообщение', 'сообщения', 'сообщений'), tail))
+        sent = [0]
+
+        def flush(html, plain):
+            self.post(self._send_hist_part, chat_id, html, plain)
+            sent[0] += 1
+
+        cur_h = cur_p = ''
+        for m in msgs:
+            piece = self._hist_piece(m, agent)
+            if not piece:
+                continue
+            h, p = piece
+            if len(h) > 3400:
+                if cur_h:
+                    flush(cur_h, cur_p)
+                    cur_h = cur_p = ''
+                for chunk in split_chunks(str(m.get('content') or ''), 3400):
+                    flush(esc_html(chunk, quote=False), chunk)
+                continue
+            if cur_h and len(cur_h) + len(h) + 2 > 3400:
+                flush(cur_h, cur_p)
+                cur_h = cur_p = ''
+            cur_h = (cur_h + '\n\n' + h) if cur_h else h
+            cur_p = (cur_p + '\n\n' + p) if cur_p else p
+        if cur_h:
+            flush(cur_h, cur_p)
+        self.post(self.tg.send, chat_id, 'Готово: %d %s.' % (
+            sent[0], _plural(sent[0], 'часть', 'части', 'частей')))
+
+    def start_history(self, chat_id, limit=None):
+        threading.Thread(target=self._history_worker, args=(str(chat_id), limit), daemon=True).start()
+
+    def _history_worker(self, chat_id, limit):
+        try:
+            self.send_history(self.session(chat_id), chat_id, limit)
+        except Exception as e:
+            log('выгрузка истории не удалась:', str(e)[:160])
+            self.post(self.tg.send, chat_id, 'Не удалось выгрузить историю: ' + str(e)[:160])
 
     # ---------- сбор ----------
     def collect(self, s, m, text):
