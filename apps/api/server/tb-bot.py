@@ -1148,6 +1148,7 @@ class Bot:
 
     def _save_state(self):
         st = {'offset': self.offset, 'chats': self.state.get('chats') or {},
+              'exports': self.state.get('exports') or {},
               'allowed': self.cfg.get('allowed') or [],
               'tg_ip': getattr(self.tg, 'good', '') or ''}
         path = self.cfg['state_file']
@@ -1437,7 +1438,6 @@ class Bot:
                 limit = None
             elif arg.isdigit():
                 limit = max(1, int(arg))
-            self.post(self.tg.send, chat_id, 'Начинаю выгрузку переписки — сообщения придут следом.')
             self.start_history(chat_id, limit)
             return
         if cmd == 'chat':
@@ -1656,8 +1656,8 @@ class Bot:
                 parts.append(piece)
         return ''.join(parts).strip()
 
-    def _hist_piece(self, msg, agent=None):
-        """Одно сообщение беседы в двух видах: с разметкой и без."""
+    def _hist_head(self, msg):
+        """Подпись сообщения беседы: когда и от кого."""
         who = 'Вы' if str(msg.get('role') or '') == 'user' else 'Нейросеть'
         when = ''
         try:
@@ -1666,31 +1666,61 @@ class Bot:
                 when = time.strftime('%d.%m %H:%M', time.localtime(stamp))
         except Exception:
             when = ''
+        return ('%s · %s' % (when, who)) if when else who
+
+    def _hist_body(self, msg, agent=None):
+        """Текст сообщения (ответ нейросети лежит в отдельном потоке)."""
         text = str(msg.get('content') or '').strip()
         if not text and agent is not None and str(msg.get('role') or '') != 'user':
             text = self._fetch_answer(agent, msg)
         if not text:
             cnt = len(msg.get('attachments') or [])
             if not cnt:
-                return None
+                return ''
             text = '[вложение: %d]' % cnt
-        head = ('%s · %s' % (when, who)) if when else who
+        return text
+
+    def _hist_piece(self, msg, agent=None):
+        """Одно сообщение беседы в двух видах: с разметкой и без."""
+        text = self._hist_body(msg, agent)
+        if not text:
+            return None
+        head = self._hist_head(msg)
         return ('<b>%s</b>\n%s' % (esc_html(head, quote=False), to_tg_html(text)),
                 '%s\n%s' % (head, to_plain(text)))
 
-    def _send_hist_part(self, chat_id, html, plain):
+    def _export_clear(self, chat_id):
+        """Убираем сообщения прошлой выгрузки в этом разговоре."""
+        ex = self.state.get('exports') or {}
+        ids = list(ex.get(str(chat_id)) or [])
+        for mid in ids:
+            self.tg.delete(chat_id, mid)
+            time.sleep(0.12)
+        if ids:
+            ex.pop(str(chat_id), None)
+            self.state['exports'] = ex
+            self._save_state()
+        return len(ids)
+
+    def _export_save(self, chat_id, ids):
+        ex = self.state.setdefault('exports', {})
+        ex[str(chat_id)] = [int(i) for i in ids if i][-3000:]
+        self._save_state()
+
+    def _send_hist_one(self, chat_id, html, plain):
+        """Одно сообщение беседы — отдельным сообщением. Возвращает его номер."""
         for mode, payload in (('HTML', html), (None, plain)):
             try:
-                self.tg.send(chat_id, payload, parse_mode=mode)
-                time.sleep(0.35)
-                return
+                r = self.tg.send(chat_id, payload, parse_mode=mode)
+                return (r or {}).get('message_id') if isinstance(r, dict) else None
             except Exception as e:
                 if 'not modified' in str(e).lower():
-                    return
-        log('кусок истории не ушёл в %s' % chat_id)
+                    return None
+        log('сообщение истории не ушло в %s' % chat_id)
+        return None
 
     def send_history(self, s, chat_id, limit=None):
-        """Выгружаем переписку выбранной беседы в этот разговор."""
+        """Выгружаем переписку беседы: каждое сообщение — отдельным сообщением."""
         if not s.account:
             self.post(self.tg.send, chat_id, 'Сначала выберите аккаунт: /acc <имя пользователя>.')
             return
@@ -1698,7 +1728,15 @@ class Bot:
             self.post(self.tg.send, chat_id, 'Сначала выберите беседу: /chats — список, /chat <номер>.')
             return
         title = s.chat_title or s.ai_chat_id
-        self.post(self.tg.send, chat_id, 'Собираю сообщения беседы «%s»…' % title)
+        ids = []
+        head_id = self._send_hist_one(
+            chat_id,
+            '<b>Собираю переписку беседы «%s»…</b>' % esc_html(title, quote=False),
+            'Собираю переписку беседы «%s»…' % title)
+        if head_id:
+            ids.append(head_id)
+        # Прежнюю выгрузку убираем, чтобы выложить переписку заново.
+        self._export_clear(chat_id)
         agent = self.agent(s.account)
         msgs = self.fetch_history(s.account, s.ai_chat_id)
         if not msgs:
@@ -1707,37 +1745,43 @@ class Bot:
         total = len(msgs)
         if limit and limit > 0:
             msgs = msgs[-limit:]
-        tail = '.' if len(msgs) >= total else ' (показываю последние %d).' % len(msgs)
-        self.post(self.tg.send, chat_id, 'Беседа «%s»: всего %d %s%s' % (
-            title, total, _plural(total, 'сообщение', 'сообщения', 'сообщений'), tail))
+        shown = len(msgs)
+        head_txt = 'Переписка беседы «%s»: %d %s%s' % (
+            title, shown, _plural(shown, 'сообщение', 'сообщения', 'сообщений'),
+            '' if shown >= total else ' (последние)')
+        if head_id:
+            try:
+                self.tg.edit(chat_id, head_id, head_txt)
+            except Exception:
+                pass
         sent = [0]
 
-        def flush(html, plain):
-            self.post(self._send_hist_part, chat_id, html, plain)
-            sent[0] += 1
+        def one(html, plain):
+            mid = self._send_hist_one(chat_id, html, plain)
+            if mid:
+                ids.append(mid)
+                sent[0] += 1
+            time.sleep(0.5)
 
-        cur_h = cur_p = ''
         for m in msgs:
             piece = self._hist_piece(m, agent)
             if not piece:
                 continue
             h, p = piece
-            if len(h) > 3400:
-                if cur_h:
-                    flush(cur_h, cur_p)
-                    cur_h = cur_p = ''
-                for chunk in split_chunks(str(m.get('content') or ''), 3400):
-                    flush(esc_html(chunk, quote=False), chunk)
+            if len(h) <= 3800:
+                one(h, p)
                 continue
-            if cur_h and len(cur_h) + len(h) + 2 > 3400:
-                flush(cur_h, cur_p)
-                cur_h = cur_p = ''
-            cur_h = (cur_h + '\n\n' + h) if cur_h else h
-            cur_p = (cur_p + '\n\n' + p) if cur_p else p
-        if cur_h:
-            flush(cur_h, cur_p)
-        self.post(self.tg.send, chat_id, 'Готово: %d %s.' % (
-            sent[0], _plural(sent[0], 'часть', 'части', 'частей')))
+            head = self._hist_head(m)
+            for i, chunk in enumerate(split_chunks(self._hist_body(m, agent), 3400)):
+                pre = ('<b>%s</b>\n' % esc_html(head, quote=False)) if i == 0 else ''
+                pre_plain = (head + '\n') if i == 0 else ''
+                one(pre + to_tg_html(chunk), pre_plain + to_plain(chunk))
+        one('— конец переписки —', '— конец переписки —')
+        try:
+            self._export_save(chat_id, ids)
+        except Exception as e:
+            log('список выгрузки сохранить не удалось:', str(e)[:100])
+        log('выгрузка беседы в %s: %d сообщений' % (chat_id, sent[0]))
 
     def start_history(self, chat_id, limit=None):
         threading.Thread(target=self._history_worker, args=(str(chat_id), limit), daemon=True).start()
