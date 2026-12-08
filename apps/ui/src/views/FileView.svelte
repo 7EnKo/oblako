@@ -20,6 +20,7 @@
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import mammoth from 'mammoth/mammoth.browser.js';
   import { humanSize } from '../lib/format.js';
+  import { downloadOwn, startDownload } from '../lib/savefile.js';
 
   export let item = null;
   /* Панель можно свернуть и вернуть: свёрнутая остаётся рядом, чтобы
@@ -141,8 +142,8 @@
 
   function convSave() {
     if (!convLink) return;
-    const via = api.blobUrl(convLink, convName || name, '', true);
-    if (via) window.location.href = via; else convNote = 'Ссылку получить не удалось.';
+    const nm = convName || name;
+    startDownload(api.blobUrl(convLink, nm, '', true), nm, 0, { say: (m) => { note = m; } });
   }
 
   /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
@@ -426,15 +427,11 @@
     else if (pageOn && e.key === 'PageUp') { e.preventDefault(); step(-1); }
   }
 
+  /* Скачивание из боковой панели идёт тем же общим способом, что и в беседе:
+     один готовый файл в загрузки, с именем и расширением, без новой вкладки. */
   async function save() {
-    try {
-      const l = await linkOf();
-      if (!l) { note = 'Ссылку на файл получить не удалось.'; return; }
-      const raw = await api.downloadLink(item.fs_id);
-      const via = raw && raw !== '#' ? api.blobUrl(raw, name, '', true) : '';
-      if (via) window.location.href = via;
-      else note = 'Ссылку на файл получить не удалось.';
-    } catch (e) { note = 'Не удалось начать скачивание.'; }
+    note = '';
+    await downloadOwn(item, { say: (m) => { note = m; } });
   }
 
   /* «Поделиться»: наш сервер выдаёт публичную ссылку, а открывается она уже

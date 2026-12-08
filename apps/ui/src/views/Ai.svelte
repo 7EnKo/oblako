@@ -3,6 +3,7 @@
   import * as api from '../lib/api.js';
   import { niceText, plainText, niceUserText } from '../lib/aiText.js';
   import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups, mergeFiles, withoutCopies, originalsOf, splitAttachments } from '../lib/aiAttach.js';
+  import { saveName, saveHidden, startDownload } from '../lib/savefile.js';
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
   import { esc, docKind, isCodeName, codeLang, renderCodeFile, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
@@ -4547,16 +4548,6 @@
     }
   }
 
-  /* Имя, под которым файл уйдёт в загрузки: всегда с расширением. */
-  function saveName(f) {
-    const src = f || {};
-    let n = String(src.filename || src.title || src.name || 'file').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'file';
-    if (!extTail(n)) {
-      const ext = kindOfFile(src);
-      if (ext && ext !== 'file') n += '.' + ext;
-    }
-    return n;
-  }
 
   /* Скачиваем файл: ссылку берём у службы, а байты — у своего помощника,
      вместе с вашими куки. Файл приходит целиком, с расширением и сразу
@@ -4567,12 +4558,12 @@
     const name = saveName(f);
     /* Если служба отдаёт прямую ссылку — сразу готовим файл. */
     const direct = f.raw || f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src || '';
-    if (direct) { say('Готовим файл…'); startDownload(api.blobUrl(direct, name, '', true), name); return; }
+    if (direct) { say('Готовим файл…'); startDownload(api.blobUrl(direct, name, '', true), name, 0, dlHook); return; }
     try {
       const dlink = await api.fileDownload({ docId: f.doc_id, toType: toTypeOf(f), filename: f.filename || f.title || '' });
       if (!dlink) { say('У этого файла нет ссылки для скачивания'); return; }
       const helper = api.blobUrl(dlink, f.filename || f.title || '', '', true);
-      startDownload(helper, name, f.size);
+      startDownload(helper, name, f.size, dlHook);
     } catch (e) {
       say((e && e.message) || 'Скачать не получилось');
     }
@@ -5610,78 +5601,11 @@
      включая расширение. */
   let dlBusy = false;
 
-  /* Расширение — только в самом конце имени («.txt», «.png»); точка внутри имени не считается. */
-  function extTail(s) { const m = /\.([A-Za-z0-9]{1,6})$/.exec(String(s || '')); return m ? m[1].toLowerCase() : ''; }
+  /* Скачивание ведём общим способом — тем же, что и в облаке: см.
+     lib/savefile.js. Здесь к нему подсказки: строка внизу беседы и
+     признак занятости, чтобы второе нажатие не начинало второе скачивание. */
+  const dlHook = { busy: () => dlBusy, hold: (v) => { dlBusy = !!v; }, spin: (v) => { sayBusy = !!v; }, say: (m, b) => say(m, b) };
 
-  /* Служба дописывает к имени файла дату вида «_20261124_015216».
-     Для скачанного файла убираем её, а своё расширение оставляем. */
-  function dropSrvDate(s) {
-    const m = /^(.*?)_(19|20)\d{2}[01]\d[0-3]\d_[0-2]\d[0-5]\d[0-5]\d(\.[A-Za-z0-9]{1,6})?$/.exec(String(s || ''));
-    return m && m[1] ? m[1] + (m[3] || '') : s;
-  }
-
-  /* Забираем файл у своего помощника и отдаём браузеру готовым файлом:
-     без новой вкладки и всегда с расширением. Одно нажатие — один файл. */
-  async function saveHidden(url, name) {
-    if (dlBusy) return true;
-    dlBusy = true;
-    say('Готовлю файл: ' + name, true);
-    try {
-      const res = await fetch(url, { credentials: 'same-origin' });
-      if (!res.ok) return false;
-      const blob = await res.blob();
-      if (!blob || !blob.size) return false;
-      if (String(blob.type || '').indexOf('json') >= 0) return false;
-      /* Имя берём у помощника, если у нашего нет расширения: служба иногда
-         отдаёт файл с урезанным именем, и без расширения он не открывается. */
-      let out = name;
-      try {
-        const cd = res.headers.get('content-disposition') || '';
-        const mn = /filename\*=UTF-8''([^;]+)/i.exec(cd) || /filename="([^"]+)"/i.exec(cd);
-        if (mn) {
-          const srv = decodeURIComponent(mn[1]);
-          if (srv && extTail(srv) && !extTail(out)) out = srv;
-        }
-      } catch (e) { /* оставим своё имя */ }
-      out = dropSrvDate(out);
-      const obj = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = obj; a.download = out; a.rel = 'noopener'; a.style.display = 'none';
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => { try { URL.revokeObjectURL(obj); } catch (e) {} }, 60000);
-      say('Скачивание началось: ' + out);
-      return true;
-    } catch (e) {
-      return false;
-    } finally { dlBusy = false; }
-  }
-
-  /* Большой файл отдаём браузеру пото́ком через скрытую рамку: окно не мелькает,
-     качается сразу, а имя с расширением берётся из ответа помощника. Маленький
-     забираем целиком — так сразу видно, если файл не отдался. */
-  function startDownload(url, name, size) {
-    const n = Number(size || 0);
-    if (n > 8 * 1024 * 1024 || !(n > 0)) {
-      say('Начинаю скачивание: ' + name, true);
-      const fr = document.createElement('iframe');
-      fr.style.display = 'none';
-      fr.setAttribute('aria-hidden', 'true');
-      fr.src = url;
-      fr.onload = () => {
-        try {
-          const t = (fr.contentDocument && fr.contentDocument.body) ? fr.contentDocument.body.innerText : '';
-          if (t && t.indexOf('error') >= 0) say('Не получилось: служба не отдала этот файл.');
-        } catch (e) { /* рамка закрыта для чтения — значит, идёт скачивание */ }
-      };
-      document.body.appendChild(fr);
-      dlBusy = true;
-      setTimeout(() => { dlBusy = false; sayBusy = false; }, 2500);
-      return;
-    }
-    saveHidden(url, name).then((ok) => {
-      if (!ok) say('Сохранить не получилось — файл не отдался. Попробуйте ещё раз.');
-    });
-  }
 
   let mhtmlLastInline = 0;
 
@@ -5701,7 +5625,7 @@
     const name = saveName(f);
     if (raw) {
       const url = api.blobUrl(raw, nameOfFile(f), '', true);
-      startDownload(url, name, f.size);
+      startDownload(url, name, f.size, dlHook);
       return;
     }
     if (pv.kind === 'file') { say('Адрес файла ещё не готов'); return; }
@@ -5714,7 +5638,7 @@
     const raw = (f && (f.raw || f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src)) || '';
     if (!raw) { say('Адрес файла ещё не готов'); return; }
     const url = api.blobUrl(raw, nameOfFile(f), name, true);
-    saveHidden(url, name).then((ok) => {
+    saveHidden(url, name, dlHook).then((ok) => {
       if (!ok) say('Сохранить не получилось — файл не отдался. Попробуйте ещё раз.');
     });
   }

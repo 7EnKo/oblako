@@ -178,7 +178,9 @@ export async function user() {
 /* ссылка на скачивание конкретного файла */
 export async function downloadLink(fsId) {
   if (demoToggle) return '#';
-  const data = await call('/api/filemetas', { dlink: 1, fsids: JSON.stringify([fsId]) });
+  /* Номер файла служба принимает только строкой внутри списка: с числом
+     она отвечает пустым списком, и ссылки на файл не появляется. */
+  const data = await call('/api/filemetas', { dlink: 1, fsids: JSON.stringify([String(fsId)]) });
   const first = data && data.info && data.info[0];
   if (first) return first.dlink || first.dlink_url || (first.dlinks && first.dlinks[0] && first.dlinks[0].dlink) || '';
   throw new Error(errText(data));

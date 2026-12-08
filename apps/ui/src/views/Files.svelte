@@ -1,6 +1,7 @@
 <script>
   import { createEventDispatcher } from 'svelte';
   import * as api from '../lib/api.js';
+  import { downloadOwn } from '../lib/savefile.js';
   import { humanSize, humanDate, kindOf, chain, plural } from '../lib/format.js';
 
   export let dir = '/';
@@ -61,18 +62,13 @@
     else dispatch('open', { item, dir });
   }
 
+  /* Скачивание ведём своей стороной: адрес службы наружу не отдаём. Общий
+     способ — тот же, что в беседе (lib/savefile.js): файл уходит в загрузки
+     одним готовым файлом, с именем и расширением, без новой вкладки. */
   async function download(item) {
     notice = '';
     if (demo) { notice = 'В предпросмотре скачивание отключено — здесь только вид интерфейса.'; return; }
-    try {
-      const link = await api.downloadLink(item.fs_id);
-      /* Скачивание ведём своей стороной: адрес службы наружу не отдаём. */
-      const via = link && link !== '#' ? api.blobUrl(link, item.server_filename || '', '', true) : '';
-      if (via) window.location.href = via;
-      else notice = 'Ссылку на файл получить не удалось.';
-    } catch (e) {
-      notice = e && e.message ? e.message : 'Не удалось начать скачивание.';
-    }
+    await downloadOwn(item, { say: (m) => { notice = m; } });
   }
 
   async function downloadPicked() {
