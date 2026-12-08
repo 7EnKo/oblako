@@ -305,6 +305,61 @@ def refresh_names():
 
 # ---------- служба ----------
 
+
+def fetch_quota(cookies):
+    """Сколько занято у аккаунта и сколько всего. Спрашиваем у хранилища
+    от имени этого аккаунта. Необязательно: не получилось — вернём None."""
+    if not cookies:
+        return None
+    q = ('https://www.terabox.best/api/quota?app_id=250528&web=1&channel=dubox'
+         '&clienttype=0&client=web&lang=ru&clientfrom=h5&client_source=1'
+         '&checkexpire=1&checkfree=1')
+    try:
+        req = Request(q, headers={
+            'Cookie': cookies,
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Accept': 'application/json, text/plain, */*',
+            'Referer': 'https://www.terabox.best/main',
+            'Origin': 'https://www.terabox.best',
+        })
+        with urlopen(req, timeout=12) as r:
+            data = json.loads(r.read().decode('utf-8', 'ignore'))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get('errno') != 0:
+        return None
+    used = data.get('used')
+    total = data.get('total')
+    try:
+        used = int(used)
+        total = int(total)
+    except Exception:
+        return None
+    if total <= 0:
+        return None
+    return {'used': used, 'total': total}
+
+
+def quotas_now(d=None):
+    """Счётчики по всем аккаунтам: у каждого свой короткий запрос, идём к ним
+    разом, чтобы меню не ждало их по очереди."""
+    d = d or load()
+    accs = [a for a in (d.get('accounts') or []) if a]
+    out = {}
+
+    def one(a):
+        q = fetch_quota(a.get('cookies') or '')
+        if q:
+            out[str(a.get('id'))] = q
+
+    ths = [threading.Thread(target=one, args=(a,), daemon=True) for a in accs]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(timeout=15)
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'tb-accounts/1'
 
@@ -342,6 +397,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, public_list())
         elif path == '/health':
             self._send(200, {'ok': True})
+        elif path == '/quota':
+            self._send(200, {'ok': True, 'quotas': quotas_now()})
         else:
             self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
 
