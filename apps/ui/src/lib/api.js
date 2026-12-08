@@ -93,6 +93,36 @@ export function toLocal(u) {
   return via;
 }
 
+/* Вложение беседы: если служба уже отдала свой внешний адрес хранилища —
+   показываем его напрямую, иначе ведём обычным относительным путём. */
+export function directUrl(u) {
+  const real = realUrl(u);
+  const s = String(u || '');
+  try {
+    if (/^https?:\/\//i.test(real) && /^storage\.googleapis\.com$/i.test(new URL(real, location.href).host)) return real;
+  } catch (e) { /* пойдём обычным путём */ }
+  return toLocal(s);
+}
+
+/* Байты вложения: подписанный внешний адрес годится напрямую, без службы. */
+export function directBlob(raw, name, entry, dl) {
+  const d = String(realUrl(raw) || '');
+  try {
+    if (!dl && /^https?:\/\//i.test(d)) {
+      const h = new URL(d, location.href).host;
+      if (/^storage\.googleapis\.com$/i.test(h) || /X-Goog-Signature/i.test(d)) return d;
+    }
+  } catch (e) { /* пойдём обычным путём */ }
+  return blobUrl(raw, name, entry, dl);
+}
+
+/* Для показа (картинка, видео, звук, документ) берём прямой адрес, для
+   прочего — службу: так открываются и свои файлы, и вложения ответов. */
+export function directBlobKind(raw, name, entry, dl, kind) {
+  const s = String(kind || '');
+  return s === 'image' || s === 'video' || s === 'audio' || s === 'pdf' ? directBlob(raw, name, entry, dl) : blobUrl(raw, name, entry, dl);
+}
+
 /* ---------- чтение ---------- */
 export async function list(dir, opt = {}) {
   if (demoToggle) return await demoList(dir, opt);

@@ -5198,7 +5198,7 @@
     const cur = pv.cur || pv.items[pv.index];
     if (!cur) return;
     const token = pv;
-    const direct = api.toLocal(cur.preview || cur.url || '');
+    const direct = api.directUrl(cur.preview || cur.url || '');
     const name = nameOfFile(cur);
     /* Картинку показываем сразу тем небольшим снимком, который отдаёт служба, —
        так же, как это делает сам клиент. Полный файл тянем только если снимка нет. */
@@ -5208,7 +5208,7 @@
        открываются и ваши файлы, и файлы ответа. */
     let raw = await pvUrl(cur);
     if (pv !== token || !pv) return;
-    if (raw) { pv = Object.assign({}, pv, { link: api.blobUrl(raw, name, '', false), busy: false, failed: false, viaHelper: true }); return; }
+    if (raw) { pv = Object.assign({}, pv, { link: api.directBlobKind(raw, name, '', false, pv.kind), busy: false, failed: false, viaHelper: true }); return; }
     pv = Object.assign({}, pv, { link: direct, busy: false, failed: !direct, viaHelper: false });
   }
 
@@ -5219,7 +5219,7 @@
     const stage = pv.stage || 0;
     if (stage >= 3) return;                      /* дальше пробовать нечего */
     const cur = pv.cur || pv.items[pv.index] || {};
-    const direct = api.toLocal(cur.preview || cur.url || '');
+    const direct = api.directUrl(cur.preview || cur.url || '');
     const name = nameOfFile(cur);
     const token = pv;
     if (stage === 0) {
@@ -5227,7 +5227,7 @@
       if (pv !== token) return;
       pvRaw = raw || pvRaw;
       api.tlog('предпросмотр:', name, '| адрес:', String(raw || '').slice(0, 90) || '(нет)');
-      if (raw) { pv = Object.assign({}, pv, { link: api.blobUrl(raw, name, '', false), viaHelper: true, stage: 1 }); return; }
+      if (raw) { pv = Object.assign({}, pv, { link: api.directBlobKind(raw, name, '', false, pv.kind), viaHelper: true, stage: 1 }); return; }
     } else if (stage === 1 && direct) {
       pv = Object.assign({}, pv, { link: direct, viaHelper: false, stage: 2 });
       return;
@@ -6910,7 +6910,7 @@
                         <div class="video-list">
                           {#each (b.files || []) as f, vi}
                             <div class="video-item">
-                              <video class="chat-video" src={api.toLocal(f.raw || f.url || '')} poster={api.toLocal(f.preview || f.url || '')} controls preload="metadata" playsinline></video>
+                              <video class="chat-video" src={api.directUrl(f.raw || f.url || '')} poster={api.directUrl(f.preview || f.url || '')} controls preload="metadata" playsinline></video>
                               <div class="video-foot">
                                 <div class="file-info">
                                   <div class="file-main">
@@ -6942,7 +6942,7 @@
                               {:else if !(f.url || f.preview)}
                                 <div class="image-thumbnail__img img-wait" title="Изображение загружается"></div>
                               {:else}
-                                <img class="image-thumbnail__img" src={api.toLocal(f.url || f.preview || '')} alt={f.filename || 'Вложение'} loading="lazy" on:error={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
+                                <img class="image-thumbnail__img" src={api.directUrl(f.url || f.preview || '')} alt={f.filename || 'Вложение'} loading="lazy" on:error={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
                               {/if}
                               <div class="tool-bar">
                               <span class="tool-bar-btn" role="button" tabindex="0" title="Поделиться" on:click|stopPropagation={() => share(f)} on:keydown|stopPropagation={(e) => e.key === 'Enter' && share(f)}>
@@ -6980,7 +6980,7 @@
                                 </button>
                                 </div>
                               </div>
-                              <audio class="chat-audio" src={api.toLocal(f.raw || f.url || '')} controls preload="metadata"></audio>
+                              <audio class="chat-audio" src={api.directUrl(f.raw || f.url || '')} controls preload="metadata"></audio>
                             </div>
                           {/each}
                         </div>
