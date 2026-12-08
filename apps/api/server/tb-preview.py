@@ -283,7 +283,11 @@ def open_upstream(url, cookie='', headers=None, depth=0):
     host = (sp.hostname or '').lower()
     path_q = (sp.path or '/') + (('?' + sp.query) if sp.query else '')
     ctx = ssl.create_default_context()
-    if depth == 0 and (host.endswith('.terabox.com') or host.endswith('.terabox.best')):
+    # Узел превью (data.*) отдаёт свой путь сам: подстановка чужого имени ему
+    # только мешает — www.terabox.best такого пути не знает и отвечает страницей.
+    # Подставляем имя лишь узлам раздачи, которые с этой машины не открываются.
+    if depth == 0 and (host.endswith('.terabox.com') or host.endswith('.terabox.best')) \
+            and not host.startswith('data.'):
         # Узел, который выдаёт ссылку, бывает недоступен с этой машины: просим тот
         # же путь у доступного родственника, подставляя настоящее имя. По переходу
         # идём уже напрямую к узлу раздачи — он доступен сам.
