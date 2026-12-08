@@ -7,7 +7,7 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
    можно задать снаружи: BUILD_STAMP="02.12 08:27" npm run build. */
 const d = new Date();
 const pad = (n) => String(n).padStart(2, '0');
-const ver = process.env.APP_VER || '154';
+const ver = process.env.APP_VER || '157';
 const build = process.env.BUILD_STAMP ||
   ([pad(d.getDate()), pad(d.getMonth() + 1)].join('.') +
   ' ' + [pad(d.getHours()), pad(d.getMinutes())].join(':'));

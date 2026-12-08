@@ -104,26 +104,32 @@ input,select{font:inherit}
 select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 15px) 15px,calc(100% - 10px) 15px;background-size:5px 5px;background-repeat:no-repeat}
 
 /* ---------- сетка файлов ---------- */
-.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(178px,1fr))}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(var(--tile-min,178px),1fr))}
 .tile{
   background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);
   padding:10px;display:flex;flex-direction:column;gap:9px;position:relative;transition:border-color .15s,transform .15s
 }
 .tile:hover{border-color:var(--line-2);transform:translateY(-1px)}
 .tile.on{border-color:rgba(77,132,255,.55);box-shadow:0 0 0 1px rgba(77,132,255,.35) inset}
-.thumb{height:112px;border-radius:var(--r-sm);background:var(--panel-2);overflow:hidden;display:grid;place-items:center;position:relative}
+.thumb{width:100%;height:var(--tile-thumb,112px);border-radius:var(--r-sm);background:var(--panel-2);overflow:hidden;display:flex;align-items:center;justify-content:center;position:relative}
 .thumb img{width:100%;height:100%;object-fit:cover}
 .thumb .badge{position:absolute;left:8px;top:8px;font-size:10px;letter-spacing:.08em;text-transform:uppercase;background:rgba(8,12,20,.72);border:1px solid var(--line-2);color:var(--text-2);padding:2px 6px;border-radius:6px}
 .f-name{font-size:13px;line-height:1.35;color:var(--text);word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:36px}
 .f-meta{font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px}
-/* Кнопки действий в плитке показываются при наведении — так же, как в беседе:
-   плитка не выглядит перегруженной, пока на неё не навели курсор (или не
-   прошли в неё клавиатурой). На выдаче выбрана плитка — её кнопки остаются
-   видны, чтобы было видно отметку. На устройствах без наведения курсора
-   кнопки видны постоянно. */
-.tile .t-act{display:flex;gap:6px;flex-wrap:wrap;opacity:0;transition:opacity .15s}
+/* Кнопки действий в плитке лежат на самом превью и показываются при наведении —
+   так же, как в беседе: только знак вместо подписи, полупрозрачный фон,
+   размытие. Пустой полосы внизу карточки больше нет. На устройствах без
+   курсора кнопки видны всегда; у выбранной плитки остаются видны, чтобы
+   отметку было видно. */
+.t-top{position:relative}
+.tile .t-act{position:absolute;left:8px;right:8px;bottom:8px;display:flex;flex-wrap:wrap;gap:6px;opacity:0;transition:opacity .2s}
 .tile:hover .t-act,.tile:focus-within .t-act,.tile.on .t-act{opacity:1}
 @media (hover:none){.tile .t-act{opacity:1}}
+.t-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;
+  background:rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.18);color:var(--text);font-size:14px;line-height:1;
+  cursor:pointer;backdrop-filter:blur(20px)}
+.t-btn:hover{background:rgba(0,0,0,.7)}
+.t-btn.on{background:rgba(77,132,255,.4);border-color:rgba(255,255,255,.3)}
 
 .rows{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;background:var(--panel)}
 .row{display:grid;grid-template-columns:34px 1fr 120px 130px 82px;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px}

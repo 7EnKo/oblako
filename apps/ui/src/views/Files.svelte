@@ -18,6 +18,16 @@
   let sort = 'time';
   let asc = false;
   let picked = [];
+  /* Размер плиток: чем меньше карточек в ряду, тем крупнее каждая. Ширина
+     ряда и высота превью задаются двумя числами — [ширина, высота]. */
+  const TILE = { s: [132, 88], m: [178, 112], l: [244, 152] };
+  let tileSize = 'm';
+  try { const v = localStorage.getItem('tb.tiles'); if (v && TILE[v]) tileSize = v; } catch (e) { /* обычный размер */ }
+  function setTile(s) {
+    tileSize = s;
+    try { localStorage.setItem('tb.tiles', s); } catch (e) { /* необязательно */ }
+  }
+  $: tileVars = '--tile-min:' + TILE[tileSize][0] + 'px;--tile-thumb:' + TILE[tileSize][1] + 'px';
   /* У некоторых файлов уменьшенной копии на стороне службы нет вовсе (мелкие
      тексты, часть картинок). Такую плитку показываем значком, а не пустым
      серым прямоугольником. */
@@ -133,6 +143,14 @@
   <button class="chip" class:on={sort === 'size'} on:click={() => setSort('size')}>по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
   <button class="chip" class:on={view === 'tiles'} on:click={() => (view = 'tiles')}>плитки</button>
   <button class="chip" class:on={view === 'list'} on:click={() => (view = 'list')}>список</button>
+  {#if view === 'tiles'}
+    <button class="chip" class:on={tileSize === 's'} on:click={() => setTile('s')}
+            title="Больше карточек в ряду — каждая мельче">мелкие</button>
+    <button class="chip" class:on={tileSize === 'm'} on:click={() => setTile('m')}
+            title="Обычный размер карточек">обычные</button>
+    <button class="chip" class:on={tileSize === 'l'} on:click={() => setTile('l')}
+            title="Меньше карточек в ряду — каждая крупнее">крупные</button>
+  {/if}
   {/if}
 </div>
 
@@ -144,7 +162,7 @@
 {/if}
 
 {#if loading}
-  <div class="grid">
+  <div class="grid" style="{tileVars}">
     {#each [1, 2, 3, 4, 5, 6, 7, 8] as s (s)}
       <div class="skeleton"></div>
     {/each}
@@ -155,11 +173,12 @@
     <p>В этой папке нет файлов. Пользуйтесь поиском сверху или загляните в другую папку.</p>
   </div>
 {:else if view === 'tiles'}
-  <div class="grid">
+  <div class="grid" style="{tileVars}">
     {#each shown as item (item.fs_id)}
       {@const k = kindOf(item)}
       <div class="tile" class:on={isPicked(item)}>
-        <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
+        <div class="t-top">
+          <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
           {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
             <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy"
                  on:error={() => (noThumb = { ...noThumb, [item.fs_id]: true })} />
@@ -169,24 +188,26 @@
             </div>
           {/if}
           {#if !item.isdir}<span class="badge">{k.label}</span>{/if}
-        </button>
+          </button>
+
+          <!-- Кнопки лежат на самом превью и появляются при наведении — как в
+               беседе: только знак, без подписи, полупрозрачный фон. -->
+          <div class="t-act">
+            <button class="t-btn" title="Открыть" on:click={() => act(item)}>↗</button>
+            {#if !item.isdir}
+              <button class="t-btn" title="Скачать" on:click={() => download(item)}>↓</button>
+              <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
+              <button class="t-btn" class:on={isPicked(item)} title={isPicked(item) ? 'Отметка выбрана — снять отметку' : 'Отметить файл для общего действия'}
+                      on:click={() => toggle(item)}>{isPicked(item) ? '✓' : '＋'}</button>
+            {/if}
+          </div>
+        </div>
 
         <div class="f-name">{item.server_filename}</div>
 
         <div class="f-meta">
           <span>{item.isdir ? 'папка' : sizeOf(item)}</span>
           <span>{humanDate(item.server_ctime).slice(0, 10)}</span>
-        </div>
-
-        <div class="t-act">
-          {#if item.isdir}
-            <button class="chip" style="flex:1;justify-content:center" on:click={() => act(item)}>Открыть</button>
-          {:else}
-            <button class="chip" style="flex:1;justify-content:center" on:click={() => act(item)}>Открыть</button>
-            <button class="chip" on:click={() => download(item)}>Скачать</button>
-            <button class="chip" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
-            <button class="chip" class:on={isPicked(item)} title="Отметить файл для общего действия" on:click={() => toggle(item)}>{isPicked(item) ? '✓' : 'Выбрать'}</button>
-          {/if}
         </div>
       </div>
     {/each}
