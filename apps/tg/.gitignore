@@ -1,0 +1,13 @@
+# секреты и рабочие данные — только на сервере, в репозиторий не попадают
+config.json
+config*.json
+*.env
+*.key
+*.pem
+*.htpasswd
+*.cookies
+*.log
+*.bak*
+*.prev-*
+__pycache__/
+*.pyc
