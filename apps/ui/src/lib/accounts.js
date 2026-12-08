@@ -56,6 +56,21 @@ export async function list() {
   return { accounts: accounts, active: String((d && d.active) || '') };
 }
 
+/* Сколько занято у каждого аккаунта: короткий ответ по каждому из них. */
+export async function quotas() {
+  const res = await fetch('/tbaccounts/quota', { credentials: 'same-origin', cache: 'no-store' });
+  if (!res.ok) throw new Error('счётчики сейчас недоступны');
+  const d = await res.json();
+  const out = {};
+  Object.keys((d && d.quotas) || {}).forEach((k) => {
+    const q = d.quotas[k] || {};
+    const used = Number(q.used || 0);
+    const total = Number(q.total || 0);
+    if (total > 0) out[String(k)] = { used: used, total: total };
+  });
+  return out;
+}
+
 async function act(path, body) {
   const res = await fetch('/tbaccounts' + path, {
     method: 'POST',

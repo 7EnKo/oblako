@@ -16,8 +16,12 @@
 
   let route = { name: 'files', arg: '/' };
   let me = null;
-  let quo = null;
   let navOpen = false;
+  /* Беседа ИИ-агента, которую держим открытой при переходах по разделам. */
+  let aiChat = '';
+  /* Заходили ли уже на ИИ-агента: собираем его только после первого захода,
+     чтобы на других разделах он не заводил пустую беседу. */
+  let aiSeen = false;
   /* Открытый для просмотра свой файл из облака. */
   let viewer = null;
   let query = '';
@@ -37,6 +41,11 @@
      происходит сразу и без повторного входа. */
   let acctOpen = false;
   let acctList = [];
+  /* Счётчики занятого места по аккаунтам: берём по разу на открытие списка. */
+  let acctQuota = {};
+  let acctQBusy = false;
+  /* Куда поставить список аккаунтов: под иконкой в левой панели. */
+  let acctAt = { left: 0, top: 0 };
   let acctPick = accounts.currentPick();
   let acctForm = false;
   let acctLabel = '';
@@ -52,9 +61,37 @@
     } catch (e) { /* покажем, что список не пришёл */ }
   }
 
-  function toggleAccts() {
+  function toggleAccts(e) {
     acctOpen = !acctOpen;
-    if (acctOpen) { acctErr = ''; loadAccts(); }
+    if (!acctOpen) return;
+    acctErr = '';
+    /* Ставим список под самой иконкой: панель слева прокручивается, и место
+       на экране — единственный способ не дать списку обрезаться. */
+    try {
+      const r = e.currentTarget.getBoundingClientRect();
+      acctAt = { left: Math.round(r.left), top: Math.round(r.bottom + 8) };
+    } catch (err) { /* оставим место прежним */ }
+    loadAccts();
+    loadQuotas();
+  }
+
+  /* Сколько занято у каждого аккаунта. Обновляем один раз — при открытии.
+     Итог кладём в память прямо в обработчике: так показ точно обновится. */
+  function loadQuotas() {
+    acctQBusy = true;
+    accounts.quotas()
+      .then((q) => { acctQuota = q || {}; acctQBusy = false; })
+      .catch(() => { acctQuota = {}; acctQBusy = false; });
+  }
+
+  function acctUsed(id) {
+    const q = acctQuota[String(id)];
+    return q && q.total ? humanSize(q.used) + ' из ' + humanSize(q.total) : '';
+  }
+
+  function acctPct(id) {
+    const q = acctQuota[String(id)];
+    return q && q.total ? Math.min(100, Math.round((q.used / q.total) * 100)) : 0;
   }
 
   function pickAcct(id) {
@@ -257,7 +294,6 @@
     window.addEventListener('error', onCrash);
     window.addEventListener('unhandledrejection', onCrash);
     api.user().then((u) => (me = u)).catch(() => (me = null));
-    api.quota().then((q) => (quo = q)).catch(() => (quo = null));
     loadAccts();
     /* Если в прошлый раз окно уже сбоило — показываем, что именно, и отправляем
        запись в журнал сайта: тогда причину видно и без захода в консоль. */
@@ -287,9 +323,13 @@
     };
   });
 
-  $: usedPct = quo && quo.total ? Math.min(100, Math.round((quo.used / quo.total) * 100)) : 0;
   $: initial = (me && me.name ? me.name.trim().charAt(0) : '?').toUpperCase();
   $: isFiles = route.name === 'files';
+  /* Разделы с файлами: только тут есть поиск и окно показа файла. */
+  $: fileCtx = route.name === 'files' || route.name === 'favorites' || route.name === 'search';
+  $: if (route.name === 'ai') aiSeen = true;
+  /* Помним беседу, открытую у ИИ-агента, чтобы переходы по разделам её не сбрасывали. */
+  $: if (route.name === 'ai' && route.arg) aiChat = route.arg;
 </script>
 
 <svelte:head>
@@ -300,7 +340,74 @@
 <div class="shell">
   <aside class="side" class:open={navOpen}>
     <div class="brand">
-      <div class="brand-mark">☁</div>
+      <!-- Иконка выбора аккаунта: переехала сюда из шапки, на место облачка —
+           рядом со словами «Моё облако». Список раскрывается под ней. -->
+      <div class="acct">
+        <button class="avatar" title={me ? me.name : 'Гость'} aria-haspopup="true" aria-expanded={acctOpen}
+                on:click|stopPropagation={toggleAccts}>{initial}</button>
+      {#if acctOpen}
+        <div class="acct-menu" style="left:{acctAt.left}px;top:{acctAt.top}px" on:click|stopPropagation={() => {}}>
+          <div class="acct-cap">Аккаунты</div>
+          {#each acctList as a (a.id)}
+            <button class="acct-row" class:on={String(acctPick) === String(a.id)} on:click={() => pickAcct(a.id)}>
+              <span class="acct-num">{a.id}</span>
+              <span class="acct-txt">
+                <span class="acct-name">{a.name || a.label || ('Аккаунт ' + a.id)}</span>
+                <span class="acct-sub">{a.name && a.label ? a.label : (String(acctPick) === String(a.id) ? 'выбран' : 'нажмите, чтобы переключиться')}</span>
+                <span class="acct-use">
+                  {#if acctQuota[String(a.id)]}
+                    <span class="u-bar"><span class="u-fill" style="width:{acctPct(a.id)}%"></span></span>
+                    <span class="u-line">занято {acctUsed(a.id)}</span>
+                  {:else if acctQBusy}
+                    <span class="u-line">считаем место…</span>
+                  {:else}
+                    <span class="u-line">счётчик сейчас недоступен</span>
+                  {/if}
+                </span>
+              </span>
+            </button>
+          {/each}
+          {#if !acctList.length}
+            <div class="acct-empty">Список аккаунтов не загрузился</div>
+          {/if}
+          <div class="acct-sep"></div>
+          {#if acctForm}
+            <div class="acct-form">
+              <input class="acct-in" bind:value={acctLabel} placeholder="Название, например «Рабочий»" />
+              <textarea class="acct-in" rows="3" bind:value={acctCookie}
+                        placeholder="Строка печенек этого аккаунта: ndus=…; browserid=…; csrfToken=…"></textarea>
+              {#if acctErr}<div class="acct-err">{acctErr}</div>{/if}
+              <div class="acct-acts">
+                <button class="btn primary" on:click={saveAcct} disabled={acctBusy}>Добавить</button>
+                <button class="btn" on:click={() => { acctForm = false; acctErr = ''; }}>Отмена</button>
+              </div>
+              <div class="acct-hint">Войдите в нужный аккаунт на самом сайте, скопируйте его строку печенек и вставьте сюда — аккаунт появится в списке и станет доступен для переключения.</div>
+            </div>
+          {:else}
+            <button class="acct-row" on:click={() => { acctForm = true; acctErr = ''; }}>
+              <span class="acct-num">+</span>
+              <span class="acct-txt">
+                <span class="acct-name">Войти в новый аккаунт</span>
+                <span class="acct-sub">добавить по строке печенек</span>
+              </span>
+            </button>
+          {/if}
+          <button class="acct-row" on:click={openLogin}>
+            <span class="acct-num">↗</span>
+            <span class="acct-txt">
+              <span class="acct-name">Открыть сайт для входа</span>
+              <span class="acct-sub">в новой вкладке</span>
+            </span>
+          </button>
+          {#if acctList.length > 1}
+            <button class="acct-row del" on:click={delAcct} disabled={acctBusy}>
+              <span class="acct-num">×</span>
+              <span class="acct-txt"><span class="acct-name">Убрать выбранный из списка</span></span>
+            </button>
+          {/if}
+        </div>
+      {/if}
+      </div>
       <div>
         <div class="brand-name">Моё облако</div>
         <div class="brand-sub">свой быстрый вид</div>
@@ -382,83 +489,21 @@
   </aside>
 
   <div class="main">
-    <header class="top">
-      <button class="burger" on:click={() => (navOpen = !navOpen)} aria-label="Меню">☰</button>
-      <form class="search" on:submit|preventDefault={submitSearch}>
-        <span aria-hidden="true">🔍</span>
-        <input bind:value={query} placeholder="Поиск по файлам и папкам…" aria-label="Поиск" />
-      </form>
-      <div class="user">
-        {#if quo}
-          <div class="quota">
-            <div class="quota-cap">
-              <span>{humanSize(quo.used)} занято</span>
-              <span>из {humanSize(quo.total)}</span>
-            </div>
-            <div class="quota-bar"><div class="quota-fill" style="width:{usedPct}%"></div></div>
-          </div>
-        {/if}
-        <div class="acct">
-          <button class="avatar" title={me ? me.name : 'Гость'} aria-haspopup="true" aria-expanded={acctOpen}
-                  on:click|stopPropagation={toggleAccts}>{initial}</button>
-          {#if acctOpen}
-            <div class="acct-menu" on:click|stopPropagation={() => {}}>
-              <div class="acct-cap">Аккаунты</div>
-              {#each acctList as a (a.id)}
-                <button class="acct-row" class:on={String(acctPick) === String(a.id)} on:click={() => pickAcct(a.id)}>
-                  <span class="acct-num">{a.id}</span>
-                  <span class="acct-txt">
-                    <span class="acct-name">{a.name || a.label || ('Аккаунт ' + a.id)}</span>
-                    <span class="acct-sub">{a.name && a.label ? a.label : (String(acctPick) === String(a.id) ? 'выбран' : 'нажмите, чтобы переключиться')}</span>
-                  </span>
-                </button>
-              {/each}
-              {#if !acctList.length}
-                <div class="acct-empty">Список аккаунтов не загрузился</div>
-              {/if}
-              <div class="acct-sep"></div>
-              {#if acctForm}
-                <div class="acct-form">
-                  <input class="acct-in" bind:value={acctLabel} placeholder="Название, например «Рабочий»" />
-                  <textarea class="acct-in" rows="3" bind:value={acctCookie}
-                            placeholder="Строка печенек этого аккаунта: ndus=…; browserid=…; csrfToken=…"></textarea>
-                  {#if acctErr}<div class="acct-err">{acctErr}</div>{/if}
-                  <div class="acct-acts">
-                    <button class="btn primary" on:click={saveAcct} disabled={acctBusy}>Добавить</button>
-                    <button class="btn" on:click={() => { acctForm = false; acctErr = ''; }}>Отмена</button>
-                  </div>
-                  <div class="acct-hint">Войдите в нужный аккаунт на самом сайте, скопируйте его строку печенек и вставьте сюда — аккаунт появится в списке и станет доступен для переключения.</div>
-                </div>
-              {:else}
-                <button class="acct-row" on:click={() => { acctForm = true; acctErr = ''; }}>
-                  <span class="acct-num">+</span>
-                  <span class="acct-txt">
-                    <span class="acct-name">Войти в новый аккаунт</span>
-                    <span class="acct-sub">добавить по строке печенек</span>
-                  </span>
-                </button>
-              {/if}
-              <button class="acct-row" on:click={openLogin}>
-                <span class="acct-num">↗</span>
-                <span class="acct-txt">
-                  <span class="acct-name">Открыть сайт для входа</span>
-                  <span class="acct-sub">в новой вкладке</span>
-                </span>
-              </button>
-              {#if acctList.length > 1}
-                <button class="acct-row del" on:click={delAcct} disabled={acctBusy}>
-                  <span class="acct-num">×</span>
-                  <span class="acct-txt"><span class="acct-name">Убрать выбранный из списка</span></span>
-                </button>
-              {/if}
-            </div>
-          {/if}
-        </div>
-        {#if !me && !demo}
-          <a class="chip" href="#/files">Войти</a>
-        {/if}
-      </div>
-    </header>
+    {#if fileCtx}
+      <header class="top">
+        <button class="burger" on:click={() => (navOpen = !navOpen)} aria-label="Меню">☰</button>
+        <form class="search" on:submit|preventDefault={submitSearch}>
+          <span aria-hidden="true">🔍</span>
+          <input bind:value={query} placeholder="Поиск по файлам и папкам…" aria-label="Поиск" />
+        </form>
+      </header>
+    {:else}
+      <!-- На других разделах строки шапки нет: на узком экране тут остаётся
+           только кнопка меню, а беседа занимает освободившееся место. -->
+      <header class="top slim">
+        <button class="burger" on:click={() => (navOpen = !navOpen)} aria-label="Меню">☰</button>
+      </header>
+    {/if}
 
     <div class="body" class:ai-body={route.name === 'ai'}>
       {#if demo}
@@ -471,17 +516,24 @@
         <Files {demo} favorites dir="/избранное" on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {:else if route.name === 'search'}
         <Search key={route.arg} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
-      {:else if route.name === 'ai'}
-        <Ai {demo} chat={route.arg} />
       {:else if route.name === 'convert'}
         <Convert {demo} />
       {:else if route.name === 'share'}
         <Share arg={route.arg} />
-      {:else}
+      {:else if route.name !== 'ai'}
         <Files {demo} dir="/" on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {/if}
 
-      {#if viewer}
+      <!-- ИИ-агент остаётся на странице, когда уходим в другой раздел: уезжает
+           за край экрана, но не пересобирается. Поэтому беседа, открытые панели
+           «Мои сообщения» и положение прокрутки сохраняются при возврате. -->
+      {#if aiSeen}
+        <div class="ai-pane" class:off={route.name !== 'ai'} aria-hidden={route.name !== 'ai'}>
+          <Ai {demo} chat={aiChat} />
+        </div>
+      {/if}
+
+      {#if viewer && fileCtx}
         <!-- Окно показа собирается заново на каждый файл: оно всё своё — и имя,
              и вид файла, и уже загруженное содержимое — читает один раз при
              открытии. Если оставить прежнее окно, следующий файл в нём уже не
