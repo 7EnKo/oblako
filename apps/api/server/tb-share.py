@@ -235,6 +235,57 @@ def _allowed(u):
     return False
 
 
+def _is_storage(u):
+    """Адрес самого хранилища — только его отдаём браузеру напрямую."""
+    try:
+        sp = urllib.parse.urlsplit(str(u or ''))
+    except Exception:
+        return False
+    h = (sp.hostname or '').lower()
+    return bool(h) and (h == 'storage.googleapis.com'
+                        or h.endswith('.googleapis.com'))
+
+
+def _named(url):
+    """В адресе есть подпись хранилища — значит, можно просить имя файла."""
+    return bool(_is_storage(url)) and bool(
+        re.search(r'[?&](Signature|X-Goog-Signature|GoogleAccessId)=', url, re.I))
+
+
+def _url_ext(url):
+    """Расширение из хвоста адреса хранилища (там имя файла с расширением)."""
+    try:
+        hb = urllib.parse.urlsplit(str(url or '')).path.rsplit('/', 1)[-1]
+    except Exception:
+        return ''
+    dd = hb.rfind('.')
+    if 0 <= dd < len(hb) - 1:
+        ee = hb[dd + 1:].lower()
+        if ee.isalnum() and len(ee) <= 8:
+            return ee
+    return ''
+
+
+def _dl_name(url, name):
+    """Прямой адрес + просьба отдать файл с его обычным именем."""
+    if not _named(url):
+        return url
+    nm = re.sub(r'[\x00-\x1f"\\/:*?<>|]+', '_', str(name or '')).strip()[:120]
+    nm = re.sub(r'\s+', ' ', nm) or 'file'
+    if not ('.' in nm and not nm.endswith('.')):
+        ne = _url_ext(url)
+        if ne:
+            nm = nm + '.' + ne
+    if all(0x20 <= ord(ch) < 0x7F for ch in nm):
+        val = 'attachment; filename="%s"' % nm
+    else:
+        ext = (nm.rsplit('.', 1)[-1] if '.' in nm else 'bin')[:8]
+        val = "attachment; filename=\"file.%s\"; filename*=UTF-8''%s" % (
+            ext, urllib.parse.quote(nm))
+    return url + ('&' if '?' in url else '?') \
+        + 'response-content-disposition=' + urllib.parse.quote(val, safe='')
+
+
 # ---------- разговор со службой показа ----------
 
 def _q(query, key):
@@ -527,7 +578,9 @@ class H(BaseHTTPRequestHandler):
     def _plain(self, ref, p, query, want_html=False):
         nm = str(p.get('name') or 'file')
         host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
-        dl = 'https://' + host + '/f/' + ref
+        _du = str(p.get('u') or '')
+        dl = _dl_name(_du, p.get('name')) if _named(_du) \
+            else 'https://' + host + '/f/' + ref
         entry = _q(query, 'entry').strip()
         text = ''
         if entry:
@@ -672,7 +725,9 @@ class H(BaseHTTPRequestHandler):
                 note or 'Для таких файлов предпросмотра нет — скачайте файл кнопкой «Скачать».')
 
         host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
-        direct = 'https://' + host + '/f/' + ref
+        _du = str(p.get('u') or '')
+        direct = _du if _is_storage(_du) else 'https://' + host + '/f/' + ref
+        dlhref = _dl_name(_du, p.get('name')) if _named(_du) else 'https://' + host + '/f/' + ref
         txturl = 'https://' + host + '/t/' + ref
         till = time.strftime('%d.%m.%Y %H:%M', time.localtime(exp)) if exp else ''
         openbtn = ('<a class="btn" href="/v/%s" target="_blank" rel="noreferrer">Открыть отдельно</a>'
@@ -682,6 +737,7 @@ class H(BaseHTTPRequestHandler):
             title=e_nm, ext=_h.escape(ext), name=e_nm,
             kind=_h.escape(LABEL.get(kind, 'файл')) + ((' · ' + _sz(total)) if _sz(total) else ''),
             tok=ref, body=body, openbtn=openbtn, direct=_h.escape(direct),
+            dlhref=_h.escape(dlhref),
             txturl=_h.escape(txturl), till=_h.escape(till))
         return self._out(200, page, 'text/html; charset=utf-8',
                          {'X-Content-Type-Options': 'nosniff',
@@ -766,7 +822,7 @@ pre.code{{margin:0;padding:12px;background:#0d0f14;border:1px solid #2a2f3a;bord
 <div class="head">
   <span class="ext">{ext}</span>
   <div class="ti"><div class="nm">{name}</div><div class="mini">{kind}</div></div>
-  <div class="act"><a class="btn primary" href="/f/{tok}" download>Скачать</a>{openbtn}</div>
+  <div class="act"><a class="btn primary" href="{dlhref}" download>Скачать</a>{openbtn}</div>
 </div>
 <div class="bd">{body}</div>
 <div class="foot">Прямая ссылка на файл — её можно копировать и открывать без входа на сайт:
