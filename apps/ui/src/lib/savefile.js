@@ -7,7 +7,7 @@
    Правила одни и те же для беседы и для облака.
    ============================================================ */
 
-import { downloadLink, fileDownload, blobUrl } from './api.js';
+import { downloadLink, fileDownload, blobUrl, knownLink } from './api.js';
 import { toTypeOf } from './aiAttach.js';
 
 /* Крупнее этого размера отдаём браузеру потóком: держать такой файл целиком
@@ -121,6 +121,23 @@ export function startDownload(url, name, size, hook) {
   });
 }
 
+/* Файл уже открыт в окне показа. Байты у окна уже есть, поэтому качаем по тому
+   же адресу, по которому шёл показ: в службу не ходим и заново файл не тянем —
+   берём готовое из памяти окна. Так же ведёт себя и беседа: адрес у неё уже
+   под рукой, и показ со скачиванием идут одним путём. Крупный файл отдаём
+   обычным путём: держать его целиком в памяти страницы незачем. */
+export function downloadShown(url, f, hook) {
+  const h = hook || {};
+  const n = Number((f && f.size) || 0);
+  if (!url || !(n > 0) || n > VIA_FRAME) return false;
+  const name = saveName(f);
+  tell(h, 'Готовим файл…', true);
+  saveHidden(url, name, h).then((ok) => {
+    if (!ok) tell(h, 'Сохранить не получилось — файл не отдался. Попробуйте ещё раз.');
+  });
+  return true;
+}
+
 /* Файл из облака: ссылку берём у службы, а отдаём её нашей странице скачивания.
    Тем же путём идёт и скачивание из беседы — поэтому поведение совпадает. */
 export async function downloadOwn(f, hook) {
@@ -132,7 +149,9 @@ export async function downloadOwn(f, hook) {
   /* У вложения ответа адрес уже при нём; у своего файла спрашиваем ссылку по
      его номеру, а если служба не дала — тем же путём, каким её берёт беседа. */
   if (!direct && id) {
-    tell(h, 'Готовим ссылку…', true);
+    /* Если адрес уже выправлен (файл открывали в окне показа), заминки на
+       этот шаг не будет — и пометка о нём только сбивала бы с толку. */
+    if (!knownLink(id)) tell(h, 'Готовим ссылку…', true);
     try { direct = await downloadLink(id); } catch (e) { direct = ''; }
     if (!direct || direct === '#') {
       try {

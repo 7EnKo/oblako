@@ -20,7 +20,7 @@
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import mammoth from 'mammoth/mammoth.browser.js';
   import { humanSize } from '../lib/format.js';
-  import { downloadOwn, startDownload } from '../lib/savefile.js';
+  import { downloadOwn, downloadShown, startDownload } from '../lib/savefile.js';
 
   export let item = null;
   /* Панель можно свернуть и вернуть: свёрнутая остаётся рядом, чтобы
@@ -261,15 +261,16 @@
     note = 'Открываем файл…';
     try {
       if (mode === 'pic' || mode === 'video' || mode === 'audio' || mode === 'pdf') {
-        link = await linkOf();
-        if (!link && mode === 'pic') {
-          /* Картинку служба отдаёт не всегда: тогда показываем ту самую
-             уменьшенную копию, что уже видна в списке файлов. */
-          const th = (item.thumbs && (item.thumbs.url1 || item.thumbs.url2)) || '';
-          if (th) { link = api.toLocal(th); small = true; }
-        }
-        note = link ? (small ? 'Показана уменьшенная копия: сам файл служба пока не отдаёт.' : '')
-          : 'Показать файл не получилось — служба не дала ни адреса, ни копии.';
+        /* Картинку показываем сразу той же небольшой копией, что уже видна в
+           списке файлов: окно её уже держит в памяти, поэтому она появляется
+           мгновенно — так же, как это делается в беседе. Полный снимок
+           подставляем следом, когда он придёт. */
+        const th = mode === 'pic' ? ((item.thumbs && (item.thumbs.url1 || item.thumbs.url2)) || '') : '';
+        if (th) { link = api.toLocal(th); small = true; busy = false; }
+        const full = await linkOf();
+        if (full) { link = full; small = false; note = ''; }
+        else if (small) note = 'Показана уменьшенная копия: сам файл служба пока не отдаёт.';
+        else note = 'Показать файл не получилось — служба не дала ни адреса, ни копии.';
         busy = false;
         return;
       }
@@ -428,10 +429,14 @@
   }
 
   /* Скачивание из боковой панели идёт тем же общим способом, что и в беседе:
-     один готовый файл в загрузки, с именем и расширением, без новой вкладки. */
+     один готовый файл в загрузки, с именем и расширением, без новой вкладки.
+     Если файл уже открыт, байты у окна уже есть — берём их по тому же адресу,
+     по которому шёл показ: скачивание начинается сразу, без похода в облако. */
   async function save() {
     note = '';
-    await downloadOwn(item, { say: (m) => { note = m; } });
+    const say = (m) => { note = m; };
+    if (srcUrl && downloadShown(srcUrl, item, { say })) return;
+    await downloadOwn(item, { say });
   }
 
   /* «Поделиться»: наш сервер выдаёт публичную ссылку, а открывается она уже

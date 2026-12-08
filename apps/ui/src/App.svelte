@@ -482,10 +482,16 @@
       {/if}
 
       {#if viewer}
-        <FileView item={viewer.item} hidden={viewer.hidden}
-                  on:hide={() => (viewer = { item: viewer.item, dir: viewer.dir, hidden: true })}
-                  on:show={() => (viewer = { item: viewer.item, dir: viewer.dir, hidden: false })}
-                  on:close={() => (viewer = null)} />
+        <!-- Окно показа собирается заново на каждый файл: оно всё своё — и имя,
+             и вид файла, и уже загруженное содержимое — читает один раз при
+             открытии. Если оставить прежнее окно, следующий файл в нём уже не
+             откроется. Свёрнутое окно не пересобираем: файл тот же. -->
+        {#key viewer.item}
+          <FileView item={viewer.item} hidden={viewer.hidden}
+                    on:hide={() => (viewer = { item: viewer.item, dir: viewer.dir, hidden: true })}
+                    on:show={() => (viewer = { item: viewer.item, dir: viewer.dir, hidden: false })}
+                    on:close={() => (viewer = null)} />
+        {/key}
       {/if}
     </div>
   </div>

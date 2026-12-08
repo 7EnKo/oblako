@@ -176,13 +176,37 @@ export async function user() {
 }
 
 /* ссылка на скачивание конкретного файла */
+
+/* Адрес файла служба выдаёт свой при каждом запросе, и выпрашивать его заново
+   — это лишняя заминка в целую секунду. Показ файла и его скачивание должны
+   идти по одному и тому же адресу: тогда второй раз в облако не ходим, а уже
+   загруженные байты окно берёт из своей памяти. Держим адрес недолго —
+   подпись в нём живёт ограниченное время. */
+const LINK_KEEP_MS = 4 * 60 * 1000;
+const linkKeep = new Map();
+
+/* Уже выправленный адрес файла — если он свежий, берём его, не спрашивая
+   службу. Пусто — значит, спрашивать придётся. */
+export function knownLink(fsId) {
+  const hit = linkKeep.get(String(fsId || ''));
+  if (hit && (Date.now() - hit.at) < LINK_KEEP_MS && hit.url) return hit.url;
+  return '';
+}
+
 export async function downloadLink(fsId) {
   if (demoToggle) return '#';
+  const key = String(fsId || '');
+  const kept = knownLink(key);
+  if (kept) return kept;
   /* Номер файла служба принимает только строкой внутри списка: с числом
      она отвечает пустым списком, и ссылки на файл не появляется. */
-  const data = await call('/api/filemetas', { dlink: 1, fsids: JSON.stringify([String(fsId)]) });
+  const data = await call('/api/filemetas', { dlink: 1, fsids: JSON.stringify([key]) });
   const first = data && data.info && data.info[0];
-  if (first) return first.dlink || first.dlink_url || (first.dlinks && first.dlinks[0] && first.dlinks[0].dlink) || '';
+  const url = first
+    ? (first.dlink || first.dlink_url || (first.dlinks && first.dlinks[0] && first.dlinks[0].dlink) || '')
+    : '';
+  if (url) linkKeep.set(key, { url: url, at: Date.now() });
+  if (first) return url;
   throw new Error(errText(data));
 }
 
