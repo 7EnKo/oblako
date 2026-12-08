@@ -18,6 +18,10 @@
   let sort = 'time';
   let asc = false;
   let picked = [];
+  /* У некоторых файлов уменьшенной копии на стороне службы нет вовсе (мелкие
+     тексты, часть картинок). Такую плитку показываем значком, а не пустым
+     серым прямоугольником. */
+  let noThumb = {};
 
   async function load() {
     loading = true;
@@ -44,10 +48,14 @@
   function sortItems(list, by, up) {
     const l = list.slice();
     const k = up ? 1 : -1;
-    if (by === 'name') l.sort((a, b) => a.server_filename.localeCompare(b.server_filename) * k);
-    else if (by === 'size') l.sort((a, b) => (a.size - b.size) * k);
-    else l.sort((a, b) => ((a.server_ctime || 0) - (b.server_ctime || 0)) * k);
-    return l;   // папки и файлы идут вперемешку, как привычно в проводнике
+    let cmp;
+    if (by === 'name') cmp = (a, b) => a.server_filename.localeCompare(b.server_filename) * k;
+    else if (by === 'size') cmp = (a, b) => (a.size - b.size) * k;
+    else cmp = (a, b) => ((a.server_ctime || 0) - (b.server_ctime || 0)) * k;
+    /* Папки всегда стоят выше файлов, а внутри каждой из групп — выбранный
+       порядок (по умолчанию по дате). Так список не переставляет папки вниз,
+       когда дата у них старее, чем у файлов. */
+    return l.sort((a, b) => (!!a.isdir === !!b.isdir ? cmp(a, b) : (a.isdir ? -1 : 1)));
   }
 
   function toggle(item) {
@@ -152,8 +160,9 @@
       {@const k = kindOf(item)}
       <div class="tile" class:on={isPicked(item)}>
         <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
-          {#if item.thumbs && item.thumbs.url1 && !item.isdir}
-            <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy" />
+          {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
+            <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy"
+                 on:error={() => (noThumb = { ...noThumb, [item.fs_id]: true })} />
           {:else}
             <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
               {item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 4).toUpperCase() : 'ФАЙЛ')}
@@ -169,7 +178,7 @@
           <span>{humanDate(item.server_ctime).slice(0, 10)}</span>
         </div>
 
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <div class="t-act">
           {#if item.isdir}
             <button class="chip" style="flex:1;justify-content:center" on:click={() => act(item)}>Открыть</button>
           {:else}

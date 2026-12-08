@@ -256,6 +256,13 @@
     } catch (e) { entryNote = 'Запись скачать не удалось.'; }
   }
 
+  /* Уменьшенной копии может не оказаться вовсе (служба отдаёт не всё). Тогда
+     убираем её и просто ждём полный снимок — так на экране не мелькает значок
+     «битой» картинки. */
+  function thumbFail() {
+    if (small) { link = ''; small = false; note = 'Уменьшенной копии нет — готовим сам файл…'; }
+  }
+
   async function load() {
     busy = true;
     note = 'Открываем файл…';
@@ -544,7 +551,7 @@
     {#if busy}
       <div class="pv-note">Открываем файл…</div>
     {:else if mode === 'pic' && link}
-      <img class="pv-media" src={link} alt={name} />
+      <img class="pv-media" src={link} alt={name} on:error={thumbFail} />
       {#if small}<div class="mini" style="margin:8px 0 0">{note}</div>{/if}
     {:else if mode === 'video' && link}
       <video class="pv-media" src={link} controls playsinline></video>
