@@ -110,16 +110,19 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 }
 .tile:hover{border-color:var(--line-2);transform:translateY(-1px)}
 .tile.on{border-color:var(--accent);background:rgba(77,132,255,.13);box-shadow:0 0 0 2px rgba(77,132,255,.45)}
-/* Отметка объекта: в углу превью — флажок. Показывается при наведении, как и
-   кнопки действий; когда что-то отмечено, флажки видны у всех объектов — иначе
-   не понять, что уже отмечено. Флажок нарисован сами, а не тем видом, какой даёт
-   браузер: на тёмном фоне тот выходил белым квадратом и смотрелся криво. */
-.tile .tick{position:absolute;right:8px;top:8px;z-index:4;width:22px;height:22px;border-radius:7px;background:rgba(8,12,20,.68);border:1px solid rgba(255,255,255,.3);display:grid;place-items:center;cursor:pointer;backdrop-filter:blur(20px);opacity:0;transition:opacity .15s}
+/* Отметка объекта: в углу превью — сам флажок, без рамки вокруг него
+   (раньше вокруг флажка был квадрат-подложка, и он смотрелся вложенным и
+   смещённым). Показывается при наведении, как и кнопки действий; когда что-то
+   отмечено, флажки видны у всех объектов — иначе не понять, что уже отмечено.
+   Сам флажок нарисован нами: на тёмном фоне тот вид, какой даёт браузер,
+   выходил белым квадратом. */
+.tile .tick{position:absolute;right:8px;top:8px;z-index:4;display:block;cursor:pointer;opacity:0;transition:opacity .15s}
 .tile:hover .tick,.tile:focus-within .tick,.tile.picked .tick,.files-view.sel .tile .tick{opacity:1}
 @media (hover:none){.tile .tick{opacity:1}}
-.tile .tick input,.row input[type=checkbox]{appearance:none;-webkit-appearance:none;width:15px;height:15px;margin:0;border-radius:5px;border:1.5px solid rgba(255,255,255,.55);background:transparent;cursor:pointer;position:relative;display:block}
+.tile .tick input,.row input[type=checkbox]{appearance:none;-webkit-appearance:none;box-sizing:border-box;width:16px;height:16px;margin:0;border-radius:5px;border:1.5px solid rgba(255,255,255,.6);background:rgba(8,12,20,.62);cursor:pointer;position:relative;display:block}
+.tile .tick input{box-shadow:0 1px 4px rgba(0,0,0,.45);backdrop-filter:blur(20px)}
 .tile .tick input:checked,.row input[type=checkbox]:checked{background:var(--accent);border-color:var(--accent)}
-.tile .tick input:checked::after,.row input[type=checkbox]:checked::after{content:'';position:absolute;left:4px;top:1px;width:4px;height:8px;border:solid #0b1220;border-width:0 2px 2px 0;transform:rotate(45deg)}
+.tile .tick input:checked::after,.row input[type=checkbox]:checked::after{content:'';position:absolute;left:3.5px;top:0.5px;width:4px;height:8px;border:solid #0b1220;border-width:0 2px 2px 0;transform:rotate(45deg)}
 .tile .tick:hover input,.row:hover input[type=checkbox]{border-color:var(--accent)}
 
 /* Полоса настроек списка: кнопки разложены по кучкам, у каждой — своё название.
@@ -898,7 +901,10 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .files-view{position:relative}
 .files-view .bar .act-add{background:var(--accent-soft);border-color:rgba(77,132,255,.35);color:#dce7ff}
 .files-view .bar .act-add:hover{border-color:rgba(77,132,255,.6)}
-.files-view .r-acts{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap}
+.files-view .r-acts{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap;min-height:28px}
+/* Пока идёт отметка, кнопки у самих объектов убираются — но место под них
+   остаётся: иначе строки при первой же отметке становились ниже. */
+.files-view .r-acts.off{visibility:hidden}
 .up-flag{display:flex;align-items:center;gap:10px;background:var(--panel-3);border:1px solid var(--line-2);border-radius:var(--r-sm);padding:9px 12px;font-size:13px;color:var(--text-2);margin-bottom:14px}
 .up-flag .up-txt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52%}
 .up-flag .up-bar{flex:1;min-width:80px;height:6px;border-radius:4px;background:var(--panel-2);overflow:hidden}

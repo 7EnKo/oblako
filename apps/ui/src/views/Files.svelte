@@ -100,29 +100,36 @@
   let bandAdd = false;  /* держали ли Ctrl (Shift) */
   let bandMoved = false;/* тянули ли дальше порога — это была рамка, а не щелчок */
   let bandItem = false; /* начали ли тягу от самого объекта (значок, превью, имя) */
+  let bandScroll = null;/* прокручиваемый предок списка (тело страницы) */
+  let bandDir = 0;      /* куда подматывать список: -1 вверх, 1 вниз, 0 — стоим */
+  let bandSpeed = 0;    /* сколько точек за шаг */
+  let bandFrame = 0;    /* отметка шага подмотки */
   const BAND_MIN = 6;   /* меньше этого — это щелчок, а не рамка */
-  /* Где нажатие означает своё действие и рамку не начинаем: флажок, кнопки
-     действий у объекта, полосы с кнопками, ссылки, окна. Всё остальное место
-     тянется — как в проводнике, где рамку можно тянуть и от самого значка. */
-  const BAND_SKIP = 'a, input, label, .tick, .t-btn, .r-act, .dlg, .dock, .bar, .tools, .crumbs, .up-flag, .put-mask, .rows-head';
+  const BAND_ZONE = 64; /* у самого края списка начинаем подматывать */
+  const BAND_STEP = 16; /* сколько точек за один шаг подмотки */
+  /* Где нажатие означает своё действие и рамку не начинаем: флажок, ссылки,
+     окна и полосы с кнопками. Всё остальное место тянется — как в проводнике,
+     где рамку можно тянуть и от самого значка, и от кнопок на карточке: если
+     тяга выйдет за порог, кнопка не сработает (см. bandEnd), а простой щелчок
+     по ней работает как раньше. */
+  const BAND_SKIP = 'a, input, label, .tick, .dlg, .dock, .bar, .tools, .crumbs, .up-flag, .put-mask, .rows-head';
 
-  function bandStart(e) {
-    if (!viewEl || e.button !== 0 || e.pointerType === 'touch') return;
-    const t = e.target;
-    if (t && t.closest && t.closest(BAND_SKIP)) return;
-    bandAdd = !!(e.ctrlKey || e.metaKey || e.shiftKey);
-    bandBase = picked.slice();
-    bandMoved = false;
-    bandItem = !!(t && t.closest && t.closest('.tile, .row'));
-    band = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
-    /* Тяга не должна заодно выделять текст на странице. */
-    if (document.body && document.body.style) document.body.style.userSelect = 'none';
+  /* Ближайший предок, который прокручивается: список тянется за курсором,
+     когда тот уходит за верхний или нижний край видимой части. */
+  function bandScrollBox() {
+    let n = viewEl;
+    while (n && n !== document.body) {
+      const st = getComputedStyle(n);
+      if (/(auto|scroll)/.test(st.overflowY) && n.scrollHeight > n.clientHeight + 1) return n;
+      n = n.parentElement;
+    }
+    return null;
   }
-  function bandMove(e) {
+
+  /* Что попало в рамку — то и отмечено. Пересчитываем и при подмотке: объекты
+     при ней уезжают, а рамка остаётся там, где её оставил курсор. */
+  function bandHits() {
     if (!band) return;
-    band = { x0: band.x0, y0: band.y0, x1: e.clientX, y1: e.clientY };
-    if (Math.abs(band.x1 - band.x0) + Math.abs(band.y1 - band.y0) < BAND_MIN) return;
-    bandMoved = true;
     const l = Math.min(band.x0, band.x1);
     const t = Math.min(band.y0, band.y1);
     const r = Math.max(band.x0, band.x1);
@@ -139,10 +146,61 @@
     const ids = items.filter((i) => hit.indexOf(String(i.fs_id)) !== -1).map((i) => i.fs_id);
     picked = bandAdd ? bandBase.concat(ids.filter((x) => bandBase.indexOf(x) === -1)) : ids;
   }
+
+  function bandRoll() {
+    bandFrame = 0;
+    if (!band || !bandScroll || !bandDir) return;
+    const was = bandScroll.scrollTop;
+    bandScroll.scrollTop = was + bandDir * bandSpeed;
+    if (bandScroll.scrollTop === was) { bandDir = 0; return; }
+    bandHits();
+    bandFrame = requestAnimationFrame(bandRoll);
+  }
+  function bandRollTo(y) {
+    bandScroll = bandScroll || bandScrollBox();
+    if (!bandScroll) return;
+    const q = bandScroll.getBoundingClientRect();
+    let dir = 0;
+    let depth = 0;
+    if (y < q.top + BAND_ZONE) { dir = -1; depth = (q.top + BAND_ZONE - y) / BAND_ZONE; }
+    else if (y > q.bottom - BAND_ZONE) { dir = 1; depth = (y - (q.bottom - BAND_ZONE)) / BAND_ZONE; }
+    if (!dir) { bandDir = 0; return; }
+    bandDir = dir;
+    bandSpeed = 2 + Math.min(1, Math.max(0, depth)) * BAND_STEP;
+    if (!bandFrame) bandFrame = requestAnimationFrame(bandRoll);
+  }
+  function bandRollStop() {
+    bandDir = 0;
+    if (bandFrame) { cancelAnimationFrame(bandFrame); bandFrame = 0; }
+  }
+
+  function bandStart(e) {
+    if (!viewEl || e.button !== 0 || e.pointerType === 'touch') return;
+    const t = e.target;
+    if (t && t.closest && t.closest(BAND_SKIP)) return;
+    bandAdd = !!(e.ctrlKey || e.metaKey || e.shiftKey);
+    bandBase = picked.slice();
+    bandMoved = false;
+    bandItem = !!(t && t.closest && t.closest('.tile, .row'));
+    bandScroll = null;
+    band = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
+    /* Тяга не должна заодно выделять текст на странице. */
+    if (document.body && document.body.style) document.body.style.userSelect = 'none';
+  }
+  function bandMove(e) {
+    if (!band) return;
+    band = { x0: band.x0, y0: band.y0, x1: e.clientX, y1: e.clientY };
+    if (Math.abs(band.x1 - band.x0) + Math.abs(band.y1 - band.y0) < BAND_MIN) return;
+    bandMoved = true;
+    bandHits();
+    bandRollTo(e.clientY);
+  }
   function bandEnd() {
     if (!band) return;
     const moved = bandMoved;
     const fromItem = bandItem;
+    bandRollStop();
+    bandScroll = null;
     band = null;
     bandMoved = false;
     bandItem = false;
@@ -317,6 +375,7 @@
       window.removeEventListener('pointermove', bandMove);
       window.removeEventListener('pointerup', bandEnd);
       window.removeEventListener('keydown', bandKey);
+      bandRollStop();
     };
   });
 
@@ -744,23 +803,21 @@
           </button>
           <span class="r-size">{item.isdir ? 'папка' : sizeOf(item)}</span>
           <span class="r-date">{trash ? leftText(item) : humanDate(item.server_ctime).slice(0, 16)}</span>
-          {#if !selection}
-            <div class="r-acts">
-              {#if trash}
-                <button class="r-act chip" on:click={() => doRestore([item])} title="Вернуть из корзины на прежнее место">↩</button>
-                <button class="r-act chip del" on:click={() => openGone([item], false)} title="Убрать из корзины окончательно — вернуть будет нельзя">🗑</button>
-              {:else}
-                <button class="r-act chip" on:click={() => renameOne(item)} title="Переименовать">✎</button>
-                <button class="r-act chip" on:click={() => openPick('copy', [item])} title="Скопировать в другую папку">⧉</button>
-                <button class="r-act chip" on:click={() => openPick('move', [item])} title="Переместить в другую папку">⇄</button>
-                <button class="r-act chip del" on:click={() => openDelete([item])} title="Удалить — объект уедет в корзину">🗑</button>
-                {#if !item.isdir}
-                  <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
-                  <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
-                {/if}
+          <div class="r-acts" class:off={selection}>
+            {#if trash}
+              <button class="r-act chip" on:click={() => doRestore([item])} title="Вернуть из корзины на прежнее место">↩</button>
+              <button class="r-act chip del" on:click={() => openGone([item], false)} title="Убрать из корзины окончательно — вернуть будет нельзя">🗑</button>
+            {:else}
+              <button class="r-act chip" on:click={() => renameOne(item)} title="Переименовать">✎</button>
+              <button class="r-act chip" on:click={() => openPick('copy', [item])} title="Скопировать в другую папку">⧉</button>
+              <button class="r-act chip" on:click={() => openPick('move', [item])} title="Переместить в другую папку">⇄</button>
+              <button class="r-act chip del" on:click={() => openDelete([item])} title="Удалить — объект уедет в корзину">🗑</button>
+              {#if !item.isdir}
+                <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
+                <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
               {/if}
-            </div>
-          {/if}
+            {/if}
+          </div>
         </div>
       {/each}
     </div>
