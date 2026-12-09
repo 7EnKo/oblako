@@ -92,16 +92,15 @@
   }
   /* ---------- выделение рамкой ----------
      Тянем по пустому месту — рамка тянется за курсором, а объекты под ней
-     отмечаются на ходу. Так же, как в проводнике: без зажатой лавиши рамка
-     заменяет отметки, с Ctrl (или Shift) — добавляет к уже отмеченным.
+     отмечаются на ходу. Рамка всегда ДОБАВЛЯЕТ к уже отмеченному, как и
+     просил владелец: соседние отметки она не снимает, поэтому набирать можно
+     с пропусками. Снять отметку можно флажком или кнопкой «Снять выбор».
      Рамку считаем по видимой части объектов и рисуем поверх окна. */
   let band = null;      /* рамка, как её рисовать в окне (подрезана по видимой части) */
   let bandC = null;     /* та же рамка в точках содержимого списка — по ним считаем попадания */
   let bandPtr = null;   /* где стоит курсор (координаты окна) */
   let bandBase = [];    /* отметки, к которым добавляем */
-  let bandAdd = false;  /* держали ли Ctrl (Shift) */
   let bandMoved = false;/* тянули ли дальше порога — это была рамка, а не щелчок */
-  let bandItem = false; /* начали ли тягу от самого объекта (значок, превью, имя) */
   let bandScroll = null;/* прокручиваемый предок списка (тело страницы) */
   let bandDir = 0;      /* куда подматывать список: -1 вверх, 1 вниз, 0 — стоим */
   let bandSpeed = 0;    /* сколько точек за шаг */
@@ -177,8 +176,10 @@
         if (id) hit.push(id);
       }
     }
+    /* Рамка только добавляет: уезжающее за край остаётся отмеченным, а прежние
+       отметки — на месте. */
     const ids = items.filter((i) => hit.indexOf(String(i.fs_id)) !== -1).map((i) => i.fs_id);
-    picked = bandAdd ? bandBase.concat(ids.filter((x) => bandBase.indexOf(x) === -1)) : ids;
+    picked = bandBase.concat(ids.filter((x) => bandBase.indexOf(x) === -1));
   }
 
   function bandRoll() {
@@ -219,10 +220,8 @@
     if (!viewEl || e.button !== 0 || e.pointerType === 'touch') return;
     const t = e.target;
     if (t && t.closest && t.closest(BAND_SKIP)) return;
-    bandAdd = !!(e.ctrlKey || e.metaKey || e.shiftKey);
-    bandBase = picked.slice();
     bandMoved = false;
-    bandItem = !!(t && t.closest && t.closest('.tile, .row'));
+    bandBase = picked.slice();
     bandScroll = bandScrollBox();
     bandPtr = { x: e.clientX, y: e.clientY };
     const c = bandToContent(e.clientX, e.clientY);
@@ -246,14 +245,12 @@
   function bandEnd() {
     if (!bandC) return;
     const moved = bandMoved;
-    const fromItem = bandItem;
     bandRollStop();
     bandScroll = null;
     band = null;
     bandC = null;
     bandPtr = null;
     bandMoved = false;
-    bandItem = false;
     if (document.body && document.body.style) document.body.style.userSelect = '';
     if (moved) {
       /* Рамка уже отметила объекты. Гасим одиночный щелчок, который браузер
@@ -265,9 +262,6 @@
       };
       window.addEventListener('click', stop, true);
       setTimeout(() => window.removeEventListener('click', stop, true), 500);
-    } else if (!fromItem && !bandAdd && picked.length) {
-      /* Щелчок по пустому месту без протяжки — снимаем отметки. */
-      picked = [];
     }
   }
   function bandKey(e) {
