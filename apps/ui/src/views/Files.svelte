@@ -90,6 +90,81 @@
     if (allPicked) picked = picked.filter((id) => shownIds.indexOf(id) === -1);
     else picked = picked.concat(shownIds.filter((id) => picked.indexOf(id) === -1));
   }
+  /* ---------- выделение рамкой ----------
+     Тянем по пустому месту — рамка тянется за курсором, а объекты под ней
+     отмечаются на ходу. Так же, как в проводнике: без зажатой лавиши рамка
+     заменяет отметки, с Ctrl (или Shift) — добавляет к уже отмеченным.
+     Рамку считаем по видимой части объектов и рисуем поверх окна. */
+  let band = null;      /* { x0, y0, x1, y1 } — координаты окна */
+  let bandBase = [];    /* отметки, к которым добавляем */
+  let bandAdd = false;  /* держали ли Ctrl (Shift) */
+  let bandMoved = false;/* тянули ли дальше порога — это была рамка, а не щелчок */
+  let bandItem = false; /* начали ли тягу от самого объекта (значок, превью, имя) */
+  const BAND_MIN = 6;   /* меньше этого — это щелчок, а не рамка */
+  /* Где нажатие означает своё действие и рамку не начинаем: флажок, кнопки
+     действий у объекта, полосы с кнопками, ссылки, окна. Всё остальное место
+     тянется — как в проводнике, где рамку можно тянуть и от самого значка. */
+  const BAND_SKIP = 'a, input, label, .tick, .t-btn, .r-act, .dlg, .dock, .bar, .tools, .crumbs, .up-flag, .put-mask, .rows-head';
+
+  function bandStart(e) {
+    if (!viewEl || e.button !== 0 || e.pointerType === 'touch') return;
+    const t = e.target;
+    if (t && t.closest && t.closest(BAND_SKIP)) return;
+    bandAdd = !!(e.ctrlKey || e.metaKey || e.shiftKey);
+    bandBase = picked.slice();
+    bandMoved = false;
+    bandItem = !!(t && t.closest && t.closest('.tile, .row'));
+    band = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
+    /* Тяга не должна заодно выделять текст на странице. */
+    if (document.body && document.body.style) document.body.style.userSelect = 'none';
+  }
+  function bandMove(e) {
+    if (!band) return;
+    band = { x0: band.x0, y0: band.y0, x1: e.clientX, y1: e.clientY };
+    if (Math.abs(band.x1 - band.x0) + Math.abs(band.y1 - band.y0) < BAND_MIN) return;
+    bandMoved = true;
+    const l = Math.min(band.x0, band.x1);
+    const t = Math.min(band.y0, band.y1);
+    const r = Math.max(band.x0, band.x1);
+    const b = Math.max(band.y0, band.y1);
+    const nodes = viewEl.querySelectorAll('.tile, .row');
+    const hit = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const q = nodes[i].getBoundingClientRect();
+      if (q.right >= l && q.left <= r && q.bottom >= t && q.top <= b) {
+        const id = String(nodes[i].getAttribute('data-id') || '');
+        if (id) hit.push(id);
+      }
+    }
+    const ids = items.filter((i) => hit.indexOf(String(i.fs_id)) !== -1).map((i) => i.fs_id);
+    picked = bandAdd ? bandBase.concat(ids.filter((x) => bandBase.indexOf(x) === -1)) : ids;
+  }
+  function bandEnd() {
+    if (!band) return;
+    const moved = bandMoved;
+    const fromItem = bandItem;
+    band = null;
+    bandMoved = false;
+    bandItem = false;
+    if (document.body && document.body.style) document.body.style.userSelect = '';
+    if (moved) {
+      /* Рамка уже отметила объекты. Гасим одиночный щелчок, который браузер
+         шлёт после отпускания: иначе открылся бы файл под курсором. */
+      const stop = (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        window.removeEventListener('click', stop, true);
+      };
+      window.addEventListener('click', stop, true);
+      setTimeout(() => window.removeEventListener('click', stop, true), 500);
+    } else if (!fromItem && !bandAdd && picked.length) {
+      /* Щелчок по пустому месту без протяжки — снимаем отметки. */
+      picked = [];
+    }
+  }
+  function bandKey(e) {
+    if (band && e.key === 'Escape') bandEnd();
+  }
 
   function act(item) {
     if (trash) { notice = 'Из корзины объект не открыть: сначала верните его — и он снова появится на прежнем месте.'; return; }
@@ -232,7 +307,17 @@
 
   onMount(() => {
     window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
+    /* Тянуть рамку и отпускать кнопку мыши удобнее ловить на всём окне: курсор
+       легко уходит за пределы списка. */
+    window.addEventListener('pointermove', bandMove);
+    window.addEventListener('pointerup', bandEnd);
+    window.addEventListener('keydown', bandKey);
+    return () => {
+      window.removeEventListener('paste', onPaste);
+      window.removeEventListener('pointermove', bandMove);
+      window.removeEventListener('pointerup', bandEnd);
+      window.removeEventListener('keydown', bandKey);
+    };
   });
 
   /* ==================== папка, имя, копия, перемещение ==================== */
@@ -469,13 +554,20 @@
   }
 </script>
 
-<div class="files-view" bind:this={viewEl} tabindex="-1"
+<div class="files-view" class:sel={selection} bind:this={viewEl} tabindex="-1"
+     on:pointerdown={bandStart}
+     on:dragstart|preventDefault
      on:dragenter|preventDefault={dragIn}
      on:dragover|preventDefault={dragOver}
      on:dragleave|preventDefault={dragOut}
      on:drop|preventDefault={dragDrop}>
 
   <input class="hidden-file" type="file" multiple bind:this={fileEl} on:change={onPick} aria-hidden="true" tabindex="-1" />
+
+  <!-- Рамка выделения: тянется за курсором поверх списка. -->
+  {#if band && (Math.abs(band.x1 - band.x0) > 5 || Math.abs(band.y1 - band.y0) > 5)}
+    <div class="band" style={'left:' + Math.min(band.x0, band.x1) + 'px;top:' + Math.min(band.y0, band.y1) + 'px;width:' + Math.abs(band.x1 - band.x0) + 'px;height:' + Math.abs(band.y1 - band.y0) + 'px'}></div>
+  {/if}
 
   {#if !trash && !favorites && crumbs.length > 1}
     <nav class="crumbs">
@@ -493,36 +585,53 @@
   <div class="bar">
     <h1>{title}</h1>
     <span class="chip">{folders} {plural(folders, 'папка', 'папки', 'папок')} · {filesN} {plural(filesN, 'файл', 'файла', 'файлов')}</span>
-    {#if !error}
-      {#if !trash}
-        <button class="chip act-add" on:click={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
-        {#if !favorites}
-          <button class="chip act-add" on:click={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
-        {/if}
-      {/if}
-      {#if items.length}
-        <button class="chip" on:click={toggleAll}
-                title={allPicked ? 'Снять все отметки на этой странице' : 'Отметить все объекты на этой странице'}>{allPicked ? 'Снять все отметки' : 'Выбрать все'}</button>
-      {/if}
-      {#if trash && items.length}
-        <button class="chip" on:click={() => openGone(items, true)}
-                title="Убрать из корзины все объекты окончательно — вернуть их после этого будет нельзя">Очистить корзину</button>
-      {/if}
-      <button class="chip" class:on={sort === 'time'} on:click={() => setSort('time')}>по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
-      <button class="chip" class:on={sort === 'name'} on:click={() => setSort('name')}>по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
-      <button class="chip" class:on={sort === 'size'} on:click={() => setSort('size')}>по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
-      <button class="chip" class:on={view === 'tiles'} on:click={() => (view = 'tiles')}>плитки</button>
-      <button class="chip" class:on={view === 'list'} on:click={() => (view = 'list')}>список</button>
-      {#if view === 'tiles'}
-        <button class="chip" class:on={tileSize === 's'} on:click={() => setTile('s')}
-                title="Больше карточек в ряду — каждая мельче">мелкие</button>
-        <button class="chip" class:on={tileSize === 'm'} on:click={() => setTile('m')}
-                title="Обычный размер карточек">обычные</button>
-        <button class="chip" class:on={tileSize === 'l'} on:click={() => setTile('l')}
-                title="Меньше карточек в ряду — каждая крупнее">крупные</button>
+    {#if !error && !trash}
+      <button class="chip act-add" on:click={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
+      {#if !favorites}
+        <button class="chip act-add" on:click={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
       {/if}
     {/if}
   </div>
+
+  {#if !error}
+    <div class="tools">
+      <div class="tools-l">
+        <span class="lbl">Порядок</span>
+        <div class="seg">
+          <button class:on={sort === 'time'} on:click={() => setSort('time')} title="Сначала новые; щёлкните ещё раз — перевернётся">по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
+          <button class:on={sort === 'name'} on:click={() => setSort('name')} title="По названию; щёлкните ещё раз — перевернётся">по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
+          <button class:on={sort === 'size'} on:click={() => setSort('size')} title="По размеру; щёлкните ещё раз — перевернётся">по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
+        </div>
+        <span class="lbl">Вид</span>
+        <div class="seg">
+          <button class:on={view === 'tiles'} on:click={() => (view = 'tiles')} title="Карточками, с превью">плитки</button>
+          <button class:on={view === 'list'} on:click={() => (view = 'list')} title="Списком, в одну строку на объект">список</button>
+        </div>
+        {#if view === 'tiles'}
+          <span class="lbl">Размер</span>
+          <div class="seg">
+            <button class:on={tileSize === 's'} on:click={() => setTile('s')} title="Больше карточек в ряду — каждая мельче">мелкие</button>
+            <button class:on={tileSize === 'm'} on:click={() => setTile('m')} title="Обычный размер карточек">обычные</button>
+            <button class:on={tileSize === 'l'} on:click={() => setTile('l')} title="Меньше карточек в ряду — каждая крупнее">крупные</button>
+          </div>
+        {/if}
+      </div>
+      <div class="tools-r">
+        {#if items.length}
+          <div class="seg">
+            <button class:on={allPicked} on:click={toggleAll}
+                    title={allPicked ? 'Снять все отметки на этой странице' : 'Отметить все объекты на этой странице'}>{allPicked ? 'Снять отметки' : 'Выбрать все'}</button>
+          </div>
+        {/if}
+        {#if trash && items.length}
+          <div class="seg">
+            <button class="danger" on:click={() => openGone(items, true)}
+                    title="Убрать из корзины все объекты окончательно — вернуть их после этого будет нельзя">Очистить корзину</button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
 
   {#if upBusy}
     <div class="up-flag">
@@ -565,7 +674,7 @@
     <div class="grid" style="{tileVars}">
       {#each shown as item (item.fs_id)}
         {@const k = kindOf(item)}
-        <div class={'tile' + (pickedSet.has(item.fs_id) ? ' on picked' : '')}>
+        <div class={'tile' + (pickedSet.has(item.fs_id) ? ' on picked' : '')} data-id={item.fs_id}>
           <div class="t-top">
             <label class="tick" title={pickedSet.has(item.fs_id) ? 'Отметка стоит — снять' : 'Отметить для общего действия'}>
               <input type="checkbox" checked={pickedSet.has(item.fs_id)} on:change={() => toggle(item)}
@@ -573,7 +682,7 @@
             </label>
             <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
             {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
-              <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy"
+              <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy" draggable="false"
                    on:error={() => (noThumb = { ...noThumb, [item.fs_id]: true })} />
             {:else}
               <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
@@ -627,7 +736,7 @@
       </div>
       {#each shown as item (item.fs_id)}
         {@const k = kindOf(item)}
-        <div class={'row' + (pickedSet.has(item.fs_id) ? ' on picked' : '')}>
+        <div class={'row' + (pickedSet.has(item.fs_id) ? ' on picked' : '')} data-id={item.fs_id}>
           <input type="checkbox" checked={pickedSet.has(item.fs_id)} on:change={() => toggle(item)} aria-label="Выбрать" />
           <button class="r-name" on:click={() => act(item)} title={item.server_filename}>
             <span class="ico-box {k.cls}">{item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 3).toUpperCase() : 'Ф')}</span>
