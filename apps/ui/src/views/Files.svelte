@@ -7,6 +7,7 @@
   export let dir = '/';
   export let demo = false;
   export let favorites = false;
+  export let trash = false;
 
   const dispatch = createEventDispatcher();
 
@@ -39,7 +40,7 @@
     notice = '';
     picked = [];
     try {
-      items = favorites ? await api.favorites() : await api.list(dir);
+      items = trash ? await api.recycleList() : (favorites ? await api.favorites() : await api.list(dir));
     } catch (e) {
       error = e && e.message ? e.message : 'Не удалось получить список';
       items = [];
@@ -47,11 +48,11 @@
     loading = false;
   }
 
-  $: if (dir || favorites) load();
+  $: if (dir || favorites || trash) load();
 
   $: shown = sortItems(items, sort, asc);
   $: crumbs = chain(dir);
-  $: title = favorites ? 'Избранное' : (crumbs[crumbs.length - 1].name === 'Мои файлы' ? 'Мои файлы' : crumbs[crumbs.length - 1].name);
+  $: title = trash ? 'Корзина' : (favorites ? 'Избранное' : (crumbs[crumbs.length - 1].name === 'Мои файлы' ? 'Мои файлы' : crumbs[crumbs.length - 1].name));
   $: folders = items.filter((i) => i.isdir).length;
   $: filesN = items.length - folders;
 
@@ -79,8 +80,19 @@
      набору из разметки видно сборщику, а вызов помощника — нет, поэтому
      подсветка без этой переменной не обновлялась до перерисовки списка. */
   $: pickedSet = new Set(picked);
+  /* Пока отметок нет, у каждого объекта видны кнопки действий. Как только
+     отметка появилась, кнопки у объектов убираем: работа идёт сразу с набором,
+     а для отметки на каждом объекте остаётся обычный флажок. */
+  $: selection = picked.length > 0;
+  $: shownIds = shown.map((i) => i.fs_id);
+  $: allPicked = shownIds.length > 0 && shownIds.every((id) => picked.indexOf(id) !== -1);
+  function toggleAll() {
+    if (allPicked) picked = picked.filter((id) => shownIds.indexOf(id) === -1);
+    else picked = picked.concat(shownIds.filter((id) => picked.indexOf(id) === -1));
+  }
 
   function act(item) {
+    if (trash) { notice = 'Из корзины объект не открыть: сначала верните его — и он снова появится на прежнем месте.'; return; }
     if (item.isdir) dispatch('navigate', dir + (dir.endsWith('/') ? '' : '/') + item.server_filename);
     else dispatch('open', { item, dir });
   }
@@ -366,6 +378,54 @@
   function pickPicked(mode) { openPick(mode, pickedItems()); }
   function renameOne(item) { openRename(item); }
 
+  /* ---------- дела корзины ----------
+     Удалённый объект лежит в корзине десять дней: всё это время его можно
+     вернуть на прежнее место. Окончательная уборка необратима, поэтому
+     всегда спрашиваем подтверждение. */
+  function leftText(item) {
+    const d = Number(item.leftTime);
+    if (!d || d < 0) return 'срок хранения на исходе';
+    return 'осталось ' + d + ' ' + plural(d, 'день', 'дня', 'дней');
+  }
+  async function doRestore(list) {
+    const its = (list || []).filter((i) => i && i.fs_id);
+    if (!its.length) return;
+    if (demo) { notice = 'В предпросмотре возврат из корзины отключён — здесь только вид интерфейса.'; return; }
+    notice = '';
+    try {
+      const n = await api.recycleRestore(its.map((i) => i.fs_id));
+      picked = [];
+      await load();
+      notice = 'Вернули на прежние места: ' + n + ' ' + plural(n, 'объект', 'объекта', 'объектов') + '.';
+    } catch (e) {
+      notice = (e && e.message) || 'Вернуть из корзины не вышло.';
+    }
+  }
+  let gone = null;   /* { items: [], all: false, busy: false, err: '' } — уборка навсегда */
+  function openGone(list, all) {
+    if (demo) { notice = 'В предпросмотре уборка корзины отключена — здесь только вид интерфейса.'; return; }
+    const its = (list || []).filter((i) => i && i.fs_id);
+    if (!its.length) return;
+    notice = '';
+    gone = { items: its, all: !!all, busy: false, err: '' };
+  }
+  function closeGone() { gone = null; }
+  async function doGone() {
+    const g = gone;
+    if (!g || g.busy) return;
+    g.busy = true; g.err = ''; gone = gone;
+    try {
+      const n = await api.recycleDrop(g.items.map((i) => i.fs_id));
+      picked = [];
+      gone = null;
+      await load();
+      notice = 'Убрано навсегда: ' + n + ' ' + plural(n, 'объект', 'объекта', 'объектов') + '.';
+    } catch (e) {
+      g.err = (e && e.message) || 'Убрать из корзины не вышло.';
+      g.busy = false; gone = gone;
+    }
+  }
+
   /* Удаление: у одиночного объекта — со строки или плитки, у нескольких — из
      нижней панели. Сперва спрашиваем подтверждение: объекты уезжают в
      корзину, откуда их ещё можно вернуть. */
@@ -417,7 +477,7 @@
 
   <input class="hidden-file" type="file" multiple bind:this={fileEl} on:change={onPick} aria-hidden="true" tabindex="-1" />
 
-  {#if !favorites && crumbs.length > 1}
+  {#if !trash && !favorites && crumbs.length > 1}
     <nav class="crumbs">
       {#each crumbs as c, i}
         {#if i > 0}<span class="sep">›</span>{/if}
@@ -434,9 +494,19 @@
     <h1>{title}</h1>
     <span class="chip">{folders} {plural(folders, 'папка', 'папки', 'папок')} · {filesN} {plural(filesN, 'файл', 'файла', 'файлов')}</span>
     {#if !error}
-      <button class="chip act-add" on:click={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
-      {#if !favorites}
-        <button class="chip act-add" on:click={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
+      {#if !trash}
+        <button class="chip act-add" on:click={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
+        {#if !favorites}
+          <button class="chip act-add" on:click={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
+        {/if}
+      {/if}
+      {#if items.length}
+        <button class="chip" on:click={toggleAll}
+                title={allPicked ? 'Снять все отметки на этой странице' : 'Отметить все объекты на этой странице'}>{allPicked ? 'Снять все отметки' : 'Выбрать все'}</button>
+      {/if}
+      {#if trash && items.length}
+        <button class="chip" on:click={() => openGone(items, true)}
+                title="Убрать из корзины все объекты окончательно — вернуть их после этого будет нельзя">Очистить корзину</button>
       {/if}
       <button class="chip" class:on={sort === 'time'} on:click={() => setSort('time')}>по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
       <button class="chip" class:on={sort === 'name'} on:click={() => setSort('name')}>по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
@@ -480,17 +550,27 @@
       {/each}
     </div>
   {:else if items.length === 0 && !error}
-    <div class="note">
-      <h3>Здесь пока пусто</h3>
-      <p>В этой папке нет файлов. Загрузите их кнопкой «Загрузить», перетащите в окно или вставьте из буфера обмена — либо загляните в другую папку.</p>
-    </div>
+    {#if trash}
+      <div class="note">
+        <h3>Корзина пуста</h3>
+        <p>Здесь появляются удалённые объекты. Они лежат в корзине десять дней — всё это время их можно вернуть на прежнее место.</p>
+      </div>
+    {:else}
+      <div class="note">
+        <h3>Здесь пока пусто</h3>
+        <p>В этой папке нет файлов. Загрузите их кнопкой «Загрузить», перетащите в окно или вставьте из буфера обмена — либо загляните в другую папку.</p>
+      </div>
+    {/if}
   {:else if view === 'tiles'}
     <div class="grid" style="{tileVars}">
       {#each shown as item (item.fs_id)}
         {@const k = kindOf(item)}
         <div class={'tile' + (pickedSet.has(item.fs_id) ? ' on picked' : '')}>
           <div class="t-top">
-            {#if pickedSet.has(item.fs_id)}<span class="pick-mark" title="Отмечено">✓</span>{/if}
+            <label class="tick" title={pickedSet.has(item.fs_id) ? 'Отметка стоит — снять' : 'Отметить для общего действия'}>
+              <input type="checkbox" checked={pickedSet.has(item.fs_id)} on:change={() => toggle(item)}
+                     aria-label={'Отметить ' + item.server_filename} />
+            </label>
             <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
             {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
               <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy"
@@ -504,27 +584,34 @@
             </button>
 
             <!-- Кнопки лежат на самом превью и появляются при наведении — как в
-                 беседе: только знак, без подписи, полупрозрачный фон. -->
-            <div class="t-act">
-              <button class="t-btn" title="Открыть" on:click={() => act(item)}>↗</button>
-              <button class="t-btn" title="Переименовать" on:click={() => renameOne(item)}>✎</button>
-              <button class="t-btn" title="Скопировать в другую папку" on:click={() => openPick('copy', [item])}>⧉</button>
-              <button class="t-btn" title="Переместить в другую папку" on:click={() => openPick('move', [item])}>⇄</button>
-              <button class="t-btn danger" title="Удалить — объект уедет в корзину" on:click={() => openDelete([item])}>🗑</button>
-              {#if !item.isdir}
-                <button class="t-btn" title="Скачать" on:click={() => download(item)}>↓</button>
-                <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
-              {/if}
-              <button class="t-btn" class:on={pickedSet.has(item.fs_id)} title={pickedSet.has(item.fs_id) ? 'Отметка выбрана — снять отметку' : 'Отметить для общего действия'}
-                      on:click={() => toggle(item)}>{pickedSet.has(item.fs_id) ? '✓' : '＋'}</button>
-            </div>
+                 беседе: только знак, без подписи, полупрозрачный фон. Пока идёт
+                 отметка объектов, они убраны: работа идёт сразу с набором, а
+                 отметка ставится флажком в углу. -->
+            {#if !selection}
+              <div class="t-act">
+                {#if trash}
+                  <button class="t-btn" title="Вернуть из корзины на прежнее место" on:click={() => doRestore([item])}>↩</button>
+                  <button class="t-btn danger" title="Убрать из корзины окончательно — вернуть будет нельзя" on:click={() => openGone([item], false)}>🗑</button>
+                {:else}
+                  <button class="t-btn" title="Открыть" on:click={() => act(item)}>↗</button>
+                  <button class="t-btn" title="Переименовать" on:click={() => renameOne(item)}>✎</button>
+                  <button class="t-btn" title="Скопировать в другую папку" on:click={() => openPick('copy', [item])}>⧉</button>
+                  <button class="t-btn" title="Переместить в другую папку" on:click={() => openPick('move', [item])}>⇄</button>
+                  <button class="t-btn danger" title="Удалить — объект уедет в корзину" on:click={() => openDelete([item])}>🗑</button>
+                  {#if !item.isdir}
+                    <button class="t-btn" title="Скачать" on:click={() => download(item)}>↓</button>
+                    <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
+                  {/if}
+                {/if}
+              </div>
+            {/if}
           </div>
 
           <div class="f-name">{item.server_filename}</div>
 
           <div class="f-meta">
             <span>{item.isdir ? 'папка' : sizeOf(item)}</span>
-            <span>{humanDate(item.server_ctime).slice(0, 10)}</span>
+            <span>{trash ? leftText(item) : humanDate(item.server_ctime).slice(0, 10)}</span>
           </div>
         </div>
       {/each}
@@ -535,7 +622,7 @@
         <span></span>
         <span>Имя</span>
         <span>Размер</span>
-        <span class="h-date">Изменён</span>
+        <span class="h-date">{trash ? 'Осталось' : 'Изменён'}</span>
         <span></span>
       </div>
       {#each shown as item (item.fs_id)}
@@ -547,17 +634,24 @@
             <span>{item.server_filename}</span>
           </button>
           <span class="r-size">{item.isdir ? 'папка' : sizeOf(item)}</span>
-          <span class="r-date">{humanDate(item.server_ctime).slice(0, 16)}</span>
-          <div class="r-acts">
-            <button class="r-act chip" on:click={() => renameOne(item)} title="Переименовать">✎</button>
-            <button class="r-act chip" on:click={() => openPick('copy', [item])} title="Скопировать в другую папку">⧉</button>
-            <button class="r-act chip" on:click={() => openPick('move', [item])} title="Переместить в другую папку">⇄</button>
-            <button class="r-act chip del" on:click={() => openDelete([item])} title="Удалить — объект уедет в корзину">🗑</button>
-            {#if !item.isdir}
-              <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
-              <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
-            {/if}
-          </div>
+          <span class="r-date">{trash ? leftText(item) : humanDate(item.server_ctime).slice(0, 16)}</span>
+          {#if !selection}
+            <div class="r-acts">
+              {#if trash}
+                <button class="r-act chip" on:click={() => doRestore([item])} title="Вернуть из корзины на прежнее место">↩</button>
+                <button class="r-act chip del" on:click={() => openGone([item], false)} title="Убрать из корзины окончательно — вернуть будет нельзя">🗑</button>
+              {:else}
+                <button class="r-act chip" on:click={() => renameOne(item)} title="Переименовать">✎</button>
+                <button class="r-act chip" on:click={() => openPick('copy', [item])} title="Скопировать в другую папку">⧉</button>
+                <button class="r-act chip" on:click={() => openPick('move', [item])} title="Переместить в другую папку">⇄</button>
+                <button class="r-act chip del" on:click={() => openDelete([item])} title="Удалить — объект уедет в корзину">🗑</button>
+                {#if !item.isdir}
+                  <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
+                  <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
+                {/if}
+              {/if}
+            </div>
+          {/if}
         </div>
       {/each}
     </div>
@@ -566,10 +660,15 @@
   {#if picked.length > 0}
     <div class="dock">
       <span class="count">Выбрано: {picked.length}</span>
-      <button class="btn primary" on:click={downloadPicked}>Скачать</button>
-      <button class="btn" on:click={() => pickPicked('copy')}>Копировать в…</button>
-      <button class="btn" on:click={() => pickPicked('move')}>Переместить в…</button>
-      <button class="btn danger" on:click={() => openDelete(pickedItems())}>Удалить</button>
+      {#if trash}
+        <button class="btn primary" on:click={() => doRestore(pickedItems())}>Вернуть на место</button>
+        <button class="btn danger" on:click={() => openGone(pickedItems(), false)}>Убрать навсегда</button>
+      {:else}
+        <button class="btn primary" on:click={downloadPicked}>Скачать</button>
+        <button class="btn" on:click={() => pickPicked('copy')}>Копировать в…</button>
+        <button class="btn" on:click={() => pickPicked('move')}>Переместить в…</button>
+        <button class="btn danger" on:click={() => openDelete(pickedItems())}>Удалить</button>
+      {/if}
       <button class="btn" on:click={() => (picked = [])}>Снять выбор</button>
     </div>
   {/if}
@@ -643,12 +742,37 @@
             Переместить в корзину {del.items.length} {plural(del.items.length, 'объект', 'объекта', 'объектов')}?
           {/if}
         </div>
-        <div class="dlg-h">Объекты будут окончательно удалены через 10 дней; всё это время их можно вернуть из корзины.</div>
+        <div class="dlg-h">Объекты будут окончательно удалены через 10 дней; всё это время их можно вернуть из корзины — раздел «Корзина» есть в левом меню.</div>
         {#if del.err}<div class="dlg-e">{del.err}</div>{/if}
         <div class="dlg-b">
           <button class="btn" on:click={closeDel} disabled={del.busy}>Отмена</button>
           <button class="btn danger" on:click={doDelete} disabled={del.busy}>
             {del.busy ? 'Удаляем…' : 'Удалить'}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if gone}
+    <div class="dlg-back" on:click={closeGone}>
+      <div class="dlg" on:click|stopPropagation>
+        <div class="dlg-t">Убрать навсегда</div>
+        <div class="dlg-s">
+          {#if gone.all}
+            Убрать из корзины все объекты ({gone.items.length})?
+          {:else if gone.items.length === 1}
+            Убрать «{gone.items[0].server_filename}» из корзины навсегда?
+          {:else}
+            Убрать из корзины навсегда {gone.items.length} {plural(gone.items.length, 'объект', 'объекта', 'объектов')}?
+          {/if}
+        </div>
+        <div class="dlg-h">Это действие не отменить: после него восстановить объекты уже не получится.</div>
+        {#if gone.err}<div class="dlg-e">{gone.err}</div>{/if}
+        <div class="dlg-b">
+          <button class="btn" on:click={closeGone} disabled={gone.busy}>Отмена</button>
+          <button class="btn danger" on:click={doGone} disabled={gone.busy}>
+            {gone.busy ? 'Убираем…' : 'Убрать навсегда'}
           </button>
         </div>
       </div>

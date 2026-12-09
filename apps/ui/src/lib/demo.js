@@ -85,6 +85,14 @@ export const DEMO_FILES = {
   '/избранное': [video[0], docs[0], photo[2]]
 };
 
+/* Пример корзины: у каждого объекта видно, сколько дней он ещё там пролежит. */
+export const DEMO_TRASH = [
+  Object.assign({}, docs[1], { leftTime: 9 }),
+  Object.assign({}, music[1], { leftTime: 10 }),
+  Object.assign({}, archives[1], { leftTime: 4 }),
+  Object.assign({}, root[2], { leftTime: 10 })
+];
+
 export const DEMO_QUOTA = {
   used: 72_452_118_004,
   total: 222_651_880_960,

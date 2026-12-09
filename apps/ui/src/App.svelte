@@ -138,6 +138,8 @@
       route = { name: 'search', arg: decodeURIComponent(h.slice(8)) };
     } else if (h.indexOf('#/favorites') === 0) {
       route = { name: 'favorites', arg: '' };
+    } else if (h.indexOf('#/trash') === 0) {
+      route = { name: 'trash', arg: '' };
     } else if (h.indexOf('#/ai') === 0) {
       const rest = h.slice(4).replace(/^\//, '');
       route = { name: 'ai', arg: rest ? decodeURIComponent(rest) : '' };
@@ -421,6 +423,9 @@
     <button class="nav-item" class:on={route.name === 'favorites'} on:click={() => go('#/favorites')}>
       <span class="ico">★</span> Избранное <span class="tag">{demo ? 3 : ''}</span>
     </button>
+    <button class="nav-item" class:on={route.name === 'trash'} on:click={() => go('#/trash')}>
+      <span class="ico">🗑</span> Корзина
+    </button>
     <button class="nav-item" class:on={route.name === 'ai'} on:click={() => go('#/ai')}>
       <span class="ico">✨</span> ИИ-агент
     </button>
@@ -514,6 +519,8 @@
         <Files {demo} dir={route.arg} on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {:else if route.name === 'favorites'}
         <Files {demo} favorites dir="/избранное" on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
+      {:else if route.name === 'trash'}
+        <Files {demo} trash on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {:else if route.name === 'search'}
         <Search key={route.arg} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
       {:else if route.name === 'convert'}

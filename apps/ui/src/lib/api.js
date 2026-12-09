@@ -5,7 +5,7 @@
    вход в аккаунт подхватывается сам, пароли нигде не хранятся.
    ============================================================ */
 
-import { DEMO_FILES, DEMO_QUOTA, DEMO_USER, DEMO_SEARCH } from './demo.js';
+import { DEMO_FILES, DEMO_QUOTA, DEMO_USER, DEMO_SEARCH, DEMO_TRASH } from './demo.js';
 import { parseAnswer, mergeFiles, dedupeGroups, fileGroupsFromEvent, kindOf } from './aiAttach.js';
 import { md5hex, crc32 } from './hash.js';
 
@@ -152,6 +152,67 @@ export async function favorites(opt = {}) {
   if (data && data.errno === 0) return [];
   throw new Error(errText(data));
 }
+
+/* ---------- корзина ----------
+   Удалённые объекты лежат в корзине десять дней: их видно списком, можно
+   вернуть на прежние места или убрать окончательно. Ответы читаем сырыми,
+   поэтому вместо общей фразы видно настоящую причину отказа. */
+export async function recycleList(opt = {}) {
+  if (demoToggle) return DEMO_TRASH.map((x) => Object.assign({}, x));
+  const q = Object.assign({ dir: '/', page: 1, num: 200, order: 'time', desc: 1, web: 1 }, opt);
+  const data = await call('/api/recycle/list', q);
+  if (data && Array.isArray(data.list)) return data.list;
+  if (data && data.errno === 0) return [];
+  throw new Error(errText(data));
+}
+
+/* Отказ корзины с понятной причиной: служба просит подтвердить вход, отдала
+   код ответа или короткое служебное слово (например, что запрос собран не
+   так). */
+function recycleFail(o) {
+  const msg = String((o && (o.errmsg || o.error_msg || o.message)) || '').trim();
+  const code = o && (o.errno || o.error_code);
+  const need = /need[ _]?verify/i.test(msg) || String(code) === '450016';
+  const rus = /[а-яё]/i.test(msg);
+  const tail = msg && !rus ? ' (' + msg + ')' : (msg ? ': ' + msg : '');
+  const e = new Error(need
+    ? 'Облако просит подтвердить, что это вы: проверка безопасности не пропустила действие. Подождите пару минут и повторите.'
+    : ('Корзина не приняла действие' + (code ? ' (код ' + code + ')' : '') + tail + '.'));
+  e.errno = code; e.needVerify = need;
+  return e;
+}
+
+/* Одно обращение к корзине: возврат или окончательная уборка. Отпечатки
+   объектов служба ждёт числами — в кавычках она отвечает «запрос собран не
+   так», поэтому переводим их в числа сами. Служба отвечает списком тех, кого
+   принять не удалось, — считаем удачных. */
+async function recycleCall(opera, fsIds) {
+  const ids = (fsIds || [])
+    .map((x) => String(x == null ? '' : x).trim())
+    .filter(Boolean)
+    .map((x) => (/^\d+$/.test(x) ? Number(x) : x));
+  if (!ids.length) return 0;
+  const sig = await keyParams();
+  const r = await rawPost('/api/recycle/' + opera + '?' + enc(sig), { fidlist: JSON.stringify(ids) });
+  if (!r.ok) {
+    const e = new Error(r.status === 0
+      ? 'Связь с облаком оборвалась — попробуйте ещё раз.'
+      : (r.status >= 500
+        ? 'Облако сейчас не принимает действие (ответ ' + r.status + '). Часто так отвечает защита от частых действий: подождите пару минут и повторите.'
+        : 'Служба облака ответила неожиданно (ответ ' + r.status + '). Попробуйте ещё раз.'));
+    e.status = r.status;
+    throw e;
+  }
+  if (r.out.errno) throw recycleFail(r.out);
+  const bad = (r.out.faillist || []).filter(Boolean).length;
+  return ids.length - bad;
+}
+
+/* Вернуть объекты из корзины на прежние места. */
+export function recycleRestore(fsIds) { return recycleCall('restore', fsIds); }
+
+/* Убрать из корзины окончательно: вернуть их уже нельзя. */
+export function recycleDrop(fsIds) { return recycleCall('delete', fsIds); }
 
 export async function quota() {
   if (demoToggle) return DEMO_QUOTA;
