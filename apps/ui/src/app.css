@@ -109,7 +109,10 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   padding:10px;display:flex;flex-direction:column;gap:9px;position:relative;transition:border-color .15s,transform .15s
 }
 .tile:hover{border-color:var(--line-2);transform:translateY(-1px)}
-.tile.on{border-color:rgba(77,132,255,.55);box-shadow:0 0 0 1px rgba(77,132,255,.35) inset}
+.tile.on{border-color:var(--accent);background:rgba(77,132,255,.13);box-shadow:0 0 0 2px rgba(77,132,255,.45)}
+/* Значок отметки на превью: видно, что объект выбран, даже когда кнопки при
+   наведении скрыты. */
+.tile .pick-mark{position:absolute;right:8px;top:8px;z-index:3;width:22px;height:22px;border-radius:50%;background:var(--accent);color:#08101f;font-size:13px;font-weight:700;display:grid;place-items:center;box-shadow:0 2px 8px rgba(0,0,0,.35)}
 .thumb{width:100%;height:var(--tile-thumb,112px);border-radius:var(--r-sm);background:var(--panel-2);overflow:hidden;display:flex;align-items:center;justify-content:center;position:relative}
 .thumb img{width:100%;height:100%;object-fit:cover}
 .thumb .badge{position:absolute;left:8px;top:8px;font-size:10px;letter-spacing:.08em;text-transform:uppercase;background:rgba(8,12,20,.72);border:1px solid var(--line-2);color:var(--text-2);padding:2px 6px;border-radius:6px}
@@ -138,7 +141,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .row{display:grid;grid-template-columns:34px 1fr 120px 130px 82px;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px}
 .row:last-child{border-bottom:0}
 .row:hover{background:var(--panel-2)}
-.row.on{background:var(--accent-soft)}
+.row.on{background:rgba(77,132,255,.16);box-shadow:inset 3px 0 0 var(--accent)}
+.row.on .r-act{opacity:1}
 .row .r-name{display:flex;align-items:center;gap:9px;min-width:0}
 .row .r-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .r-size{color:var(--muted);font-size:13px}
@@ -880,8 +884,6 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .dlg-s{font-size:13px;color:var(--muted);margin-bottom:10px}
 .dlg-in{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:14px;color:var(--text)}
 .dlg-in:focus{outline:none;border-color:var(--line-2)}
-.src-row{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
-.src-chip{font-size:12px;color:var(--text-2);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:5px 9px}
 .dlg-h{font-size:12px;color:var(--muted);margin-top:8px}
 .dlg-e{margin-top:10px;font-size:12.5px;color:#ffd9d7;background:rgba(224,100,95,.12);border:1px solid rgba(224,100,95,.35);border-radius:8px;padding:8px 10px}
 .dlg-b{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}

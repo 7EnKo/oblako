@@ -74,6 +74,11 @@
     else picked = picked.filter((x) => x !== item.fs_id);
   }
   const isPicked = (item) => picked.indexOf(item.fs_id) !== -1;
+  /* Набор отмеченных — отдельной переменной. Вид плитки/строки пересобирается
+     только когда меняется то, что видно прямо в разметке: обращение к самому
+     набору из разметки видно сборщику, а вызов помощника — нет, поэтому
+     подсветка без этой переменной не обновлялась до перерисовки списка. */
+  $: pickedSet = new Set(picked);
 
   function act(item) {
     if (item.isdir) dispatch('navigate', dir + (dir.endsWith('/') ? '' : '/') + item.server_filename);
@@ -221,9 +226,8 @@
   /* ==================== папка, имя, копия, перемещение ==================== */
   /* Одна заслонка на все дела: создание папки, переименование и импорт по
      ссылке. Названия кнопок и подсказки зависят от вида дела. */
-  let dlg = null;   /* { kind: 'folder' | 'rename' | 'import', input: '', item: null } */
+  let dlg = null;   /* { kind: 'folder' | 'rename', input: '', item: null } */
   let dlgErr = '';
-  let importUrl = '';
   let dlgBusy = false;
 
   function openFolder() {
@@ -233,10 +237,6 @@
   function openRename(item) {
     if (demo) { notice = 'В предпросмотре переименование отключено.'; return; }
     dlgErr = ''; dlg = { kind: 'rename', input: item.server_filename, item: item };
-  }
-  function openImport() {
-    if (demo) { notice = 'В предпросмотре импорт отключено.'; return; }
-    dlgErr = ''; importUrl = ''; dlg = { kind: 'import', input: '', item: null };
   }
   function closeDlg() { dlg = null; dlgErr = ''; dlgBusy = false; }
 
@@ -260,18 +260,6 @@
         const was = d.item.server_filename;
         closeDlg(); await load(); notice = '«' + was + '» переименован в «' + name + '».';
       } catch (e) { dlgErr = (e && e.message) || 'Переименовать не вышло.'; dlgBusy = false; }
-    } else if (d.kind === 'import') {
-      if (!String(importUrl || '').trim()) { dlgErr = 'Вставьте прямую ссылку на файл.'; return; }
-      dlgBusy = true;
-      upBusy = true; upAll = 1; upDone = 0; upName = 'файл из другого облака'; upPct = 0;
-      try {
-        const r = await api.importByLink(importUrl, dir, (p) => { upPct = p; }, (m) => { notice = m; });
-        upBusy = false;
-        const nm = (r && r.server_filename) || 'файл';
-        closeDlg(); await load();
-        notice = 'Импортировано: ' + nm + ' — лежит в «' + title + '».';
-      } catch (e) { upBusy = false; dlgErr = (e && e.message) || 'Импорт не удался.'; dlgBusy = false; }
-      upPct = 0; upName = ''; upAll = 0;
     }
   }
 
@@ -437,7 +425,6 @@
       {#if !favorites}
         <button class="chip act-add" on:click={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
       {/if}
-      <button class="chip act-add" on:click={openImport} title="Импорт файла из другого облака: вставьте прямую ссылку на скачивание">⇩ Из другого облака</button>
       <button class="chip" class:on={sort === 'time'} on:click={() => setSort('time')}>по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
       <button class="chip" class:on={sort === 'name'} on:click={() => setSort('name')}>по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
       <button class="chip" class:on={sort === 'size'} on:click={() => setSort('size')}>по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
@@ -488,8 +475,9 @@
     <div class="grid" style="{tileVars}">
       {#each shown as item (item.fs_id)}
         {@const k = kindOf(item)}
-        <div class="tile" class:on={isPicked(item)}>
+        <div class={'tile' + (pickedSet.has(item.fs_id) ? ' on picked' : '')}>
           <div class="t-top">
+            {#if pickedSet.has(item.fs_id)}<span class="pick-mark" title="Отмечено">✓</span>{/if}
             <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
             {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
               <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy"
@@ -514,8 +502,8 @@
                 <button class="t-btn" title="Скачать" on:click={() => download(item)}>↓</button>
                 <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
               {/if}
-              <button class="t-btn" class:on={isPicked(item)} title={isPicked(item) ? 'Отметка выбрана — снять отметку' : 'Отметить для общего действия'}
-                      on:click={() => toggle(item)}>{isPicked(item) ? '✓' : '＋'}</button>
+              <button class="t-btn" class:on={pickedSet.has(item.fs_id)} title={pickedSet.has(item.fs_id) ? 'Отметка выбрана — снять отметку' : 'Отметить для общего действия'}
+                      on:click={() => toggle(item)}>{pickedSet.has(item.fs_id) ? '✓' : '＋'}</button>
             </div>
           </div>
 
@@ -539,8 +527,8 @@
       </div>
       {#each shown as item (item.fs_id)}
         {@const k = kindOf(item)}
-        <div class="row" class:on={isPicked(item)}>
-          <input type="checkbox" checked={isPicked(item)} on:change={() => toggle(item)} aria-label="Выбрать" />
+        <div class={'row' + (pickedSet.has(item.fs_id) ? ' on picked' : '')}>
+          <input type="checkbox" checked={pickedSet.has(item.fs_id)} on:change={() => toggle(item)} aria-label="Выбрать" />
           <button class="r-name" on:click={() => act(item)} title={item.server_filename}>
             <span class="ico-box {k.cls}">{item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 3).toUpperCase() : 'Ф')}</span>
             <span>{item.server_filename}</span>
@@ -577,7 +565,7 @@
     <div class="dlg-back" on:click={closeDlg}>
       <div class="dlg" on:click|stopPropagation>
         <div class="dlg-t">
-          {dlg.kind === 'folder' ? 'Новая папка' : (dlg.kind === 'rename' ? 'Переименовать' : 'Импорт из другого облака')}
+          {dlg.kind === 'folder' ? 'Новая папка' : 'Переименовать'}
         </div>
         {#if dlg.kind === 'folder'}
           <div class="dlg-s">Папка появится внутри «{title}».</div>
@@ -587,23 +575,12 @@
           <div class="dlg-s">Новое имя для «{dlg.item.server_filename}».</div>
           <input class="dlg-in" bind:value={dlg.input} placeholder="Новое имя"
                  on:keydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
-        {:else}
-          <div class="dlg-s">Файл заберёт наш сервер и положит его в «{title}».</div>
-          <div class="src-row">
-            <span class="src-chip">Google Drive</span>
-            <span class="src-chip">Google Photos</span>
-            <span class="src-chip">OneDrive</span>
-            <span class="src-chip">Dropbox</span>
-          </div>
-          <input class="dlg-in" bind:value={importUrl} placeholder="Прямая ссылка https://…"
-                 on:keydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
-          <div class="dlg-h">Нужна ссылка на само скачивание (обычно это адрес файла в открытом доступе), а не страница просмотра.</div>
         {/if}
         {#if dlgErr}<div class="dlg-e">{dlgErr}</div>{/if}
         <div class="dlg-b">
           <button class="btn" on:click={closeDlg} disabled={dlgBusy}>Отмена</button>
           <button class="btn primary" on:click={dlgGo} disabled={dlgBusy}>
-            {dlg.kind === 'folder' ? 'Создать' : (dlg.kind === 'rename' ? 'Готово' : 'Импортировать')}
+            {dlg.kind === 'folder' ? 'Создать' : 'Готово'}
           </button>
         </div>
       </div>

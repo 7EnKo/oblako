@@ -756,82 +756,78 @@ function delFail(o) {
   return e;
 }
 
+/* Удаление: отмеченные пути уходят в корзину. Первый заход — как это делает
+   сам сайт: служба берёт список и заводит отдельную работу, номер которой мы
+   потом спрашиваем. Если служба отвечает необычно (например, её не пропускает
+   защита или разборчивого ответа нет вовсе), пробуем второй заход — без
+   отдельной работы, сразу по списку. В ошибке показываем код ответа, чтобы
+   было понятно, что именно случилось. */
 export async function deletePaths(paths) {
   const list = (paths || []).map((p) => String(p == null ? '' : p)).filter(Boolean);
   if (!list.length) return 0;
   const sig = await keyParams();
-  const out = await postApi('/api/filemanager?' + enc(Object.assign({}, sig, {
-    opera: 'delete', async: '2', onnest: 'fail'
-  })), { filelist: JSON.stringify(list) });
-  if (out && out.errno) throw delFail(out);
-  const info = (out && out.info) || [];
-  const bad = info.filter((x) => x && x.errno)[0];
-  if (bad && !(out && (out.taskid || out.task_id))) throw delFail(bad);
-  const taskid = out && (out.taskid || out.task_id);
-  if (!taskid) return list.length;
-  /* Работу спрашиваем не дольше 30 секунд: за это время она обычно успевает. */
-  for (let i = 0; i < 15; i += 1) {
-    if (i) await new Promise((r) => setTimeout(r, 2000));
-    const q = await postApi('/share/taskquery?' + enc(Object.assign({}, sig, { taskid: String(taskid) })), {
-      fileList: JSON.stringify(list)
-    });
-    if (!q || q.errno) throw delFail(q || {});
-    const st = String((q && q.status) || '');
+  let last = null;
+  const tries = [
+    { opera: 'delete', async: '2', onnest: 'fail' },
+    { opera: 'delete', async: '0', onnest: '1' }
+  ];
+  for (let t = 0; t < tries.length; t += 1) {
+    const query = Object.assign({}, sig, tries[t]);
+    let r = null;
+    try { r = await fileManagerRaw(query, list); } catch (e) { last = e; continue; }
+    if (!r.out) { last = hardFail(r.status); continue; }
+    if (r.out.errno) { last = delFail(r.out); continue; }
+    const info = r.out.info || [];
+    const bad = info.filter((x) => x && x.errno)[0];
+    const taskid = r.out.taskid || r.out.task_id;
+    if (bad && !taskid) { last = delFail(bad); continue; }
+    if (!taskid) return list.length;   /* второй заход отвечает сразу по списку */
+    /* Работу спрашиваем не дольше 30 секунд: за это время она обычно успевает. */
+    let st = '';
+    let asked = null;
+    for (let i = 0; i < 15; i += 1) {
+      if (i) await new Promise((res) => setTimeout(res, 2000));
+      asked = await postApi('/share/taskquery?' + enc(Object.assign({}, sig, { taskid: String(taskid) })), {
+        fileList: JSON.stringify(list)
+      });
+      if (!asked || (asked.errno && asked.errno !== 0)) break;
+      st = String(asked.status || '');
+      if (st === 'success' || st === 'fail' || st === 'failed') break;
+    }
     if (st === 'success') return list.length;
-    if (st === 'pending' || st === 'running' || st === '') continue;
-    throw delFail(q);
+    if (asked && asked.errno && asked.errno !== 0) { last = delFail(asked); continue; }
+    if (st === 'fail' || st === 'failed') { last = delFail(asked || {}); continue; }
+    return list.length;   /* работу приняли, ответа о завершении не дождались */
   }
-  return list.length;
+  throw last || new Error('Удалить не вышло — попробуйте ещё раз.');
 }
 
-/* Импорт по прямой ссылке из другого облака. Файл забирает наш сервер (у
-   браузера нет прямого выхода в сеть, поэтому чужой адрес открываем своим
-   путём), а в облако он уходит обычной загрузкой. */
-export async function importByLink(rawUrl, dir, onProgress, say) {
-  const u = String(rawUrl == null ? '' : rawUrl).trim();
-  if (!/^https?:\/\//i.test(u)) throw new Error('Нужна прямая ссылка вида https://…');
-  let a = null;
-  try { a = new URL(u, location.href); } catch (e) { throw new Error('Ссылку не разобрать'); }
-  const host = a.host || '';
-  if (!host || host === location.host) throw new Error('Это адрес самого сайта — нужна ссылка на другое облако');
-  const rel = '/tbdcdn/' + host + (a.pathname || '/') + (a.search || '');
-  if (say) say('Забираем файл по ссылке…');
-  let res = null;
-  try { res = await fetch(rel, { credentials: 'same-origin' }); }
-  catch (e) { throw new Error('Связь оборвалась — попробуйте ещё раз'); }
-  if (!res.ok) throw new Error('По ссылке ответ ' + res.status + ' — файл не отдаётся');
-  const ctype = String(res.headers.get('Content-Type') || '');
-  const blob = await res.blob();
-  if (!blob || !blob.size) throw new Error('По ссылке пусто — проверьте, что это прямая ссылка на файл');
-  if (/text\/html/i.test(ctype)) throw new Error('По ссылке страница, а не файл — нужна прямая ссылка на скачивание');
-  const name = linkName(a, res.headers, ctype);
-  const file = new File([blob], name, { type: ctype || 'application/octet-stream' });
-  const kb = Math.max(1, Math.round(blob.size / 1024));
-  if (say) say('Файл получен: ' + name + ' (' + kb + ' КБ). Кладём в облако…');
-  return uploadCore(file.name, file, blob.size, onProgress, dir);
+/* Запрос к службе файлов с чтением сырого ответа: нужен там, где важно понять
+   код ответа (например, при удалении). */
+async function fileManagerRaw(query, list) {
+  const body = new URLSearchParams({ filelist: JSON.stringify(list) });
+  const res = await fetch('/api/filemanager?' + enc(query), {
+    method: 'POST', credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'X-Requested-With': 'XMLHttpRequest'
+    },
+    body
+  });
+  const text = await res.text();
+  let out = null;
+  try { out = JSON.parse(text); } catch (e) { out = null; }
+  return { status: res.status, out: out, text: text };
 }
 
-/* Имя файла из ссылки: сперва из заголовка отдачи, иначе из последнего
-   отрезка адреса. Совсем без имени — собираем понятное своё. */
-function linkName(a, headers, ctype) {
-  let n = '';
-  try {
-    const cd = String(headers.get('Content-Disposition') || '');
-    const m = cd.match(/filename\*?\s*=\s*(?:UTF-8''|")?([^";]+)/i);
-    if (m) n = decodeOnce(m[1].replace(/"/g, '')).trim();
-  } catch (e) { n = ''; }
-  if (!n) {
-    const seg = String(a.pathname || '').split('/').filter(Boolean).pop() || '';
-    const s = decodeOnce(seg);
-    if (/[.][A-Za-z0-9]{2,6}$/.test(s)) n = s;
-  }
-  if (!n) {
-    const ext = /png|jpe?g|gif|webp|svg/i.test(ctype) ? 'png' : (/pdf/i.test(ctype) ? 'pdf' : 'bin');
-    const d = new Date();
-    const p = (x) => String(x).padStart(2, '0');
-    n = 'из другого облака ' + p(d.getDate()) + '.' + p(d.getMonth() + 1) + '_' + p(d.getHours()) + '-' + p(d.getMinutes()) + '.' + ext;
-  }
-  return cloudName(n) || 'файл';
+/* Служба ответила неразборчиво или с ошибкой сервера: вместо общей фразы даём
+   понятное русское сообщение с кодом ответа. */
+function hardFail(status) {
+  const e = new Error(status >= 500
+    ? 'Облако сейчас не принимает удаление (ответ ' + status + '). Часто так отвечает защита от частых действий: подождите пару минут и повторите.'
+    : 'Служба облака ответила неожиданно (ответ ' + status + '). Попробуйте удалить ещё раз.');
+  e.status = status;
+  return e;
 }
 
 /* ---------- ИИ-агент ---------- */
