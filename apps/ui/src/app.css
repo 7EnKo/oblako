@@ -854,3 +854,35 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .pick-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pick-size{flex:0 0 auto;color:var(--muted);font-size:12px}
 .pick-empty{padding:14px;color:var(--muted);font-size:13px}
+
+/* --- загрузка в облако, папки и действия над объектами --- */
+.files-view{position:relative}
+.files-view .bar .act-add{background:var(--accent-soft);border-color:rgba(77,132,255,.35);color:#dce7ff}
+.files-view .bar .act-add:hover{border-color:rgba(77,132,255,.6)}
+.files-view .r-acts{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap}
+.up-flag{display:flex;align-items:center;gap:10px;background:var(--panel-3);border:1px solid var(--line-2);border-radius:var(--r-sm);padding:9px 12px;font-size:13px;color:var(--text-2);margin-bottom:14px}
+.up-flag .up-txt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52%}
+.up-flag .up-bar{flex:1;min-width:80px;height:6px;border-radius:4px;background:var(--panel-2);overflow:hidden}
+.up-flag .up-bar i{display:block;height:100%;background:var(--accent);transition:width .2s}
+.up-flag .up-pct{color:var(--muted);min-width:34px;text-align:right}
+.put-mask{position:absolute;inset:0;z-index:15;display:flex;align-items:center;justify-content:center;background:rgba(10,16,26,.7);border:1.5px dashed rgba(77,132,255,.6);border-radius:var(--r-md);pointer-events:none}
+.put-box{background:var(--panel-3);border:1px solid var(--line-2);border-radius:12px;padding:12px 16px;font-size:14px;box-shadow:var(--shadow)}
+.dlg-back{position:fixed;inset:0;z-index:60;background:rgba(6,10,18,.62);display:flex;align-items:center;justify-content:center;padding:20px}
+.dlg{width:100%;max-width:440px;background:var(--panel-2);border:1px solid var(--line-2);border-radius:14px;padding:16px;box-shadow:var(--shadow)}
+.dlg.wide{max-width:560px}
+.dlg-t{font-size:15px;font-weight:600;margin-bottom:6px}
+.dlg-s{font-size:13px;color:var(--muted);margin-bottom:10px}
+.dlg-in{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:14px;color:var(--text)}
+.dlg-in:focus{outline:none;border-color:var(--line-2)}
+.src-row{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.src-chip{font-size:12px;color:var(--text-2);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:5px 9px}
+.dlg-h{font-size:12px;color:var(--muted);margin-top:8px}
+.dlg-e{margin-top:10px;font-size:12.5px;color:#ffd9d7;background:rgba(224,100,95,.12);border:1px solid rgba(224,100,95,.35);border-radius:8px;padding:8px 10px}
+.dlg-b{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.pk-top{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.pk-dir{font-size:13px;color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pk-list{max-height:46vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.pk-item{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:9px 11px;font-size:13.5px;color:var(--text-2);border-bottom:1px solid var(--line)}
+.pk-item:last-child{border-bottom:none}
+.pk-item:hover{background:var(--panel-2);color:var(--text)}
+.pk-empty{padding:14px;font-size:13px;color:var(--muted)}

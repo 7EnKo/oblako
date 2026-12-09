@@ -4134,6 +4134,31 @@
     const files = d ? Array.prototype.slice.call(d.files || []) : [];
     if (files.length) upLocal(files);
   }
+  /* Файл вставили из буфера обмена — прикладываем к вопросу так же, как
+     перетащенный. Обычный текст не трогаем: он должен попасть в поле ввода. */
+  function clipName(f, i) {
+    const nm = String((f && f.name) || '');
+    if (nm && nm !== 'image.png' && nm !== 'blob') return f;
+    const d = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    const ext = /png/i.test(f.type) ? 'png' : (/jpe?g/i.test(f.type) ? 'jpg' : (/gif/i.test(f.type) ? 'gif' : (/webp/i.test(f.type) ? 'webp' : 'bin')));
+    const name = 'снимок ' + p(d.getDate()) + '.' + p(d.getMonth() + 1) + '_' + p(d.getHours()) + '-' + p(d.getMinutes()) + ' ' + (i + 1) + '.' + ext;
+    try { return new File([f], name, { type: f.type || 'application/octet-stream' }); } catch (e) { return f; }
+  }
+  function onPaste(e) {
+    const d = e && e.clipboardData;
+    if (!d) return;
+    let list = Array.prototype.slice.call(d.files || []).filter((f) => f && (f.size || f.name));
+    if (!list.length && d.items && d.items.length) {
+      for (let i = 0; i < d.items.length; i += 1) {
+        const it = d.items[i];
+        if (it && it.kind === 'file') { const f = it.getAsFile(); if (f) list.push(f); }
+      }
+    }
+    if (!list.length) return;
+    if (e.preventDefault) e.preventDefault();
+    upLocal(list.map((f, i) => clipName(f, i)));
+  }
   function closeMenus() { attOpen = false; }
 
   async function send(textArg, attsArg, opts) {
@@ -6489,6 +6514,7 @@
     on:dragover|preventDefault={dragOver}
     on:dragleave|preventDefault={dragOut}
     on:drop|preventDefault={dragDrop}
+    on:paste={onPaste}
   >
     <input class="hidden-file" type="file" multiple bind:this={fileEl} on:change={onLocalPick} aria-hidden="true" tabindex="-1" />
     {#if dragging}

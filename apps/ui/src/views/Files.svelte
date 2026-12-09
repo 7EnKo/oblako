@@ -1,5 +1,5 @@
 <script>
-  import { createEventDispatcher } from 'svelte';
+  import { createEventDispatcher, onMount } from 'svelte';
   import * as api from '../lib/api.js';
   import { downloadOwn } from '../lib/savefile.js';
   import { humanSize, humanDate, kindOf, chain, plural } from '../lib/format.js';
@@ -119,135 +119,494 @@
   function setSort(by) { if (sort === by) asc = !asc; else { sort = by; asc = false; } }
 
   function sizeOf(item) { return item.isdir ? '' : humanSize(item.size); }
+
+  /* ==================== загрузка файлов в облако ====================
+     Три дорожки: кнопкой (выбор в окне системы), перетаскиванием в окно и
+     вставкой из буфера обмена. Все три кладут файл в открытую сейчас папку. */
+  let fileEl = null;
+  let upBusy = false;
+  let upName = '';
+  let upPct = 0;
+  let upDone = 0;
+  let upAll = 0;
+
+  function pickFiles() {
+    if (demo) { notice = 'В предпросмотре загрузка отключена — здесь только вид интерфейса.'; return; }
+    if (fileEl) { fileEl.value = ''; fileEl.click(); }
+  }
+  function onPick(e) {
+    const files = Array.prototype.slice.call((e && e.target && e.target.files) || []);
+    if (e && e.target) e.target.value = '';
+    if (files.length) uploadList(files);
+  }
+
+  /* Перетаскивание: считаем входы и выходы, иначе подсветка пропадает,
+     стоит курсору пройти над вложенной надписью. */
+  let dragDepth = 0;
+  let dragging = false;
+  function hasFiles(e) {
+    const t = e && e.dataTransfer && e.dataTransfer.types;
+    return !!t && Array.prototype.indexOf.call(t, 'Files') >= 0;
+  }
+  function dragIn(e) { if (!hasFiles(e)) return; dragDepth += 1; dragging = true; }
+  function dragOver(e) { if (!hasFiles(e)) return; if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'; dragging = true; }
+  function dragOut() { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dragging = false; }
+  function dragDrop(e) {
+    dragDepth = 0; dragging = false;
+    const d = e && e.dataTransfer;
+    const files = d ? Array.prototype.slice.call(d.files || []) : [];
+    if (files.length) uploadList(files);
+  }
+
+  /* Вставка из буфера: снимок экрана или скопированный файл. Обычный текст
+     не трогаем — он должен попасть в то поле, где стоит курсор. */
+  let viewEl = null;
+  function onPaste(e) {
+    if (demo) return;
+    if (!viewEl || viewEl.offsetParent === null) return;
+    const d = e && e.clipboardData;
+    if (!d) return;
+    let list = Array.prototype.slice.call(d.files || []).filter((f) => f && (f.size || f.name));
+    if (!list.length && d.items && d.items.length) {
+      for (let i = 0; i < d.items.length; i += 1) {
+        const it = d.items[i];
+        if (it && it.kind === 'file') { const f = it.getAsFile(); if (f) list.push(f); }
+      }
+    }
+    if (!list.length) return;
+    if (e.preventDefault) e.preventDefault();
+    uploadList(list.map((f, i) => nameFromClip(f, i)));
+  }
+
+  /* У снимка из буфера имени нет вовсе — собираем понятное своё. */
+  function nameFromClip(f, i) {
+    const nm = String((f && f.name) || '');
+    if (nm && nm !== 'image.png' && nm !== 'blob') return f;
+    const d = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    const ext = /png/i.test(f.type) ? 'png' : (/jpe?g/i.test(f.type) ? 'jpg' : (/gif/i.test(f.type) ? 'gif' : (/webp/i.test(f.type) ? 'webp' : 'bin')));
+    const name = 'снимок ' + p(d.getDate()) + '.' + p(d.getMonth() + 1) + '_' + p(d.getHours()) + '-' + p(d.getMinutes()) + ' ' + (i + 1) + '.' + ext;
+    try { return new File([f], name, { type: f.type || 'application/octet-stream' }); } catch (e) { return f; }
+  }
+
+  async function uploadList(files) {
+    const list = Array.prototype.slice.call(files || []).filter((f) => f && (f.size || f.name));
+    if (!list.length) return;
+    if (demo) { notice = 'В предпросмотре загрузка отключена — здесь только вид интерфейса.'; return; }
+    notice = '';
+    upBusy = true; upAll = list.length; upDone = 0; upPct = 0;
+    const failed = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const f = list[i];
+      upName = f.name || ('файл ' + (i + 1));
+      upPct = 0;
+      try {
+        await api.uploadFile(f, (p) => { upPct = p; }, dir);
+        upDone += 1;
+      } catch (e) { failed.push((f.name || 'файл') + ': ' + ((e && e.message) || 'не принят')); }
+    }
+    upBusy = false; upPct = 0; upName = '';
+    await load();
+    const many = list.length > 1;
+    if (failed.length) notice = 'Не всё принялось. ' + failed.slice(0, 3).join('; ');
+    else notice = many ? ('Загружено файлов: ' + upDone + '.') : ('Файл загружен в «' + title + '».');
+    upAll = 0; upDone = 0;
+  }
+
+  onMount(() => {
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  });
+
+  /* ==================== папка, имя, копия, перемещение ==================== */
+  /* Одна заслонка на все дела: создание папки, переименование и импорт по
+     ссылке. Названия кнопок и подсказки зависят от вида дела. */
+  let dlg = null;   /* { kind: 'folder' | 'rename' | 'import', input: '', item: null } */
+  let dlgErr = '';
+  let importUrl = '';
+  let dlgBusy = false;
+
+  function openFolder() {
+    if (demo) { notice = 'В предпросмотре создание папки отключено.'; return; }
+    dlgErr = ''; dlg = { kind: 'folder', input: 'Новая папка', item: null };
+  }
+  function openRename(item) {
+    if (demo) { notice = 'В предпросмотре переименование отключено.'; return; }
+    dlgErr = ''; dlg = { kind: 'rename', input: item.server_filename, item: item };
+  }
+  function openImport() {
+    if (demo) { notice = 'В предпросмотре импорт отключено.'; return; }
+    dlgErr = ''; importUrl = ''; dlg = { kind: 'import', input: '', item: null };
+  }
+  function closeDlg() { dlg = null; dlgErr = ''; dlgBusy = false; }
+
+  async function dlgGo() {
+    const d = dlg;
+    if (!d || dlgBusy) return;
+    dlgErr = '';
+    if (d.kind === 'folder') {
+      const name = String(d.input || '').trim();
+      if (!name) { dlgErr = 'Введите название папки.'; return; }
+      dlgBusy = true;
+      try { await api.mkdir(dir, name); closeDlg(); await load(); notice = 'Папка «' + name + '» создана.'; }
+      catch (e) { dlgErr = (e && e.message) || 'Папку создать не вышло.'; dlgBusy = false; }
+    } else if (d.kind === 'rename') {
+      const name = String(d.input || '').trim();
+      if (!name) { dlgErr = 'Введите новое имя.'; return; }
+      if (name === d.item.server_filename) { dlgErr = 'Имя совпадает с прежним.'; return; }
+      dlgBusy = true;
+      try {
+        await api.renamePath(d.item.path, name);
+        const was = d.item.server_filename;
+        closeDlg(); await load(); notice = '«' + was + '» переименован в «' + name + '».';
+      } catch (e) { dlgErr = (e && e.message) || 'Переименовать не вышло.'; dlgBusy = false; }
+    } else if (d.kind === 'import') {
+      if (!String(importUrl || '').trim()) { dlgErr = 'Вставьте прямую ссылку на файл.'; return; }
+      dlgBusy = true;
+      upBusy = true; upAll = 1; upDone = 0; upName = 'файл из другого облака'; upPct = 0;
+      try {
+        const r = await api.importByLink(importUrl, dir, (p) => { upPct = p; }, (m) => { notice = m; });
+        upBusy = false;
+        const nm = (r && r.server_filename) || 'файл';
+        closeDlg(); await load();
+        notice = 'Импортировано: ' + nm + ' — лежит в «' + title + '».';
+      } catch (e) { upBusy = false; dlgErr = (e && e.message) || 'Импорт не удался.'; dlgBusy = false; }
+      upPct = 0; upName = ''; upAll = 0;
+    }
+  }
+
+  /* Выбор папки назначения — для копирования и перемещения. Ходим по папкам
+     так же, как по ним ходит список: показываем только папки. */
+  let pk = null;   /* { mode:'copy'|'move', items:[], dir:'/', list:[], busy:false, err:'' } */
+  function openPick(mode, list) {
+    if (demo) { notice = 'В предпросмотре копирование и перемещение отключены.'; return; }
+    const its = (list || []).filter((i) => i && i.path);
+    if (!its.length) return;
+    pk = { mode: mode, items: its, dir: regularDir(dir), list: [], busy: true, err: '' };
+    pickLoad();
+  }
+  async function pickLoad() {
+    const p = pk;
+    if (!p) return;
+    p.busy = true; p.err = '';
+    pk = pk;
+    try { p.list = (await api.list(p.dir, { num: 300 })).filter((i) => i && i.isdir); }
+    catch (e) { p.err = (e && e.message) || 'Папку открыть не вышло.'; p.list = []; }
+    p.busy = false; pk = pk;
+  }
+  function pickInto(sub) {
+    const p = pk;
+    if (!p) return;
+    p.dir = joinPath(p.dir, sub);
+    pickLoad();
+  }
+  function pickUp() {
+    const p = pk;
+    if (!p) return;
+    const d = regularDir(p.dir);
+    if (d === '/') return;
+    p.dir = d.slice(0, d.lastIndexOf('/')) || '/';
+    pickLoad();
+  }
+  function closePick() { pk = null; }
+
+  /* Служебные мелочи путей: полный путь, папка объекта, папка без хвостовой
+     черты и хвост имени без расширения — чтобы собрать имя копии. */
+  function joinPath(d, name) {
+    const a = String(d || '/').replace(/\/+$/g, '');
+    return a + '/' + String(name || '').replace(/^\/+/, '');
+  }
+  function regularDir(d) {
+    const s = String(d || '/');
+    if (s.length > 1) return s.replace(/\/+$/g, '');
+    return '/';
+  }
+  function dirOf(path) {
+    const s = String(path || '');
+    const i = s.lastIndexOf('/');
+    const d = i > 0 ? s.slice(0, i) : '/';
+    return regularDir(d);
+  }
+  function copyName(name, n) {
+    const s = String(name || 'файл');
+    const i = s.lastIndexOf('.');
+    const base = (i > 0) ? s.slice(0, i) : s;
+    const ext = (i > 0) ? s.slice(i) : '';
+    return base + ' (копия' + (n > 1 ? ' ' + n : '') + ')' + ext;
+  }
+
+  async function runTransfer(mode) {
+    const p = pk;
+    if (!p || p.busy) return;
+    const dest = regularDir(p.dir);
+    const opera = mode === 'copy' ? 'copy' : 'move';
+    p.busy = true; p.err = ''; pk = pk;
+    const list = p.items.map((it) => {
+      const src = String(it.path || joinPath(dir, it.server_filename));
+      let nm = it.server_filename;
+      if (opera === 'copy' && dirOf(src) === dest) nm = copyName(nm, 1);
+      return { path: src, dest: dest, newname: nm };
+    });
+    let ok = false, lastErr = null;
+    for (let attempt = 1; attempt <= 3 && !ok; attempt += 1) {
+      const tryList = (attempt === 1) ? list : list.map((r) => {
+        const src = r.path;
+        let nm = r.newname;
+        if (opera === 'copy') nm = copyName(nm, attempt);
+        return { path: src, dest: r.dest, newname: nm };
+      });
+      try {
+        if (opera === 'copy') await api.copyPaths(tryList); else await api.movePaths(tryList);
+        ok = true;
+      } catch (e) { lastErr = e; }
+    }
+    if (!ok) {
+      p.err = (lastErr && lastErr.message) || 'Не получилось.';
+      p.busy = false; pk = pk;
+      return;
+    }
+    const n = list.length;
+    const where = dest === '/' ? 'Мои файлы' : dest.slice(dest.lastIndexOf('/') + 1);
+    closePick();
+    picked = [];
+    await load();
+    notice = (opera === 'copy' ? 'Скопировано' : 'Перемещено') + ' в «' + where + '»: ' + n + '.';
+  }
+
+  /* Пакетные дела над отмеченными: копировать или переместить все сразу. */
+  const pickedItems = () => items.filter((i) => picked.indexOf(i.fs_id) !== -1);
+  function pickPicked(mode) { openPick(mode, pickedItems()); }
+  function renameOne(item) { openRename(item); }
 </script>
 
-{#if !favorites && crumbs.length > 1}
-  <nav class="crumbs">
-    {#each crumbs as c, i}
-      {#if i > 0}<span class="sep">›</span>{/if}
-      {#if i === crumbs.length - 1}
-        <span class="now">{c.name}</span>
-      {:else}
-        <button on:click={() => dispatch('navigate', c.path)}>{c.name}</button>
+<div class="files-view" bind:this={viewEl} tabindex="-1"
+     on:dragenter|preventDefault={dragIn}
+     on:dragover|preventDefault={dragOver}
+     on:dragleave|preventDefault={dragOut}
+     on:drop|preventDefault={dragDrop}>
+
+  <input class="hidden-file" type="file" multiple bind:this={fileEl} on:change={onPick} aria-hidden="true" tabindex="-1" />
+
+  {#if !favorites && crumbs.length > 1}
+    <nav class="crumbs">
+      {#each crumbs as c, i}
+        {#if i > 0}<span class="sep">›</span>{/if}
+        {#if i === crumbs.length - 1}
+          <span class="now">{c.name}</span>
+        {:else}
+          <button on:click={() => dispatch('navigate', c.path)}>{c.name}</button>
+        {/if}
+      {/each}
+    </nav>
+  {/if}
+
+  <div class="bar">
+    <h1>{title}</h1>
+    <span class="chip">{folders} {plural(folders, 'папка', 'папки', 'папок')} · {filesN} {plural(filesN, 'файл', 'файла', 'файлов')}</span>
+    {#if !error}
+      <button class="chip act-add" on:click={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
+      {#if !favorites}
+        <button class="chip act-add" on:click={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
       {/if}
-    {/each}
-  </nav>
-{/if}
-
-<div class="bar">
-  <h1>{title}</h1>
-  <span class="chip">{folders} {plural(folders, 'папка', 'папки', 'папок')} · {filesN} {plural(filesN, 'файл', 'файла', 'файлов')}</span>
-  {#if !error}
-  <button class="chip" class:on={sort === 'time'} on:click={() => setSort('time')}>по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
-  <button class="chip" class:on={sort === 'name'} on:click={() => setSort('name')}>по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
-  <button class="chip" class:on={sort === 'size'} on:click={() => setSort('size')}>по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
-  <button class="chip" class:on={view === 'tiles'} on:click={() => (view = 'tiles')}>плитки</button>
-  <button class="chip" class:on={view === 'list'} on:click={() => (view = 'list')}>список</button>
-  {#if view === 'tiles'}
-    <button class="chip" class:on={tileSize === 's'} on:click={() => setTile('s')}
-            title="Больше карточек в ряду — каждая мельче">мелкие</button>
-    <button class="chip" class:on={tileSize === 'm'} on:click={() => setTile('m')}
-            title="Обычный размер карточек">обычные</button>
-    <button class="chip" class:on={tileSize === 'l'} on:click={() => setTile('l')}
-            title="Меньше карточек в ряду — каждая крупнее">крупные</button>
-  {/if}
-  {/if}
-</div>
-
-{#if error}
-  <div class="err">{error}</div>
-{/if}
-{#if notice}
-  <div class="demo-flag">{notice}</div>
-{/if}
-
-{#if loading}
-  <div class="grid" style="{tileVars}">
-    {#each [1, 2, 3, 4, 5, 6, 7, 8] as s (s)}
-      <div class="skeleton"></div>
-    {/each}
+      <button class="chip act-add" on:click={openImport} title="Импорт файла из другого облака: вставьте прямую ссылку на скачивание">⇩ Из другого облака</button>
+      <button class="chip" class:on={sort === 'time'} on:click={() => setSort('time')}>по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
+      <button class="chip" class:on={sort === 'name'} on:click={() => setSort('name')}>по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
+      <button class="chip" class:on={sort === 'size'} on:click={() => setSort('size')}>по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
+      <button class="chip" class:on={view === 'tiles'} on:click={() => (view = 'tiles')}>плитки</button>
+      <button class="chip" class:on={view === 'list'} on:click={() => (view = 'list')}>список</button>
+      {#if view === 'tiles'}
+        <button class="chip" class:on={tileSize === 's'} on:click={() => setTile('s')}
+                title="Больше карточек в ряду — каждая мельче">мелкие</button>
+        <button class="chip" class:on={tileSize === 'm'} on:click={() => setTile('m')}
+                title="Обычный размер карточек">обычные</button>
+        <button class="chip" class:on={tileSize === 'l'} on:click={() => setTile('l')}
+                title="Меньше карточек в ряду — каждая крупнее">крупные</button>
+      {/if}
+    {/if}
   </div>
-{:else if items.length === 0 && !error}
-  <div class="note">
-    <h3>Здесь пока пусто</h3>
-    <p>В этой папке нет файлов. Пользуйтесь поиском сверху или загляните в другую папку.</p>
-  </div>
-{:else if view === 'tiles'}
-  <div class="grid" style="{tileVars}">
-    {#each shown as item (item.fs_id)}
-      {@const k = kindOf(item)}
-      <div class="tile" class:on={isPicked(item)}>
-        <div class="t-top">
-          <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
-          {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
-            <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy"
-                 on:error={() => (noThumb = { ...noThumb, [item.fs_id]: true })} />
-          {:else}
-            <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
-              {item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 4).toUpperCase() : 'ФАЙЛ')}
-            </div>
-          {/if}
-          {#if !item.isdir}<span class="badge">{k.label}</span>{/if}
-          </button>
 
-          <!-- Кнопки лежат на самом превью и появляются при наведении — как в
-               беседе: только знак, без подписи, полупрозрачный фон. -->
-          <div class="t-act">
-            <button class="t-btn" title="Открыть" on:click={() => act(item)}>↗</button>
-            {#if !item.isdir}
-              <button class="t-btn" title="Скачать" on:click={() => download(item)}>↓</button>
-              <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
-              <button class="t-btn" class:on={isPicked(item)} title={isPicked(item) ? 'Отметка выбрана — снять отметку' : 'Отметить файл для общего действия'}
+  {#if upBusy}
+    <div class="up-flag">
+      <span class="up-txt">Кладём в «{title}»: {upName}{upAll > 1 ? (' — ' + (upDone + 1) + ' из ' + upAll) : ''}</span>
+      <span class="up-bar"><i style="width:{Math.max(2, Math.min(100, Math.round(upPct)))}%"></i></span>
+      <span class="up-pct">{Math.round(upPct)}%</span>
+    </div>
+  {/if}
+
+  {#if error}
+    <div class="err">{error}</div>
+  {/if}
+  {#if notice}
+    <div class="demo-flag">{notice}</div>
+  {/if}
+
+  {#if dragging}
+    <div class="put-mask"><div class="put-box">Отпустите — сложим в «{title}»</div></div>
+  {/if}
+
+  {#if loading}
+    <div class="grid" style="{tileVars}">
+      {#each [1, 2, 3, 4, 5, 6, 7, 8] as s (s)}
+        <div class="skeleton"></div>
+      {/each}
+    </div>
+  {:else if items.length === 0 && !error}
+    <div class="note">
+      <h3>Здесь пока пусто</h3>
+      <p>В этой папке нет файлов. Загрузите их кнопкой «Загрузить», перетащите в окно или вставьте из буфера обмена — либо загляните в другую папку.</p>
+    </div>
+  {:else if view === 'tiles'}
+    <div class="grid" style="{tileVars}">
+      {#each shown as item (item.fs_id)}
+        {@const k = kindOf(item)}
+        <div class="tile" class:on={isPicked(item)}>
+          <div class="t-top">
+            <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
+            {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
+              <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy"
+                   on:error={() => (noThumb = { ...noThumb, [item.fs_id]: true })} />
+            {:else}
+              <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
+                {item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 4).toUpperCase() : 'ФАЙЛ')}
+              </div>
+            {/if}
+            {#if !item.isdir}<span class="badge">{k.label}</span>{/if}
+            </button>
+
+            <!-- Кнопки лежат на самом превью и появляются при наведении — как в
+                 беседе: только знак, без подписи, полупрозрачный фон. -->
+            <div class="t-act">
+              <button class="t-btn" title="Открыть" on:click={() => act(item)}>↗</button>
+              <button class="t-btn" title="Переименовать" on:click={() => renameOne(item)}>✎</button>
+              <button class="t-btn" title="Скопировать в другую папку" on:click={() => openPick('copy', [item])}>⧉</button>
+              <button class="t-btn" title="Переместить в другую папку" on:click={() => openPick('move', [item])}>⇄</button>
+              {#if !item.isdir}
+                <button class="t-btn" title="Скачать" on:click={() => download(item)}>↓</button>
+                <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
+              {/if}
+              <button class="t-btn" class:on={isPicked(item)} title={isPicked(item) ? 'Отметка выбрана — снять отметку' : 'Отметить для общего действия'}
                       on:click={() => toggle(item)}>{isPicked(item) ? '✓' : '＋'}</button>
+            </div>
+          </div>
+
+          <div class="f-name">{item.server_filename}</div>
+
+          <div class="f-meta">
+            <span>{item.isdir ? 'папка' : sizeOf(item)}</span>
+            <span>{humanDate(item.server_ctime).slice(0, 10)}</span>
+          </div>
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <div class="rows">
+      <div class="rows-head">
+        <span></span>
+        <span>Имя</span>
+        <span>Размер</span>
+        <span class="h-date">Изменён</span>
+        <span></span>
+      </div>
+      {#each shown as item (item.fs_id)}
+        {@const k = kindOf(item)}
+        <div class="row" class:on={isPicked(item)}>
+          <input type="checkbox" checked={isPicked(item)} on:change={() => toggle(item)} aria-label="Выбрать" />
+          <button class="r-name" on:click={() => act(item)} title={item.server_filename}>
+            <span class="ico-box {k.cls}">{item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 3).toUpperCase() : 'Ф')}</span>
+            <span>{item.server_filename}</span>
+          </button>
+          <span class="r-size">{item.isdir ? 'папка' : sizeOf(item)}</span>
+          <span class="r-date">{humanDate(item.server_ctime).slice(0, 16)}</span>
+          <div class="r-acts">
+            <button class="r-act chip" on:click={() => renameOne(item)} title="Переименовать">✎</button>
+            <button class="r-act chip" on:click={() => openPick('copy', [item])} title="Скопировать в другую папку">⧉</button>
+            <button class="r-act chip" on:click={() => openPick('move', [item])} title="Переместить в другую папку">⇄</button>
+            {#if !item.isdir}
+              <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
+              <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
             {/if}
           </div>
         </div>
+      {/each}
+    </div>
+  {/if}
 
-        <div class="f-name">{item.server_filename}</div>
+  {#if picked.length > 0}
+    <div class="dock">
+      <span class="count">Выбрано: {picked.length}</span>
+      <button class="btn primary" on:click={downloadPicked}>Скачать</button>
+      <button class="btn" on:click={() => pickPicked('copy')}>Копировать в…</button>
+      <button class="btn" on:click={() => pickPicked('move')}>Переместить в…</button>
+      <button class="btn" on:click={() => (picked = [])}>Снять выбор</button>
+    </div>
+  {/if}
 
-        <div class="f-meta">
-          <span>{item.isdir ? 'папка' : sizeOf(item)}</span>
-          <span>{humanDate(item.server_ctime).slice(0, 10)}</span>
+  {#if dlg}
+    <div class="dlg-back" on:click={closeDlg}>
+      <div class="dlg" on:click|stopPropagation>
+        <div class="dlg-t">
+          {dlg.kind === 'folder' ? 'Новая папка' : (dlg.kind === 'rename' ? 'Переименовать' : 'Импорт из другого облака')}
+        </div>
+        {#if dlg.kind === 'folder'}
+          <div class="dlg-s">Папка появится внутри «{title}».</div>
+          <input class="dlg-in" bind:value={dlg.input} placeholder="Название папки"
+                 on:keydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
+        {:else if dlg.kind === 'rename'}
+          <div class="dlg-s">Новое имя для «{dlg.item.server_filename}».</div>
+          <input class="dlg-in" bind:value={dlg.input} placeholder="Новое имя"
+                 on:keydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
+        {:else}
+          <div class="dlg-s">Файл заберёт наш сервер и положит его в «{title}».</div>
+          <div class="src-row">
+            <span class="src-chip">Google Drive</span>
+            <span class="src-chip">Google Photos</span>
+            <span class="src-chip">OneDrive</span>
+            <span class="src-chip">Dropbox</span>
+          </div>
+          <input class="dlg-in" bind:value={importUrl} placeholder="Прямая ссылка https://…"
+                 on:keydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
+          <div class="dlg-h">Нужна ссылка на само скачивание (обычно это адрес файла в открытом доступе), а не страница просмотра.</div>
+        {/if}
+        {#if dlgErr}<div class="dlg-e">{dlgErr}</div>{/if}
+        <div class="dlg-b">
+          <button class="btn" on:click={closeDlg} disabled={dlgBusy}>Отмена</button>
+          <button class="btn primary" on:click={dlgGo} disabled={dlgBusy}>
+            {dlg.kind === 'folder' ? 'Создать' : (dlg.kind === 'rename' ? 'Готово' : 'Импортировать')}
+          </button>
         </div>
       </div>
-    {/each}
-  </div>
-{:else}
-  <div class="rows">
-    <div class="rows-head">
-      <span></span>
-      <span>Имя</span>
-      <span>Размер</span>
-      <span class="h-date">Изменён</span>
-      <span></span>
     </div>
-    {#each shown as item (item.fs_id)}
-      {@const k = kindOf(item)}
-      <div class="row" class:on={isPicked(item)}>
-        <input type="checkbox" checked={isPicked(item)} on:change={() => toggle(item)} aria-label="Выбрать" />
-        <button class="r-name" on:click={() => act(item)} title={item.server_filename}>
-          <span class="ico-box {k.cls}">{item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 3).toUpperCase() : 'Ф')}</span>
-          <span>{item.server_filename}</span>
-        </button>
-        <span class="r-size">{item.isdir ? 'папка' : sizeOf(item)}</span>
-        <span class="r-date">{humanDate(item.server_ctime).slice(0, 16)}</span>
-        {#if !item.isdir}
-          <div class="r-acts" style="display:flex;gap:6px;justify-content:flex-end">
-            <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
-            <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
-          </div>
-        {:else}
-          <span></span>
-        {/if}
-      </div>
-    {/each}
-  </div>
-{/if}
+  {/if}
 
-{#if picked.length > 0}
-  <div class="dock">
-    <span class="count">Выбрано: {picked.length}</span>
-    <button class="btn primary" on:click={downloadPicked}>Скачать</button>
-    <button class="btn" on:click={() => (picked = [])}>Снять выбор</button>
-  </div>
-{/if}
+  {#if pk}
+    <div class="dlg-back" on:click={closePick}>
+      <div class="dlg wide" on:click|stopPropagation>
+        <div class="dlg-t">{pk.mode === 'copy' ? 'Скопировать в…' : 'Переместить в…'}</div>
+        <div class="dlg-s">Выбрано объектов: {pk.items.length}. Куда положить?</div>
+        <div class="pk-top">
+          <button class="chip" on:click={pickUp} disabled={regularDir(pk.dir) === '/'}>↑ Наверх</button>
+          <span class="pk-dir">{pk.dir === '/' ? 'Мои файлы' : pk.dir}</span>
+        </div>
+        <div class="pk-list">
+          {#if pk.busy}<div class="pk-empty">Открываем папку…</div>
+          {:else if pk.err}<div class="pk-empty">{pk.err}</div>
+          {:else if !pk.list.length}<div class="pk-empty">Вложенных папок нет.</div>
+          {:else}
+            {#each pk.list as f (f.fs_id)}
+              <button class="pk-item" on:click={() => pickInto(f.server_filename)} title="Открыть папку">
+                <span>📁</span><span class="pk-name">{f.server_filename}</span>
+              </button>
+            {/each}
+          {/if}
+        </div>
+        {#if pk.err}<div class="dlg-e">{pk.err}</div>{/if}
+        <div class="dlg-b">
+          <button class="btn" on:click={closePick} disabled={pk.busy}>Отмена</button>
+          <button class="btn primary" on:click={() => runTransfer(pk.mode)} disabled={pk.busy}>
+            Положить сюда {pk.dir === '/' ? '(в «Мои файлы»)' : ''}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+</div>

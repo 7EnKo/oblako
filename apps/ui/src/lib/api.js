@@ -631,17 +631,22 @@ function sendBody(url, blob, name, onProgress) {
 /* Загрузка одного файла: место под файл -> передача -> закрепление в облаке.
    Эту же дорожку использует и преобразование: файл с устройства сперва
    кладётся в облако, а дальше берётся по отпечатку. */
-export async function uploadFile(file, onProgress) {
-  return uploadCore(file && file.name, file, (file && file.size) || 0, onProgress);
+export async function uploadFile(file, onProgress, dirOverride) {
+  return uploadCore(file && file.name, file, (file && file.size) || 0, onProgress, dirOverride);
 }
 
 async function uploadCore(rawName, blob, size, onProgress, dirOverride) {
   const name = upName(rawName);
-  if (!size) throw new Error('Пустой файл приложить нельзя');
-  if (size > UP_MAX) throw new Error('Файл больше 2 ГБ — такой к вопросу не приложить');
+  if (!size) throw new Error('Пустой файл загрузить нельзя');
+  if (size > UP_MAX) throw new Error('Файл больше 2 ГБ — такой не загрузить');
 
   const sig = await keyParams();
-  const path = (dirOverride || UP_DIR) + '/' + name;
+  /* Куда класть: без указания — в папку загрузок (так делает сам сайт),
+     с указанием — в ту папку, которая открыта сейчас. Хвостовую черту в
+     пути убираем, иначе получится двойная. */
+  let upTo = (dirOverride === undefined || dirOverride === null) ? UP_DIR : String(dirOverride);
+  upTo = upTo.replace(/\/+$/g, '');
+  const path = upTo + '/' + name;
   const dir = path.slice(0, path.lastIndexOf('/') + 1);
   const pre = await postApi('/api/precreate?' + enc(sig), {
     path: path, size: size, isdir: 0, autoinit: 1, target_path: dir,
@@ -688,6 +693,101 @@ async function uploadCore(rawName, blob, size, onProgress, dirOverride) {
     fs_id: String((done && (done.fs_id || done.file_id)) || ''),
     server_filename: name, size: size, md5: (done && done.md5) || ''
   };
+}
+
+/* ---------- действия над объектами в облаке ----------
+   Папку создаём тем же вызовом, которым сайт закрепляет файл, только с
+   пометкой «это папка». Переименование, копирование и перемещение идут одной
+   дорожкой «управление файлами». Служба ждёт полные пути от корня. */
+function joinCloud(dir, name) {
+  const d = String(dir || '/').replace(/\/+$/g, '');
+  return d + '/' + String(name == null ? '' : name).replace(/^\/+/, '');
+}
+
+/* Имя объекта без служебных знаков — их облако не принимает. */
+function cloudName(name) {
+  return String(name == null ? '' : name).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
+}
+
+/* Создать папку внутри указанной папки. */
+export async function mkdir(dir, name) {
+  const n = cloudName(name);
+  if (!n) throw new Error('Название папки пустое');
+  const sig = await keyParams();
+  const path = joinCloud(dir, n);
+  const out = await postApi('/api/create?' + enc(sig), {
+    path: path, isdir: 1, size: 0, block_list: '[]', rtype: 1
+  });
+  if (out && out.errno) throw upFail(out);
+  return { path: path, name: n };
+}
+
+/* Переименование, копирование, перемещение — один и тот же вызов управления
+   файлами. opera: 'rename' | 'copy' | 'move'; записи вида { path, newname,
+   dest }. Ответ у каждой записи свой, поэтому смотрим ещё и на них. */
+async function fileManager(opera, list) {
+  const sig = await keyParams();
+  const out = await postApi('/api/filemanager?' + enc(Object.assign({}, sig, {
+    opera: opera, async: '0', onnest: 1
+  })), { filelist: JSON.stringify(list || []) });
+  if (out && out.errno) throw upFail(out);
+  const info = (out && out.info) || [];
+  const bad = info.filter((x) => x && x.errno)[0];
+  if (bad) throw upFail(bad);
+  return out;
+}
+export function renamePath(path, newname) { return fileManager('rename', [{ path: path, newname: newname }]); }
+export function copyPaths(list) { return fileManager('copy', list); }
+export function movePaths(list) { return fileManager('move', list); }
+
+/* Импорт по прямой ссылке из другого облака. Файл забирает наш сервер (у
+   браузера нет прямого выхода в сеть, поэтому чужой адрес открываем своим
+   путём), а в облако он уходит обычной загрузкой. */
+export async function importByLink(rawUrl, dir, onProgress, say) {
+  const u = String(rawUrl == null ? '' : rawUrl).trim();
+  if (!/^https?:\/\//i.test(u)) throw new Error('Нужна прямая ссылка вида https://…');
+  let a = null;
+  try { a = new URL(u, location.href); } catch (e) { throw new Error('Ссылку не разобрать'); }
+  const host = a.host || '';
+  if (!host || host === location.host) throw new Error('Это адрес самого сайта — нужна ссылка на другое облако');
+  const rel = '/tbdcdn/' + host + (a.pathname || '/') + (a.search || '');
+  if (say) say('Забираем файл по ссылке…');
+  let res = null;
+  try { res = await fetch(rel, { credentials: 'same-origin' }); }
+  catch (e) { throw new Error('Связь оборвалась — попробуйте ещё раз'); }
+  if (!res.ok) throw new Error('По ссылке ответ ' + res.status + ' — файл не отдаётся');
+  const ctype = String(res.headers.get('Content-Type') || '');
+  const blob = await res.blob();
+  if (!blob || !blob.size) throw new Error('По ссылке пусто — проверьте, что это прямая ссылка на файл');
+  if (/text\/html/i.test(ctype)) throw new Error('По ссылке страница, а не файл — нужна прямая ссылка на скачивание');
+  const name = linkName(a, res.headers, ctype);
+  const file = new File([blob], name, { type: ctype || 'application/octet-stream' });
+  const kb = Math.max(1, Math.round(blob.size / 1024));
+  if (say) say('Файл получен: ' + name + ' (' + kb + ' КБ). Кладём в облако…');
+  return uploadCore(file.name, file, blob.size, onProgress, dir);
+}
+
+/* Имя файла из ссылки: сперва из заголовка отдачи, иначе из последнего
+   отрезка адреса. Совсем без имени — собираем понятное своё. */
+function linkName(a, headers, ctype) {
+  let n = '';
+  try {
+    const cd = String(headers.get('Content-Disposition') || '');
+    const m = cd.match(/filename\*?\s*=\s*(?:UTF-8''|")?([^";]+)/i);
+    if (m) n = decodeOnce(m[1].replace(/"/g, '')).trim();
+  } catch (e) { n = ''; }
+  if (!n) {
+    const seg = String(a.pathname || '').split('/').filter(Boolean).pop() || '';
+    const s = decodeOnce(seg);
+    if (/[.][A-Za-z0-9]{2,6}$/.test(s)) n = s;
+  }
+  if (!n) {
+    const ext = /png|jpe?g|gif|webp|svg/i.test(ctype) ? 'png' : (/pdf/i.test(ctype) ? 'pdf' : 'bin');
+    const d = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    n = 'из другого облака ' + p(d.getDate()) + '.' + p(d.getMonth() + 1) + '_' + p(d.getHours()) + '-' + p(d.getMinutes()) + '.' + ext;
+  }
+  return cloudName(n) || 'файл';
 }
 
 /* ---------- ИИ-агент ---------- */
