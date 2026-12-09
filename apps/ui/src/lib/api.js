@@ -758,74 +758,107 @@ function delFail(o) {
 
 /* Удаление: отмеченные пути уходят в корзину. Первый заход — как это делает
    сам сайт: служба берёт список и заводит отдельную работу, номер которой мы
-   потом спрашиваем. Если служба отвечает необычно (например, её не пропускает
-   защита или разборчивого ответа нет вовсе), пробуем второй заход — без
-   отдельной работы, сразу по списку. В ошибке показываем код ответа, чтобы
-   было понятно, что именно случилось. */
+   потом спрашиваем. Если спросить не получается (например, такой адрес есть не
+   везде, где открыт клиент), идёт второй заход: служба удаляет сразу по списку,
+   одним запросом. Отказ показываем понятным текстом с кодом ответа. */
 export async function deletePaths(paths) {
   const list = (paths || []).map((p) => String(p == null ? '' : p)).filter(Boolean);
   if (!list.length) return 0;
   const sig = await keyParams();
-  let last = null;
-  const tries = [
-    { opera: 'delete', async: '2', onnest: 'fail' },
-    { opera: 'delete', async: '0', onnest: '1' }
-  ];
-  for (let t = 0; t < tries.length; t += 1) {
-    const query = Object.assign({}, sig, tries[t]);
-    let r = null;
-    try { r = await fileManagerRaw(query, list); } catch (e) { last = e; continue; }
-    if (!r.out) { last = hardFail(r.status); continue; }
-    if (r.out.errno) { last = delFail(r.out); continue; }
+  let plain = null;    /* понятная причина отказа, если он был */
+  let asked = true;    /* удалось ли спросить о ходе работы */
+
+  let r = null;
+  try {
+    r = await fileManagerRaw(Object.assign({}, sig, { opera: 'delete', async: '2', onnest: 'fail' }), list);
+  } catch (e) { plain = e; }
+  if (r && !r.out) plain = hardFail(r.status);
+  else if (r && r.out.errno) plain = delFail(r.out);
+  else if (r) {
     const info = r.out.info || [];
     const bad = info.filter((x) => x && x.errno)[0];
     const taskid = r.out.taskid || r.out.task_id;
-    if (bad && !taskid) { last = delFail(bad); continue; }
-    if (!taskid) return list.length;   /* второй заход отвечает сразу по списку */
-    /* Работу спрашиваем не дольше 30 секунд: за это время она обычно успевает. */
-    let st = '';
-    let asked = null;
-    for (let i = 0; i < 15; i += 1) {
-      if (i) await new Promise((res) => setTimeout(res, 2000));
-      asked = await postApi('/share/taskquery?' + enc(Object.assign({}, sig, { taskid: String(taskid) })), {
-        fileList: JSON.stringify(list)
-      });
-      if (!asked || (asked.errno && asked.errno !== 0)) break;
-      st = String(asked.status || '');
-      if (st === 'success' || st === 'fail' || st === 'failed') break;
+    if (bad && !taskid) plain = delFail(bad);
+    else if (!taskid) return list.length;
+    else {
+      const st = await waitTask(String(taskid), list, sig);
+      if (st === 'success') return list.length;
+      if (st === 'waited') return list.length;   /* приняли, о конце не сообщили */
+      if (st === 'fail') plain = new Error('Облако сообщило, что удаление не прошло. Попробуйте ещё раз.');
+      else asked = false;   /* спросить не вышло — идём вторым заходом */
     }
-    if (st === 'success') return list.length;
-    if (asked && asked.errno && asked.errno !== 0) { last = delFail(asked); continue; }
-    if (st === 'fail' || st === 'failed') { last = delFail(asked || {}); continue; }
-    return list.length;   /* работу приняли, ответа о завершении не дождались */
   }
-  throw last || new Error('Удалить не вышло — попробуйте ещё раз.');
+  if (asked) throw plain || new Error('Удалить не вышло — попробуйте ещё раз.');
+
+  /* Второй заход: без отдельной работы, сразу по списку. */
+  try {
+    const r2 = await fileManagerRaw(Object.assign({}, sig, { opera: 'delete', async: '0', onnest: '1' }), list);
+    if (!r2.out) throw hardFail(r2.status);
+    if (r2.out.errno) throw delFail(r2.out);
+    const bad2 = (r2.out.info || []).filter((x) => x && x.errno)[0];
+    if (bad2) throw delFail(bad2);
+    return list.length;
+  } catch (e) {
+    throw plain || (e && e.message ? e : new Error('Удалить не вышло — попробуйте ещё раз.'));
+  }
 }
 
-/* Запрос к службе файлов с чтением сырого ответа: нужен там, где важно понять
-   код ответа (например, при удалении). */
-async function fileManagerRaw(query, list) {
-  const body = new URLSearchParams({ filelist: JSON.stringify(list) });
-  const res = await fetch('/api/filemanager?' + enc(query), {
-    method: 'POST', credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-      'X-Requested-With': 'XMLHttpRequest'
-    },
-    body
+/* Спрашиваем о заведённой работе: 'success' — закончилась удачно, 'fail' —
+   не прошла, 'waited' — приняли, о конце не сообщили, 'unread' — спросить
+   не получилось (например, такого адреса нет в раздаче). */
+async function waitTask(taskid, list, sig) {
+  let st = '';
+  for (let i = 0; i < 15; i += 1) {
+    if (i) await new Promise((res) => setTimeout(res, 2000));
+    const q = await rawPost('/share/taskquery?' + enc(Object.assign({}, sig, { taskid: String(taskid) })), {
+      fileList: JSON.stringify(list)
+    });
+    if (!q.ok) return 'unread';
+    if (q.out && q.out.errno) return 'fail';
+    st = String((q.out && q.out.status) || '');
+    if (st === 'success') return 'success';
+    if (st === 'fail' || st === 'failed') return 'fail';
+  }
+  return 'waited';
+}
+
+/* Запрос к службе с чтением сырого ответа: нужен там, где важно понять код
+   ответа и не потерять причину (например, при удалении). */
+async function rawPost(path, fields) {
+  const body = new URLSearchParams();
+  Object.keys(fields || {}).forEach((k) => {
+    const v = fields[k];
+    if (v !== undefined && v !== null) body.append(k, String(v));
   });
-  const text = await res.text();
-  let out = null;
-  try { out = JSON.parse(text); } catch (e) { out = null; }
-  return { status: res.status, out: out, text: text };
+  try {
+    const res = await fetch(path, {
+      method: 'POST', credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest'
+      },
+      body
+    });
+    const text = await res.text();
+    let out = null;
+    try { out = JSON.parse(text); } catch (e) { out = null; }
+    return { ok: !!out, status: res.status, out: out, text: text };
+  } catch (e) {
+    return { ok: false, status: 0, out: null, text: '' };
+  }
+}
+function fileManagerRaw(query, list) {
+  return rawPost('/api/filemanager?' + enc(query), { filelist: JSON.stringify(list) });
 }
 
 /* Служба ответила неразборчиво или с ошибкой сервера: вместо общей фразы даём
    понятное русское сообщение с кодом ответа. */
 function hardFail(status) {
-  const e = new Error(status >= 500
-    ? 'Облако сейчас не принимает удаление (ответ ' + status + '). Часто так отвечает защита от частых действий: подождите пару минут и повторите.'
-    : 'Служба облака ответила неожиданно (ответ ' + status + '). Попробуйте удалить ещё раз.');
+  const e = new Error(status === 0
+    ? 'Связь с облаком оборвалась — попробуйте удалить ещё раз.'
+    : (status >= 500
+      ? 'Облако сейчас не принимает удаление (ответ ' + status + '). Часто так отвечает защита от частых действий: подождите пару минут и повторите.'
+      : 'Служба облака ответила неожиданно (ответ ' + status + '). Попробуйте удалить ещё раз.'));
   e.status = status;
   return e;
 }

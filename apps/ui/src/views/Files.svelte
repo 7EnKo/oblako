@@ -382,17 +382,30 @@
     const d = del;
     if (!d || d.busy) return;
     d.busy = true; d.err = ''; del = del;
-    try {
-      const n = await api.deletePaths(d.items.map((i) => i.path));
+    let n = 0;
+    let fail = null;
+    try { n = await api.deletePaths(d.items.map((i) => i.path)); }
+    catch (e) { fail = e; }
+    /* Что вышло на самом деле, видно только по списку: бывает, служба удаление
+       приняла, а сказать об этом не смогла (или объект уже убрали раньше).
+       Поэтому после попытки всегда сверяемся с облаком. */
+    picked = [];
+    try { await load(); } catch (e) { /* ниже смотрим на признак неудачи */ }
+    const listOk = !error;   /* список пришёл — значит, сверяться можно */
+    const left = listOk ? d.items.filter((i) => items.some((x) => x.path === i.path)) : [];
+    if (listOk && !left.length) {
+      const k = n || d.items.length;
       del = null;
-      picked = [];
-      await load();
-      notice = 'Перемещено в корзину: ' + n + ' ' + plural(n, 'объект', 'объекта', 'объектов')
+      notice = 'Перемещено в корзину: ' + k + ' ' + plural(k, 'объект', 'объекта', 'объектов')
         + '. Вернуть их можно из корзины в течение 10 дней.';
-    } catch (e) {
-      d.err = (e && e.message) || 'Удалить не вышло.';
-      d.busy = false; del = del;
+      return;
     }
+    d.err = !listOk
+      ? 'Облако не показало список, поэтому подтвердить удаление не вышло. Обновите список и повторите.'
+      : ((fail && fail.message)
+        ? fail.message
+        : 'Облако удаление приняло, но объекты остались на месте — подождите пару минут и повторите.');
+    d.busy = false; del = del;
   }
 </script>
 
