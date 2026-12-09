@@ -95,7 +95,9 @@
      отмечаются на ходу. Так же, как в проводнике: без зажатой лавиши рамка
      заменяет отметки, с Ctrl (или Shift) — добавляет к уже отмеченным.
      Рамку считаем по видимой части объектов и рисуем поверх окна. */
-  let band = null;      /* { x0, y0, x1, y1 } — координаты окна */
+  let band = null;      /* рамка, как её рисовать в окне (подрезана по видимой части) */
+  let bandC = null;     /* та же рамка в точках содержимого списка — по ним считаем попадания */
+  let bandPtr = null;   /* где стоит курсор (координаты окна) */
   let bandBase = [];    /* отметки, к которым добавляем */
   let bandAdd = false;  /* держали ли Ctrl (Shift) */
   let bandMoved = false;/* тянули ли дальше порога — это была рамка, а не щелчок */
@@ -126,14 +128,46 @@
     return null;
   }
 
-  /* Что попало в рамку — то и отмечено. Пересчитываем и при подмотке: объекты
-     при ней уезжают, а рамка остаётся там, где её оставил курсор. */
+  /* Точки содержимого списка. Содержимое при подмотке уезжает вместе с рамкой,
+     поэтому попадания считаем в этих точках, а не в координатах окна: иначе
+     отмеченное, ушедшее за край, снова снималось бы — и больше видимого не
+     отобрать. */
+  function bandHome() {
+    const box = bandScroll || viewEl;
+    const q = box.getBoundingClientRect();
+    return { q: q, sx: box.scrollLeft || 0, sy: box.scrollTop || 0 };
+  }
+  function bandToContent(x, y) {
+    const a = bandHome();
+    return { x: x - a.q.left + a.sx, y: y - a.q.top + a.sy };
+  }
+  /* Показать рамку: из точек содержимого делаем координаты окна и подрезаем по
+     видимой части списка — у края рамка упирается в него и растёт вместе с
+     подмоткой. */
+  function bandSync() {
+    if (!bandC || !viewEl) return;
+    const a = bandHome();
+    const v = viewEl.getBoundingClientRect();
+    const l = Math.max(a.q.left, v.left), r = Math.min(a.q.right, v.right);
+    const t = Math.max(a.q.top, v.top), b = Math.min(a.q.bottom, v.bottom);
+    const x0 = a.q.left + Math.min(bandC.x0, bandC.x1) - a.sx;
+    const x1 = a.q.left + Math.max(bandC.x0, bandC.x1) - a.sx;
+    const y0 = a.q.top + Math.min(bandC.y0, bandC.y1) - a.sy;
+    const y1 = a.q.top + Math.max(bandC.y0, bandC.y1) - a.sy;
+    band = {
+      x0: Math.max(l, Math.min(x0, r)), y0: Math.max(t, Math.min(y0, b)),
+      x1: Math.max(l, Math.min(x1, r)), y1: Math.max(t, Math.min(y1, b)),
+    };
+  }
+  /* Что попало в рамку — то и отмечено. */
   function bandHits() {
-    if (!band) return;
-    const l = Math.min(band.x0, band.x1);
-    const t = Math.min(band.y0, band.y1);
-    const r = Math.max(band.x0, band.x1);
-    const b = Math.max(band.y0, band.y1);
+    if (!bandC) return;
+    const a = bandHome();
+    const ox = a.q.left - a.sx, oy = a.q.top - a.sy;
+    const l = Math.min(bandC.x0, bandC.x1) + ox;
+    const t = Math.min(bandC.y0, bandC.y1) + oy;
+    const r = Math.max(bandC.x0, bandC.x1) + ox;
+    const b = Math.max(bandC.y0, bandC.y1) + oy;
     const nodes = viewEl.querySelectorAll('.tile, .row');
     const hit = [];
     for (let i = 0; i < nodes.length; i += 1) {
@@ -149,10 +183,17 @@
 
   function bandRoll() {
     bandFrame = 0;
-    if (!band || !bandScroll || !bandDir) return;
+    if (!bandC || !bandScroll || !bandDir) return;
     const was = bandScroll.scrollTop;
     bandScroll.scrollTop = was + bandDir * bandSpeed;
     if (bandScroll.scrollTop === was) { bandDir = 0; return; }
+    /* Курсор стоит на месте, а содержимое уезжает: дальний край рамки берём
+       заново в точках содержимого — рамка растёт, а вместе с ней и набор. */
+    if (bandPtr) {
+      const c = bandToContent(bandPtr.x, bandPtr.y);
+      bandC = { x0: bandC.x0, y0: bandC.y0, x1: c.x, y1: c.y };
+    }
+    bandSync();
     bandHits();
     bandFrame = requestAnimationFrame(bandRoll);
   }
@@ -182,26 +223,35 @@
     bandBase = picked.slice();
     bandMoved = false;
     bandItem = !!(t && t.closest && t.closest('.tile, .row'));
-    bandScroll = null;
-    band = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
+    bandScroll = bandScrollBox();
+    bandPtr = { x: e.clientX, y: e.clientY };
+    const c = bandToContent(e.clientX, e.clientY);
+    bandC = { x0: c.x, y0: c.y, x1: c.x, y1: c.y };
+    bandSync();
     /* Тяга не должна заодно выделять текст на странице. */
     if (document.body && document.body.style) document.body.style.userSelect = 'none';
   }
   function bandMove(e) {
-    if (!band) return;
-    band = { x0: band.x0, y0: band.y0, x1: e.clientX, y1: e.clientY };
-    if (Math.abs(band.x1 - band.x0) + Math.abs(band.y1 - band.y0) < BAND_MIN) return;
+    if (!bandC) return;
+    bandPtr = { x: e.clientX, y: e.clientY };
+    if (!bandScroll) bandScroll = bandScrollBox();
+    const c = bandToContent(e.clientX, e.clientY);
+    bandC = { x0: bandC.x0, y0: bandC.y0, x1: c.x, y1: c.y };
+    bandSync();
+    if (Math.abs(bandC.x1 - bandC.x0) + Math.abs(bandC.y1 - bandC.y0) < BAND_MIN) return;
     bandMoved = true;
     bandHits();
     bandRollTo(e.clientY);
   }
   function bandEnd() {
-    if (!band) return;
+    if (!bandC) return;
     const moved = bandMoved;
     const fromItem = bandItem;
     bandRollStop();
     bandScroll = null;
     band = null;
+    bandC = null;
+    bandPtr = null;
     bandMoved = false;
     bandItem = false;
     if (document.body && document.body.style) document.body.style.userSelect = '';
