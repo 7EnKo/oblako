@@ -377,6 +377,35 @@
   const pickedItems = () => items.filter((i) => picked.indexOf(i.fs_id) !== -1);
   function pickPicked(mode) { openPick(mode, pickedItems()); }
   function renameOne(item) { openRename(item); }
+
+  /* Удаление: у одиночного объекта — со строки или плитки, у нескольких — из
+     нижней панели. Сперва спрашиваем подтверждение: объекты уезжают в
+     корзину, откуда их ещё можно вернуть. */
+  let del = null;   /* { items: [], busy: false, err: '' } */
+  function openDelete(list) {
+    if (demo) { notice = 'В предпросмотре удаление отключено — здесь только вид интерфейса.'; return; }
+    const its = (list || []).filter((i) => i && i.path);
+    if (!its.length) return;
+    notice = '';
+    del = { items: its, busy: false, err: '' };
+  }
+  function closeDel() { del = null; }
+  async function doDelete() {
+    const d = del;
+    if (!d || d.busy) return;
+    d.busy = true; d.err = ''; del = del;
+    try {
+      const n = await api.deletePaths(d.items.map((i) => i.path));
+      del = null;
+      picked = [];
+      await load();
+      notice = 'Перемещено в корзину: ' + n + ' ' + plural(n, 'объект', 'объекта', 'объектов')
+        + '. Вернуть их можно из корзины в течение 10 дней.';
+    } catch (e) {
+      d.err = (e && e.message) || 'Удалить не вышло.';
+      d.busy = false; del = del;
+    }
+  }
 </script>
 
 <div class="files-view" bind:this={viewEl} tabindex="-1"
@@ -480,6 +509,7 @@
               <button class="t-btn" title="Переименовать" on:click={() => renameOne(item)}>✎</button>
               <button class="t-btn" title="Скопировать в другую папку" on:click={() => openPick('copy', [item])}>⧉</button>
               <button class="t-btn" title="Переместить в другую папку" on:click={() => openPick('move', [item])}>⇄</button>
+              <button class="t-btn danger" title="Удалить — объект уедет в корзину" on:click={() => openDelete([item])}>🗑</button>
               {#if !item.isdir}
                 <button class="t-btn" title="Скачать" on:click={() => download(item)}>↓</button>
                 <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
@@ -521,6 +551,7 @@
             <button class="r-act chip" on:click={() => renameOne(item)} title="Переименовать">✎</button>
             <button class="r-act chip" on:click={() => openPick('copy', [item])} title="Скопировать в другую папку">⧉</button>
             <button class="r-act chip" on:click={() => openPick('move', [item])} title="Переместить в другую папку">⇄</button>
+            <button class="r-act chip del" on:click={() => openDelete([item])} title="Удалить — объект уедет в корзину">🗑</button>
             {#if !item.isdir}
               <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
               <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
@@ -537,6 +568,7 @@
       <button class="btn primary" on:click={downloadPicked}>Скачать</button>
       <button class="btn" on:click={() => pickPicked('copy')}>Копировать в…</button>
       <button class="btn" on:click={() => pickPicked('move')}>Переместить в…</button>
+      <button class="btn danger" on:click={() => openDelete(pickedItems())}>Удалить</button>
       <button class="btn" on:click={() => (picked = [])}>Снять выбор</button>
     </div>
   {/if}
@@ -604,6 +636,29 @@
           <button class="btn" on:click={closePick} disabled={pk.busy}>Отмена</button>
           <button class="btn primary" on:click={() => runTransfer(pk.mode)} disabled={pk.busy}>
             Положить сюда {pk.dir === '/' ? '(в «Мои файлы»)' : ''}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if del}
+    <div class="dlg-back" on:click={closeDel}>
+      <div class="dlg" on:click|stopPropagation>
+        <div class="dlg-t">Удаление</div>
+        <div class="dlg-s">
+          {#if del.items.length === 1}
+            Переместить «{del.items[0].server_filename}» в корзину?
+          {:else}
+            Переместить в корзину {del.items.length} {plural(del.items.length, 'объект', 'объекта', 'объектов')}?
+          {/if}
+        </div>
+        <div class="dlg-h">Объекты будут окончательно удалены через 10 дней; всё это время их можно вернуть из корзины.</div>
+        {#if del.err}<div class="dlg-e">{del.err}</div>{/if}
+        <div class="dlg-b">
+          <button class="btn" on:click={closeDel} disabled={del.busy}>Отмена</button>
+          <button class="btn danger" on:click={doDelete} disabled={del.busy}>
+            {del.busy ? 'Удаляем…' : 'Удалить'}
           </button>
         </div>
       </div>

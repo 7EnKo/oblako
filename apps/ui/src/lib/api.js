@@ -740,6 +740,50 @@ export function renamePath(path, newname) { return fileManager('rename', [{ path
 export function copyPaths(list) { return fileManager('copy', list); }
 export function movePaths(list) { return fileManager('move', list); }
 
+/* ---------- удаление объектов ----------
+   Объекты не пропадают сразу: облако увозит их в корзину, откуда их ещё
+   можно вернуть. Список для удаления — это перечень путей (не отпечатков),
+   как это делает сам сайт. Работа идёт задачей: сперва облако её заводит
+   и отвечает номером, потом мы спрашиваем, когда она закончилась. */
+function delFail(o) {
+  const msg = (o && (o.errmsg || o.error_msg || o.message || o.show_msg)) || '';
+  const code = o && (o.errno || o.error_code);
+  const need = /need[ _]?verify/i.test(msg) || String(code) === '450016';
+  const e = new Error(need
+    ? 'Облако просит подтвердить, что это вы: проверка безопасности не пропустила удаление. Подождите пару минут и повторите.'
+    : (msg || ('Удалить не вышло (код ' + (code || '?') + ')')));
+  e.errno = code; e.needVerify = need;
+  return e;
+}
+
+export async function deletePaths(paths) {
+  const list = (paths || []).map((p) => String(p == null ? '' : p)).filter(Boolean);
+  if (!list.length) return 0;
+  const sig = await keyParams();
+  const out = await postApi('/api/filemanager?' + enc(Object.assign({}, sig, {
+    opera: 'delete', async: '2', onnest: 'fail'
+  })), { filelist: JSON.stringify(list) });
+  if (out && out.errno) throw delFail(out);
+  const info = (out && out.info) || [];
+  const bad = info.filter((x) => x && x.errno)[0];
+  if (bad && !(out && (out.taskid || out.task_id))) throw delFail(bad);
+  const taskid = out && (out.taskid || out.task_id);
+  if (!taskid) return list.length;
+  /* Работу спрашиваем не дольше 30 секунд: за это время она обычно успевает. */
+  for (let i = 0; i < 15; i += 1) {
+    if (i) await new Promise((r) => setTimeout(r, 2000));
+    const q = await postApi('/share/taskquery?' + enc(Object.assign({}, sig, { taskid: String(taskid) })), {
+      fileList: JSON.stringify(list)
+    });
+    if (!q || q.errno) throw delFail(q || {});
+    const st = String((q && q.status) || '');
+    if (st === 'success') return list.length;
+    if (st === 'pending' || st === 'running' || st === '') continue;
+    throw delFail(q);
+  }
+  return list.length;
+}
+
 /* Импорт по прямой ссылке из другого облака. Файл забирает наш сервер (у
    браузера нет прямого выхода в сеть, поэтому чужой адрес открываем своим
    путём), а в облако он уходит обычной загрузкой. */

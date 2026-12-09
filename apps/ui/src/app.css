@@ -129,6 +129,10 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   cursor:pointer;backdrop-filter:blur(20px)}
 .t-btn:hover{background:rgba(0,0,0,.7)}
 .t-btn.on{background:rgba(77,132,255,.4);border-color:rgba(255,255,255,.3)}
+.t-btn.danger{color:#ffbdb9;border-color:rgba(224,100,95,.45)}
+.t-btn.danger:hover{background:rgba(224,100,95,.55);color:#fff}
+.r-act.del{color:#ffbdb9;border-color:rgba(224,100,95,.45)}
+.r-act.del:hover{background:rgba(224,100,95,.18)}
 
 .rows{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;background:var(--panel)}
 .row{display:grid;grid-template-columns:34px 1fr 120px 130px 82px;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px}
@@ -190,6 +194,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .btn:hover{border-color:var(--line-2)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#08101f;font-weight:600}
 .btn.primary:hover{background:#5f92ff}
+.btn.danger{background:var(--danger);border-color:var(--danger);color:#1b0d0c;font-weight:600}
+.btn.danger:hover{background:#e87b76}
 .btn[disabled]{opacity:.45;cursor:default}
 .btn[disabled]:hover{border-color:var(--line)}
 
