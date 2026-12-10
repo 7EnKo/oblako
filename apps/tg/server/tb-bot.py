@@ -34,9 +34,11 @@ import uuid
 import zipfile
 from html import escape as esc_html
 
+# Проверка сертификата включена. Соединение идёт по нужному адресу, но TLS-имя
+# узла передаётся настоящее (см. TlsTo), поэтому сертификат проверяется штатно.
+# Отключать проверку нельзя: в запросах к Telegram идёт токен бота, а к своему
+# серверу — заголовок с паролем, и при перехвате трафика утекает и то и другое.
 CTX = ssl.create_default_context()
-CTX.check_hostname = False
-CTX.verify_mode = ssl.CERT_NONE
 
 CONFIG_PATH = os.environ.get('TB_BOT_CONFIG', '/etc/tb-bot/config.json')
 
