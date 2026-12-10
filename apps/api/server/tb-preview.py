@@ -1,12 +1,9 @@
-import zlib
-import subprocess
-import re
-import time
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Локальный помощник просмотра: скачивает файл беседы по внутренней ссылке службы,
    разбирает архив или отдаёт текст. Слушает только 127.0.0.1."""
-import base64, hashlib, io, json, os, re, time, zipfile
+import base64, hashlib, io, json, os, re, subprocess, time, zipfile, zlib
+import ipaddress
 import urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -144,6 +141,31 @@ def decode(u):
     return base64.urlsafe_b64decode(u + pad).decode('utf-8', 'strict')
 
 
+# Сеть оператора (CGNAT) и служебные диапазоны, куда ходить нельзя.
+_CGNAT = ipaddress.ip_network('100.64.0.0/10')
+
+
+def _internal_host(host):
+    """Адрес внутри машины или местной сети — по такому ходить запрещено.
+       Проверяем и имена, и числовые адреса, включая IPv6: иначе список
+       разрешённых адресов обходится записью вида [::1]."""
+    h = (host or '').strip().strip('[]').rstrip('.').lower()
+    if not h or h == 'localhost' or h.endswith('.localhost'):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        else:
+            return (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_unspecified or ip.is_multicast)
+    return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+            or ip.is_unspecified or ip.is_multicast or ip in _CGNAT)
+
+
 def allowed(url):
     try:
         sp = urllib.parse.urlsplit(url)
@@ -152,7 +174,7 @@ def allowed(url):
     if sp.scheme not in ('http', 'https'):
         return False
     host = (sp.hostname or '').lower()
-    if not host or host in ('localhost',) or re.match(r'^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)', host):
+    if _internal_host(host):
         return False
     signed = 'X-Goog-Signature' in sp.query
     if signed or host.endswith('.googleapis.com') or host.endswith('.terabox.best'):
@@ -260,7 +282,12 @@ def _pull(url, cookie='', depth=0):
     if st in (301, 302, 303, 307, 308) and depth < 3:
         loc = head.get('location') or ''
         if loc:
-            return _pull(urllib.parse.urljoin(url, loc), cookie, depth + 1)
+            nxt = urllib.parse.urljoin(url, loc)
+            # Адрес перехода проверяем так же, как первый: иначе достаточно
+            # открытого перехода на разрешённом узле, чтобы попасть внутрь.
+            if not allowed(nxt):
+                raise ValueError('переход на посторонний адрес')
+            return _pull(nxt, cookie, depth + 1)
     if st >= 400:
         raise ValueError('служба ответила %d' % st)
     return body
@@ -310,8 +337,12 @@ def open_upstream(url, cookie='', headers=None, depth=0):
             except Exception:
                 pass
             if loc and depth < 4:
-                return open_upstream(urllib.parse.urljoin('https://' + host + path_q, loc),
-                                     cookie, headers, depth + 1)
+                nxt = urllib.parse.urljoin('https://' + host + path_q, loc)
+                # Переход тоже проверяем: подставленное имя узла не должно
+                # уводить запрос на посторонний адрес.
+                if not allowed(nxt):
+                    raise ValueError('переход на посторонний адрес')
+                return open_upstream(nxt, cookie, headers, depth + 1)
             raise ValueError('служба ответила %d' % r.status)
         if r.status >= 400:
             try:
@@ -486,7 +517,10 @@ def fetch(url, cookie=''):
             st, head, body = _hop('www.terabox.best', path_q, cookie, host_header=host)
             if st in (301, 302, 303, 307, 308):
                 loc = head.get('location') or ''
-                data = _pull(urllib.parse.urljoin('https://' + host + path_q, loc), cookie) if loc else None
+                nxt = urllib.parse.urljoin('https://' + host + path_q, loc) if loc else ''
+                if nxt and not allowed(nxt):
+                    raise ValueError('переход на посторонний адрес')
+                data = _pull(nxt, cookie) if nxt else None
             elif st < 400:
                 data = body
             else:
@@ -530,34 +564,63 @@ def _range(u, cookie='', first=None, last=None, depth=0):
     tmp = tempfile.NamedTemporaryFile(delete=False)
     tmp.close()
     hdr = tmp.name + '.h'
-    cmd = ['curl', '-sS', '-L', '--max-time', '180', '-A', 'Mozilla/5.0',
-           '-e', 'https://www.terabox.com/', '-D', hdr, '-o', tmp.name]
+    ck = ''
     if cookie:
-        cmd += ['-H', 'Cookie: ' + cookie]
-    if rng:
-        cmd += ['-r', rng]
-    cmd.append(u)
-    try:
-        subprocess.run(cmd, capture_output=True, text=True)
-    except Exception as e:
-        raise ValueError('не смог спросить узел: %s' % type(e).__name__)
-    head = ''
-    body = b''
-    try:
-        head = open(hdr, encoding='utf-8', errors='replace').read()
-    except Exception:
-        pass
-    try:
-        body = open(tmp.name, 'rb').read()
-    except Exception:
-        pass
-    for f in (tmp.name, hdr):
+        # Печенья кладём в отдельный файл, а не в командную строку: аргументы
+        # видны в списке процессов любому местному пользователю.
+        ck = tmp.name + '.ck'
+        fd = os.open(ck, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write('Cookie: ' + cookie + '\n')
+
+    def _once(addr):
+        """Один запрос без следования переходам: переход разбираем сами."""
+        cmd = ['curl', '-sS', '--max-time', '180', '-A', 'Mozilla/5.0',
+               '-e', 'https://www.terabox.com/', '-D', hdr, '-o', tmp.name]
+        if ck:
+            cmd += ['-H', '@' + ck]
+        if rng:
+            cmd += ['-r', rng]
+        cmd.append(addr)
         try:
-            os.remove(f)
+            subprocess.run(cmd, capture_output=True, text=True)
+        except Exception as e:
+            raise ValueError('не смог спросить узел: %s' % type(e).__name__)
+        try:
+            h = open(hdr, encoding='utf-8', errors='replace').read()
         except Exception:
-            pass
-    codes = re.findall(r'^HTTP/[0-9.]+ (\d{3})', head, re.M)
-    st = int(codes[-1]) if codes else 0
+            h = ''
+        try:
+            b = open(tmp.name, 'rb').read()
+        except Exception:
+            b = b''
+        codes = re.findall(r'^HTTP/[0-9.]+ (\d{3})', h, re.M)
+        return (int(codes[-1]) if codes else 0), h, b
+
+    try:
+        u_cur = u
+        st, head, body = _once(u_cur)
+        hop = 0
+        # Переходы разбираем сами: curl -L пошёл бы куда угодно, включая
+        # внутренние службы машины, — а адрес перехода надо проверять.
+        while st in (301, 302, 303, 307, 308) and hop < 4:
+            m_loc = re.search(r'^Location:\s*(\S+)', head, re.I | re.M)
+            loc = m_loc.group(1) if m_loc else ''
+            if not loc:
+                break
+            nxt = urllib.parse.urljoin(u_cur, loc)
+            if not allowed(nxt):
+                raise ValueError('переход на посторонний адрес')
+            u_cur = nxt
+            hop += 1
+            st, head, body = _once(u_cur)
+    finally:
+        for f in (tmp.name, hdr, ck):
+            try:
+                if f:
+                    os.remove(f)
+            except Exception:
+                pass
     total = 0
     m = re.search(r'Content-Range:\s*bytes\s+\d+-\d+/(\d+)', head, re.I)
     if m:
@@ -1346,7 +1409,32 @@ def _session_page(srv):
     srv.wfile.write(body)
 
 
+def _same_origin(srv):
+    """Пришёл ли запрос со своей же страницы.
+
+    Смена сессии — действие, которое меняет доступ ко всем файлам аккаунта,
+    поэтому принимать его с чужого сайта нельзя: браузер сам приложит к такому
+    запросу учётные данные входа, и подделанная форма сработает.
+    """
+    host = (srv.headers.get('Host') or '').split(':')[0].strip().lower()
+    if not host:
+        return False
+    for name in ('Origin', 'Referer'):
+        val = srv.headers.get(name) or ''
+        if not val:
+            continue
+        try:
+            sp = urllib.parse.urlsplit(val)
+        except Exception:
+            return False
+        if (sp.hostname or '').lower() == host:
+            return True
+    return False
+
+
 def _session_save(srv):
+    if not _same_origin(srv):
+        return _session_reply(srv, 'Запрос пришёл не со страницы сессии — ничего не менял.')
     n = int(srv.headers.get('Content-Length') or 0)
     raw = srv.rfile.read(n).decode('utf-8', 'replace') if n else ''
     sess = (urllib.parse.parse_qs(raw).get('sess') or [''])[0].strip().replace('\n', ' ')

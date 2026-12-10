@@ -2,6 +2,7 @@
 tb-accounts.json
 tb-accounts.conf
 tb-upstream.conf
+tb-purge-token.conf
 *.htpasswd*
 *.cookies
 cookies*.txt
