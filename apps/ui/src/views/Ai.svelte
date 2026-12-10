@@ -237,6 +237,87 @@
     if (sayTimer) clearTimeout(sayTimer);
     sayTimer = setTimeout(() => { sayLine = ''; sayBusy = false; }, 9000);
   }
+  /* ---------- Общий замок беседы ----------
+     Второй вопрос не должен уходить в беседу, где ответ уже пишется — ни из
+     этой вкладки, ни из соседней. Отметку о такой беседе держит служба, а мы
+     ставим её перед отправкой, подтверждаем, пока ответ идёт, и отпускаем,
+     когда он закончился. Если отметок нет (адрес недоступен), отправка
+     работает как раньше. */
+  let lockChat = '';
+  let lockTimer = 0;
+
+  /* Ответ ещё живёт в этой вкладке: пишется свой поток или идёт присмотр. */
+  function lockAlive() {
+    return !!busy || !!tailOpen() || !!freshEmptyTail();
+  }
+
+  /* Признак жизни: пока ответ идёт, отметка не должна истекать. Как только
+     ответ закончился, отметка отпускается сама — иначе беседа осталась бы
+     занятой навсегда. */
+  function startLockBeat() {
+    if (lockTimer) return;
+    const beat = () => {
+      lockTimer = 0;
+      if (!lockChat) return;
+      if (!lockAlive()) { releaseLock(); return; }
+      api.chatPing(lockChat).catch(() => {});
+      lockTimer = setTimeout(beat, 4000);
+    };
+    lockTimer = setTimeout(beat, 4000);
+  }
+
+  /* Взять беседу под себя. Отметку чужой вкладки не отбираем. */
+  async function holdLock(cid) {
+    if (demo || !cid || !lockAlive()) return false;
+    if (lockChat !== cid) {
+      const r = await api.chatPing(cid).catch(() => null);
+      if (!(r && r.ok && r.mine)) return false;
+      const old = lockChat;
+      lockChat = cid;
+      if (old && old !== cid) api.chatFree(old).catch(() => {});
+    }
+    startLockBeat();
+    return true;
+  }
+
+  function releaseLock() {
+    if (lockTimer) { clearTimeout(lockTimer); lockTimer = 0; }
+    const cid = lockChat;
+    lockChat = '';
+    if (cid) api.chatFree(cid).catch(() => {});
+  }
+
+  /* Перед отправкой вопроса: не идёт ли в этой беседе другой ответ. */
+  async function lockBeforeSend() {
+    if (demo || !chatId) return true;
+    if (lockChat === chatId) return true;
+    const st = await api.chatState(chatId).catch(() => null);
+    if (!(st && st.ok)) return true;
+    /* Слово самой службы: ответ в этой беседе пишется прямо сейчас. */
+    const svc = await api.agentAnswerState(chatId).catch(() => null);
+    if (svc && svc.ok && svc.running) {
+      say('В этой беседе уже идёт ответ — дождитесь его окончания');
+      return false;
+    }
+    if (st.busy && !st.mine) {
+      /* Отметка осталась от брошенной попытки: забираем, только если молчит. */
+      const take = await api.chatSteal(chatId).catch(() => null);
+      if (!(take && take.ok && take.mine)) {
+        say('В этой беседе уже идёт ответ — дождитесь его окончания');
+        return false;
+      }
+      say('Прежний ответ в этой беседе оборвался — продолжаю с нового вопроса');
+    }
+    const cl = await api.chatClaim(chatId).catch(() => null);
+    if (cl && cl.ok && cl.busy && !cl.mine) {
+      say('В этой беседе уже идёт ответ — дождитесь его окончания');
+      return false;
+    }
+    lockChat = chatId;
+    startLockBeat();
+    return true;
+  }
+
   let upVerify = $state(false);
   let dragging = $state(false);
   let dragDepth = 0;
@@ -1765,6 +1846,7 @@
        живым и даём кнопку «Остановить». Дальше присмотр ведёт живой вид. */
     if (liveTakeOver(d)) return;
     if (recheckId !== token) { recheckId = token; recheckTries = 0; }
+      if (!lockChat && d.chatId) holdLock(d.chatId);
     const step = () => {
       recheckTimer = 0;
       if (currentId !== token) return;
@@ -3720,6 +3802,7 @@
     return {
       onBytes: () => {
         if (currentId !== token) return;
+        if (!lockChat && chatId) holdLock(chatId);
         lastByteAt = Date.now();
       },
       onMeta: (meta) => {
@@ -3728,6 +3811,7 @@
         /* Связь поднялась и заговорила — счёт попыток начинаем заново: иначе
            длинный ответ (десятки минут) исчерпал бы их и лента снова замерла. */
         streamAttachTries = 0;
+        if (meta.chatId) holdLock(meta.chatId);
         if (meta.chatId) chatId = meta.chatId;
         if (meta.queryId) queryId = meta.queryId;
         if (meta.messageId) messageId = meta.messageId;
@@ -3842,6 +3926,7 @@
             liveDraftText = String(_lastM.text || '');
             try { liveDraftSteps = slimSteps(_lastM.steps); } catch (e) { liveDraftSteps = null; }
           }
+          releaseLock();
           try { setInflight(d); } catch (e) { /* без памяти */ }
         } else {
           clearInflight(d);
@@ -4129,6 +4214,8 @@
   async function send(textArg, attsArg, opts) {
     const text = String(textArg === undefined ? input : textArg).trim();
     if (!text || busy || gate) return false;
+    /* Прежде чем отправлять: не идёт ли в этой беседе другой ответ. */
+    if (!(await lockBeforeSend())) return false;
     input = '';
     tick().then(grow);
     livePaintText = null;
@@ -4501,6 +4588,7 @@
     if (recoverMid) patch(recoverMid, (m) => { if (!String(m.text || '').trim()) m.status = 'stopped'; }, false);
     endRecover();
     closeStream();
+    releaseLock();
     const ids = { chatId: chatId, queryId: queryId, messageId: messageId };
     patchLast((m) => { m.status = 'stopped'; m.steps = closeSteps(m.steps); });
     busy = false;

@@ -2608,6 +2608,57 @@ export async function findChatByQuestion(question, tries) {
   return null;
 }
 
+/* ---------- Общий замок беседы ----------
+   Ответ по беседе служба ведёт в одиночку. Если вопрос в одну и ту же беседу
+   уйдёт сразу из двух вкладок, они начнут мешать друг другу. Поэтому вкладки
+   договариваются между собой через саму службу: первая ставит отметку «эту
+   беседу веду я» и время от времени подтверждает, что ответ ещё идёт; вторая
+   видит отметку и не отправляет вопрос. Если отметок нет (адрес недоступен
+   или закрыт входом), всё работает как раньше — вопрос уходит без ожидания.
+   Номер вкладки живёт в памяти одной вкладки браузера, поэтому перезагрузка
+   страницы не превращает вкладку в «чужую». */
+
+const LOCK_BASE = '/tbaichat/';
+const lockId = () => {
+  try {
+    let id = sessionStorage.getItem('tb_ai_tab');
+    if (!id) {
+      id = 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      sessionStorage.setItem('tb_ai_tab', id);
+    }
+    return id;
+  } catch (e) { return 'w' + Math.random().toString(36).slice(2, 10); }
+};
+export const LOCK_TAB = lockId();
+
+async function lockAsk(act, chatId) {
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const tm = ctl ? setTimeout(() => { try { ctl.abort(); } catch (e) { /* уже закрыт */ } }, 4000) : 0;
+  try {
+    const state = act === 'state';
+    const res = await fetch(LOCK_BASE + act + (state ? '?' + enc({ chat: chatId, who: LOCK_TAB }) : ''), {
+      method: state ? 'GET' : 'POST',
+      credentials: 'same-origin',
+      headers: state
+        ? { Accept: 'application/json' }
+        : { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: state ? undefined : JSON.stringify({ chat: chatId, who: LOCK_TAB }),
+      signal: ctl ? ctl.signal : undefined
+    });
+    if (!res.ok) return { ok: false, off: true };
+    const data = await res.json();
+    return data && typeof data === 'object' ? data : { ok: false, off: true };
+  } catch (e) {
+    return { ok: false, off: true };
+  } finally { if (tm) clearTimeout(tm); }
+}
+
+export const chatState = (chatId) => lockAsk('state', chatId);
+export const chatClaim = (chatId) => lockAsk('claim', chatId);
+export const chatSteal = (chatId) => lockAsk('steal', chatId);
+export const chatPing = (chatId) => lockAsk('ping', chatId);
+export const chatFree = (chatId) => lockAsk('free', chatId);
+
 /* Внутреннее событие ответа (что именно прислала служба в этом кадре). */
 function stepPayload(frame) {
   if (!frame || typeof frame !== 'object') return null;
