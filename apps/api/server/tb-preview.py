@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Локальный помощник просмотра: скачивает файл беседы по внутренней ссылке службы,
    разбирает архив или отдаёт текст. Слушает только 127.0.0.1."""
-import base64, hashlib, io, json, os, re, subprocess, time, zipfile, zlib
+import base64, hashlib, io, json, os, re, subprocess, threading, time, zipfile, zlib
 import ipaddress
 import urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +13,15 @@ MAXBYTES = 300 * 1024 * 1024
 CACHE_TTL = 1800
 NGINX_CACHE = '/var/cache/nginx/tbfiles'   # копии файлов беседы у веб-сервера
 PURGE_TOKEN_FILE = '/etc/tb-purge.token'  # слово-ключ для очистки кэшей
+
+# Отметка «в беседе идёт ответ»: страницы узнают о занятости беседы отсюда,
+# а не из своей памяти. Пока владелец отметки подаёт признаки жизни, чужой
+# вопрос в ту же беседу не уходит; замолчавшую отметку можно забрать, но
+# только когда сама служба говорит, что ответа в беседе уже нет.
+AI_BUSY = {}              # ключ «аккаунт:беседа» -> {начало, признак жизни, метка вкладки}
+AI_BUSY_TTL = 180         # сколько секунд молчания — и отметка считается брошенной
+AI_BUSY_STALE = 25        # раньше этого срока чужую отметку не забираем
+AI_BUSY_LOCK = threading.Lock()
 MAXTEXT = 400000
 TEXT_STEP = 4 * 1024 * 1024     # порция догрузки большого текста: крупнее — значит меньше остановок
 HEAD_BYTES = 400000          # сколько байт читаем от начала: и вид файла, и начало текста
@@ -988,6 +997,60 @@ def entry_text(data, name):
     return (t, 'text') if t else ('', 'other')
 
 
+def _ai_body(srv):
+    """Тело запроса отметки: маленький набор полей, ничего лишнего."""
+    n = int(srv.headers.get('Content-Length') or 0)
+    raw = srv.rfile.read(n).decode('utf-8', 'replace') if n else ''
+    try:
+        d = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def _ai_busy(acc, chat, who, act):
+    """Отметка о беседе, в которой пишется ответ.
+       Действия: state — спросить, claim — занять, steal — забрать брошенную,
+       ping — подать признак жизни, free — отпустить."""
+    now = time.time()
+    key = acc + ":" + chat
+    with AI_BUSY_LOCK:
+        for k in [k for k in AI_BUSY if now - AI_BUSY[k]['seen'] > AI_BUSY_TTL]:
+            AI_BUSY.pop(k, None)
+        cur = AI_BUSY.get(key)
+        mine = bool(cur) and cur.get('by') == who
+        idle = int(now - cur['seen']) if cur else 0
+        if act == 'state':
+            return {'ok': True, 'busy': bool(cur), 'mine': mine, 'idle': idle,
+                    'since': int(cur['at']) if cur else 0}
+        if act == 'free':
+            drop = bool(cur) and (mine or not who)
+            if drop:
+                AI_BUSY.pop(key, None)
+            rest = AI_BUSY.get(key)
+            return {'ok': True, 'busy': bool(rest), 'freed': drop,
+                    'mine': bool(rest) and rest.get('by') == who}
+        if act in ('claim', 'steal'):
+            if cur and not mine:
+                # Живой владелец отметки или слишком свежая отметка — не трогаем.
+                if act != 'steal' or idle < AI_BUSY_STALE:
+                    return {'ok': True, 'busy': True, 'mine': False, 'idle': idle,
+                            'since': int(cur['at'])}
+            start = cur['at'] if mine else now
+            AI_BUSY[key] = {'at': start, 'seen': now, 'by': who}
+            return {'ok': True, 'busy': False, 'mine': True, 'since': int(start)}
+        if act == 'ping':
+            if cur and not mine:
+                return {'ok': True, 'busy': True, 'mine': False, 'idle': idle,
+                        'since': int(cur['at'])}
+            if cur:
+                cur['seen'] = now
+                return {'ok': True, 'busy': False, 'mine': True, 'since': int(cur['at'])}
+            AI_BUSY[key] = {'at': now, 'seen': now, 'by': who}
+            return {'ok': True, 'busy': False, 'mine': True, 'since': int(now)}
+    return {'ok': False, 'error': 'непонятное действие'}
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -1010,6 +1073,27 @@ class H(BaseHTTPRequestHandler):
 
     def js(self, obj, code=200):
         self.send(code, json.dumps(obj, ensure_ascii=False))
+
+    def _ai_chat(self, act, d=None):
+        """Занятость беседы. Слушаем только через веб-сервер: он же
+           подставляет номер аккаунта, поэтому беседы разных аккаунтов не
+           смешиваются."""
+        try:
+            if self.client_address[0] not in ('127.0.0.1', '::1', 'localhost'):
+                return self.js({'ok': False, 'error': 'только с самой машины'}, 403)
+        except Exception:
+            return self.js({'ok': False, 'error': 'только с самой машины'}, 403)
+        d = d if isinstance(d, dict) else {}
+        chat = str(d.get('chat') or '').strip()[:64]
+        who = str(d.get('who') or '').strip()[:64]
+        acc = (self.headers.get('X-Tb-Account') or '').strip()[:32] or '-'
+        if not chat:
+            return self.js({'ok': False, 'error': 'нет номера беседы'}, 400)
+        out = _ai_busy(acc, chat, who, act)
+        if act in ('claim', 'steal', 'free'):
+            _log('отметка беседы:', act, 'занята' if out.get('busy') else 'свободна',
+                 'аккаунт', acc, 'беседа', chat[-6:])
+        return self.js(out)
 
     def stream_file(self, u, name):
         """Файл уходит в браузер сразу, с именем из ответа службы. Небольшие
@@ -1153,6 +1237,14 @@ class H(BaseHTTPRequestHandler):
         sp = urllib.parse.urlsplit(self.path)
         if sp.path in ("/session", "/tbview/session"):
             return _session_save(self)
+        if sp.path.rstrip('/') in ("/claim", "/tbaichat/claim"):
+            return self._ai_chat('claim', _ai_body(self))
+        if sp.path.rstrip('/') in ("/steal", "/tbaichat/steal"):
+            return self._ai_chat('steal', _ai_body(self))
+        if sp.path.rstrip('/') in ("/ping", "/tbaichat/ping"):
+            return self._ai_chat('ping', _ai_body(self))
+        if sp.path.rstrip('/') in ("/free", "/tbaichat/free"):
+            return self._ai_chat('free', _ai_body(self))
         if sp.path.rstrip('/') in ("/purge", "/tbview/purge"):
             return self._purge(sp)
         self.send_response(405)
@@ -1189,6 +1281,10 @@ class H(BaseHTTPRequestHandler):
         _log("запрос GET", self.path[:200], "от", self.client_address[0])
         if urllib.parse.urlsplit(self.path).path in ("/session", "/tbview/session"):
             return _session_page(self)
+        if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/state", "/tbaichat/state"):
+            _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self._ai_chat('state', {'chat': (_q.get('chat') or [''])[0],
+                                           'who': (_q.get('who') or [''])[0]})
         sp = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(sp.query)
         if sp.path.rstrip('/') in ('', '/tbview'):
