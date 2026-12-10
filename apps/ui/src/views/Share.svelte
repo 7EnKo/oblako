@@ -2,6 +2,7 @@
   import { stopPropagation } from 'svelte/legacy';
 
   import { onMount } from 'svelte';
+  import { base } from '$app/paths';
   import * as api from '../lib/api.js';
   import { sizeText } from '../lib/aiAttach.js';
 
@@ -177,7 +178,7 @@
       <div class="share-actions">
         {#if dl}<a class="btn primary" href={dl} download={name || true}>Скачать</a>{/if}
         {#if site}<a class="btn" href={site} target="_blank" rel="noreferrer">Открыть отдельной страницей</a>{/if}
-        <a class="btn" href="/cloud/#/files/">Мои файлы</a>
+        <a class="btn" href={base + '/files/'}>Мои файлы</a>
       </div>
     </div>
 

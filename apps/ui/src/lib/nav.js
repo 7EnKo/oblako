@@ -5,6 +5,7 @@
 
 import { writable } from 'svelte/store';
 import { goto } from '$app/navigation';
+import { base } from '$app/paths';
 import { join } from './format.js';
 
 /* Открытый для просмотра свой файл: { item, dir, hidden } или null.
@@ -16,7 +17,7 @@ export const viewer = writable(null);
    оставалась разделителем сегментов, а не попадала в адрес как «%2F». */
 export function dirUrl(dir) {
   const parts = String(dir || '/').split('/').filter(Boolean).map(encodeURIComponent);
-  return '/files' + (parts.length ? '/' + parts.join('/') : '');
+  return base + '/files' + (parts.length ? '/' + parts.join('/') : '');
 }
 
 export function openDir(dir) {
@@ -45,7 +46,7 @@ export function closeViewer() {
 /* Поиск: запрос уходит отдельным сегментом адреса. */
 export function openSearch(q) {
   const s = String(q || '').trim();
-  if (s) goto('/search/' + encodeURIComponent(s));
+  if (s) goto(base + '/search/' + encodeURIComponent(s));
 }
 
 /* Режим предпросмотра включается пометкой ?demo=1 в адресе и переживает
