@@ -3,7 +3,7 @@
   import { page } from '$app/stores';
   import Share from '../../../views/Share.svelte';
 
-  $: arg = $page.params.rest || '';
+  let arg = $derived($page.params.rest || '');
 </script>
 
 <Share {arg} />

@@ -1,4 +1,6 @@
 <script>
+  import { run, stopPropagation, preventDefault } from 'svelte/legacy';
+
   /* Оболочка приложения: боковая панель, шапка и общее окно показа файла.
      Раньше всё это лежало в App.svelte вместе с разбором адреса «#/…».
      Теперь разделы — отдельные страницы SvelteKit, а оболочка остаётся
@@ -13,48 +15,34 @@
   import { viewer, demoFrom, openDir, openSearch, hideViewer, showViewer, closeViewer } from '../lib/nav.js';
   import * as accounts from '../lib/accounts.js';
   import '../app.css';
+  /**
+   * @typedef {Object} Props
+   * @property {import('svelte').Snippet} [children]
+   */
+
+  /** @type {Props} */
+  let { children } = $props();
 
   /* Чистим снимки бесед от прошлых сборок до первой отрисовки. */
   try { wipeSnapshots(); } catch (e) { /* необязательно */ }
 
-  let me = null;
-  let navOpen = false;
+  let me = $state(null);
+  let navOpen = $state(false);
   /* Беседа ИИ-агента, которую держим открытой при переходах по разделам. */
-  let aiChat = '';
+  let aiChat = $state('');
   /* Заходили ли уже на ИИ-агента: собираем его только после первого захода,
      чтобы на других разделах он не заводил пустую беседу. Сборка приходит
      отдельным куском — на остальных разделах её не загружаем. */
-  let aiSeen = false;
-  let AiComp = null;
+  let aiSeen = $state(false);
+  let AiComp = $state(null);
   /* Окно показа файла весит больше всего остального: разбор документов, показ
      PDF и подсветка кода. Собираем его отдельным куском при первом открытии
      файла, чтобы на остальных разделах он не загружался. */
-  let FvComp = null;
-  let fvSeen = false;
-  let query = '';
+  let FvComp = $state(null);
+  let fvSeen = $state(false);
+  let query = $state('');
 
-  /* Адрес без основы сайта: раздел узнаём по нему. */
-  $: path = ($page.url.pathname || '/').replace(/\/+$/, '') || '/';
-  $: rel = base && path.indexOf(base) === 0 ? (path.slice(base.length) || '/') : path;
-  $: name =
-    rel === '/favorites' ? 'favorites' :
-    rel === '/trash' ? 'trash' :
-    rel === '/convert' ? 'convert' :
-    rel.indexOf('/search') === 0 ? 'search' :
-    rel.indexOf('/share') === 0 ? 'share' :
-    rel.indexOf('/ai') === 0 ? 'ai' : 'files';
-  $: route = { name };
-  $: demo = demoFrom($page.url);
-  $: api.setDemo(demo);
 
-  $: initial = (me && me.name ? me.name.trim().charAt(0) : '?').toUpperCase();
-  $: isFiles = route.name === 'files';
-  /* Разделы с файлами: только тут есть поиск и окно показа файла. */
-  $: fileCtx = route.name === 'files' || route.name === 'favorites' || route.name === 'search';
-  /* Помним беседу, открытую у ИИ-агента, чтобы переходы по разделам её не сбрасывали. */
-  $: if (route.name === 'ai' && $page.params.chat) aiChat = $page.params.chat;
-  $: if (route.name === 'ai' && !aiSeen) loadAi();
-  $: if ($viewer && !fvSeen) loadViewer();
 
   function loadViewer() {
     fvSeen = true;
@@ -73,7 +61,7 @@
   /* Крестики удаления у бесед: их показ включается отдельной кнопкой рядом
      с «+». Сама кнопка ничего не удаляет — только показывает и снова прячет
      крестики. Выбор помним, чтобы он не сбрасывался при обновлении. */
-  let delShow = false;
+  let delShow = $state(false);
   try { delShow = localStorage.getItem('ai.chats.crosses') === '1'; } catch (e) { delShow = false; }
   function toggleDel() {
     delShow = !delShow;
@@ -83,19 +71,19 @@
   /* Аккаунты: список, выбор и добавление нового. Наборы печенек лежат на
      сервере, страница держит только пометку выбранного — поэтому смена
      происходит сразу и без повторного входа. */
-  let acctOpen = false;
-  let acctList = [];
+  let acctOpen = $state(false);
+  let acctList = $state([]);
   /* Счётчики занятого места по аккаунтам: берём по разу на открытие списка. */
-  let acctQuota = {};
-  let acctQBusy = false;
+  let acctQuota = $state({});
+  let acctQBusy = $state(false);
   /* Куда поставить список аккаунтов: под иконкой в левой панели. */
-  let acctAt = { left: 0, top: 0 };
-  let acctPick = accounts.currentPick();
-  let acctForm = false;
-  let acctLabel = '';
-  let acctCookie = '';
-  let acctErr = '';
-  let acctBusy = false;
+  let acctAt = $state({ left: 0, top: 0 });
+  let acctPick = $state(accounts.currentPick());
+  let acctForm = $state(false);
+  let acctLabel = $state('');
+  let acctCookie = $state('');
+  let acctErr = $state('');
+  let acctBusy = $state(false);
 
   async function loadAccts() {
     try {
@@ -346,6 +334,35 @@
   /* При переходе между разделами меню на узком экране закрываем — так же,
      как это делал прежний переход по «#/…». */
   afterNavigate(() => { navOpen = false; });
+  /* Адрес без основы сайта: раздел узнаём по нему. */
+  let path = $derived(($page.url.pathname || '/').replace(/\/+$/, '') || '/');
+  let rel = $derived(base && path.indexOf(base) === 0 ? (path.slice(base.length) || '/') : path);
+  let name =
+    $derived(rel === '/favorites' ? 'favorites' :
+    rel === '/trash' ? 'trash' :
+    rel === '/convert' ? 'convert' :
+    rel.indexOf('/search') === 0 ? 'search' :
+    rel.indexOf('/share') === 0 ? 'share' :
+    rel.indexOf('/ai') === 0 ? 'ai' : 'files');
+  let route = $derived({ name });
+  let demo = $derived(demoFrom($page.url));
+  run(() => {
+    api.setDemo(demo);
+  });
+  let initial = $derived((me && me.name ? me.name.trim().charAt(0) : '?').toUpperCase());
+  let isFiles = $derived(route.name === 'files');
+  /* Разделы с файлами: только тут есть поиск и окно показа файла. */
+  let fileCtx = $derived(route.name === 'files' || route.name === 'favorites' || route.name === 'search');
+  /* Помним беседу, открытую у ИИ-агента, чтобы переходы по разделам её не сбрасывали. */
+  run(() => {
+    if (route.name === 'ai' && $page.params.chat) aiChat = $page.params.chat;
+  });
+  run(() => {
+    if (route.name === 'ai' && !aiSeen) loadAi();
+  });
+  run(() => {
+    if ($viewer && !fvSeen) loadViewer();
+  });
 </script>
 
 <svelte:head>
@@ -360,12 +377,12 @@
            рядом со словами «Моё облако». Список раскрывается под ней. -->
       <div class="acct">
         <button class="avatar" title={me ? me.name : 'Гость'} aria-haspopup="true" aria-expanded={acctOpen}
-                on:click|stopPropagation={toggleAccts}>{initial}</button>
+                onclick={stopPropagation(toggleAccts)}>{initial}</button>
       {#if acctOpen}
-        <div class="acct-menu" style="left:{acctAt.left}px;top:{acctAt.top}px" on:click|stopPropagation={() => {}}>
+        <div class="acct-menu" style="left:{acctAt.left}px;top:{acctAt.top}px" onclick={stopPropagation(() => {})}>
           <div class="acct-cap">Аккаунты</div>
           {#each acctList as a (a.id)}
-            <button class="acct-row" class:on={String(acctPick) === String(a.id)} on:click={() => pickAcct(a.id)}>
+            <button class="acct-row" class:on={String(acctPick) === String(a.id)} onclick={() => pickAcct(a.id)}>
               <span class="acct-num">{a.id}</span>
               <span class="acct-txt">
                 <span class="acct-name">{a.name || a.label || ('Аккаунт ' + a.id)}</span>
@@ -394,13 +411,13 @@
                         placeholder="Строка печенек этого аккаунта: ndus=…; browserid=…; csrfToken=…"></textarea>
               {#if acctErr}<div class="acct-err">{acctErr}</div>{/if}
               <div class="acct-acts">
-                <button class="btn primary" on:click={saveAcct} disabled={acctBusy}>Добавить</button>
-                <button class="btn" on:click={() => { acctForm = false; acctErr = ''; }}>Отмена</button>
+                <button class="btn primary" onclick={saveAcct} disabled={acctBusy}>Добавить</button>
+                <button class="btn" onclick={() => { acctForm = false; acctErr = ''; }}>Отмена</button>
               </div>
               <div class="acct-hint">Войдите в нужный аккаунт на самом сайте, скопируйте его строку печенек и вставьте сюда — аккаунт появится в списке и станет доступен для переключения.</div>
             </div>
           {:else}
-            <button class="acct-row" on:click={() => { acctForm = true; acctErr = ''; }}>
+            <button class="acct-row" onclick={() => { acctForm = true; acctErr = ''; }}>
               <span class="acct-num">+</span>
               <span class="acct-txt">
                 <span class="acct-name">Войти в новый аккаунт</span>
@@ -408,7 +425,7 @@
               </span>
             </button>
           {/if}
-          <button class="acct-row" on:click={openLogin}>
+          <button class="acct-row" onclick={openLogin}>
             <span class="acct-num">↗</span>
             <span class="acct-txt">
               <span class="acct-name">Открыть сайт для входа</span>
@@ -416,7 +433,7 @@
             </span>
           </button>
           {#if acctList.length > 1}
-            <button class="acct-row del" on:click={delAcct} disabled={acctBusy}>
+            <button class="acct-row del" onclick={delAcct} disabled={acctBusy}>
               <span class="acct-num">×</span>
               <span class="acct-txt"><span class="acct-name">Убрать выбранный из списка</span></span>
             </button>
@@ -448,7 +465,7 @@
     </a>
 
     {#if route.name === 'ai' && $msgNav}
-      <button class="nav-item sub" class:on={$msgNav.open} on:click={$msgNav.toggle}>
+      <button class="nav-item sub" class:on={$msgNav.open} onclick={$msgNav.toggle}>
         <span class="ico">💬</span> Мои сообщения
         {#if $msgNav.total}<span class="tag">{$msgNav.total}</span>{/if}
       </button>
@@ -460,26 +477,26 @@
         <span class="chat-tools">
           <button class="mini-btn tiny" class:on={delShow} aria-pressed={delShow}
                   title={delShow ? 'Скрыть крестики удаления у бесед' : 'Показать крестики удаления у бесед'}
-                  on:click|stopPropagation={toggleDel}>
+                  onclick={stopPropagation(toggleDel)}>
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M2.6 4.4h10.8M6.5 4.4V3.2c0-.5.4-.9.9-.9h1.2c.5 0 .9.4.9.9v1.2M4 4.4l.6 8.4c0 .6.5 1 1 1h4.8c.5 0 1-.4 1-1L12 4.4"
                     stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"></path>
               <path d="M6.8 7v4.4M9.2 7v4.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"></path>
             </svg>
           </button>
-          <button class="mini-btn tiny" title="Новый диалог" on:click={$chatNav.create}>+</button>
+          <button class="mini-btn tiny" title="Новый диалог" onclick={$chatNav.create}>+</button>
         </span>
       </div>
       <div class="side-chats">
         {#each $chatNav.items as d (d.id)}
           <div class="side-chat" class:on={d.id === $chatNav.currentId} role="button" tabindex="0"
-               on:click={() => $chatNav.pick(d.id)} on:keydown={(e) => (e.key === 'Enter' ? $chatNav.pick(d.id) : null)}>
+               onclick={() => $chatNav.pick(d.id)} onkeydown={(e) => (e.key === 'Enter' ? $chatNav.pick(d.id) : null)}>
             <span class="sc-text">
               <span class="sc-title">{d.title}</span>
               <span class="mini">{d.line}</span>
             </span>
             {#if delShow}
-              <button class="x" title="Удалить диалог" on:click={(e) => $chatNav.remove(d.id, e)}>✕</button>
+              <button class="x" title="Удалить диалог" onclick={(e) => $chatNav.remove(d.id, e)}>✕</button>
             {/if}
           </div>
         {/each}
@@ -492,7 +509,7 @@
     {#if demo}
       <div class="nav-label">Папки</div>
       {#each demoFolders as name}
-        <button class="nav-item" on:click={() => openDir('/' + name)}>
+        <button class="nav-item" onclick={() => openDir('/' + name)}>
           <span class="ico">📁</span> {name}
         </button>
       {/each}
@@ -510,8 +527,8 @@
   <div class="main">
     {#if fileCtx}
       <header class="top">
-        <button class="burger" on:click={() => (navOpen = !navOpen)} aria-label="Меню">☰</button>
-        <form class="search" on:submit|preventDefault={submitSearch}>
+        <button class="burger" onclick={() => (navOpen = !navOpen)} aria-label="Меню">☰</button>
+        <form class="search" onsubmit={preventDefault(submitSearch)}>
           <span aria-hidden="true">🔍</span>
           <input bind:value={query} placeholder="Поиск по файлам и папкам…" aria-label="Поиск" />
         </form>
@@ -520,7 +537,7 @@
       <!-- На других разделах строки шапки нет: на узком экране тут остаётся
            только кнопка меню, а беседа занимает освободившееся место. -->
       <header class="top slim">
-        <button class="burger" on:click={() => (navOpen = !navOpen)} aria-label="Меню">☰</button>
+        <button class="burger" onclick={() => (navOpen = !navOpen)} aria-label="Меню">☰</button>
       </header>
     {/if}
 
@@ -531,7 +548,7 @@
 
       <!-- Здесь рисуется раздел: файлы, поиск, избранное, корзина,
            преобразование или общая ссылка. -->
-      <slot />
+      {@render children?.()}
 
       <!-- ИИ-агент остаётся на странице, когда уходим в другой раздел: уезжает
            за край экрана, но не пересобирается. Поэтому беседа, открытые панели

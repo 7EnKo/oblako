@@ -1,9 +1,17 @@
 <script>
+  import { stopPropagation } from 'svelte/legacy';
+
   import { onMount } from 'svelte';
   import * as api from '../lib/api.js';
   import { sizeText } from '../lib/aiAttach.js';
 
-  export let arg = '';
+  /**
+   * @typedef {Object} Props
+   * @property {string} [arg]
+   */
+
+  /** @type {Props} */
+  let { arg = '' } = $props();
 
   const IMAGE = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'avif', 'heic', 'heif', 'jfif', 'ico'];
   const VIDEO = ['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi', 'wmv', 'flv', '3gp', 'mpeg', 'mpg', 'ts'];
@@ -31,30 +39,30 @@
     return 'other';
   }
 
-  let name = '';
-  let size = 0;
+  let name = $state('');
+  let size = $state(0);
   let docId = '';
-  let raw = '';
-  let site = '';
-  let busy = true;
-  let inside = false;
-  let note = '';
-  let text = '';
-  let entries = [];
-  let tab = '';
-  let tabText = '';
+  let raw = $state('');
+  let site = $state('');
+  let busy = $state(true);
+  let inside = $state(false);
+  let note = $state('');
+  let text = $state('');
+  let entries = $state([]);
+  let tab = $state('');
+  let tabText = $state('');
   let direct = false;   // (не используется: к службе напрямую не обращаемся)
-  let next = null;      // с какого места продолжать большой текст
-  let total = 0;        // сколько всего в файле
-  let moreBusy = false;
+  let next = $state(null);      // с какого места продолжать большой текст
+  let total = $state(0);        // сколько всего в файле
+  let moreBusy = $state(false);
 
-  $: kind = kindOf(name);
-  $: ext = extName(name);
-  $: helper = raw ? api.blobUrl(raw, name, '', false) : '';
-  $: src = raw ? helper : '';   // всегда через нашу сторону, без адресов службы
-  $: dl = raw ? api.blobUrl(raw, name, '', true) : '';
-  $: kindLabel = ({ image: 'изображение', video: 'видео', audio: 'звук', pdf: 'документ PDF',
-                    text: 'текстовый файл', archive: 'архив', other: 'файл' })[kind];
+  let kind = $derived(kindOf(name));
+  let ext = $derived(extName(name));
+  let helper = $derived(raw ? api.blobUrl(raw, name, '', false) : '');
+  let src = $derived(raw ? helper : '');   // всегда через нашу сторону, без адресов службы
+  let dl = $derived(raw ? api.blobUrl(raw, name, '', true) : '');
+  let kindLabel = $derived(({ image: 'изображение', video: 'видео', audio: 'звук', pdf: 'документ PDF',
+                    text: 'текстовый файл', archive: 'архив', other: 'файл' })[kind]);
 
   onMount(async () => {
     const p = new URLSearchParams(String(arg || '').replace(/^\?/, ''));
@@ -179,11 +187,11 @@
       {:else if !raw}
         <div class="share-note">{note || 'Файл недоступен.'}</div>
       {:else if kind === 'image'}
-        <img class="pv-media" src={src} alt={name} on:error={mediaErr} />
+        <img class="pv-media" src={src} alt={name} onerror={mediaErr} />
       {:else if kind === 'video'}
-        <video class="pv-media" src={src} controls playsinline on:error={mediaErr}></video>
+        <video class="pv-media" src={src} controls playsinline onerror={mediaErr}></video>
       {:else if kind === 'audio'}
-        <audio class="pv-audio" src={src} controls on:error={mediaErr}></audio>
+        <audio class="pv-audio" src={src} controls onerror={mediaErr}></audio>
       {:else if kind === 'pdf'}
         <iframe class="pdf-frame" src={src} title={name}></iframe>
       {:else if kind === 'text'}
@@ -195,7 +203,7 @@
             <div class="mini" style="margin:8px 0 0">
               Прогружено {sizeText(next)}{#if total} из {sizeText(total)}{/if}{#if moreBusy} · догружаем…{:else} · дальше подгрузится само при прокрутке вниз{/if}
             </div>
-            <button class="btn" style="margin:10px 0 0" on:click={more} disabled={moreBusy}>
+            <button class="btn" style="margin:10px 0 0" onclick={more} disabled={moreBusy}>
               {moreBusy ? 'Догружаем…' : 'Показать продолжение'}
             </button>
           {:else if total}
@@ -212,11 +220,11 @@
             <div class="zip-head">В архиве записей: {entries.length}</div>
             {#each entries as e (e.name)}
               <div class="zip-row" class:on={e.name === tab} role="button" tabindex="0"
-                   on:click={() => openEntry(e.name)} on:keydown={(ev) => (ev.key === 'Enter' ? openEntry(e.name) : null)}>
+                   onclick={() => openEntry(e.name)} onkeydown={(ev) => (ev.key === 'Enter' ? openEntry(e.name) : null)}>
                 <span class="zip-ext">{(extName(e.name) || 'файл').toUpperCase().slice(0, 4)}</span>
                 <span class="zip-name" title={e.name}>{e.name}</span>
                 <span class="zip-size">{sizeText(e.size)}</span>
-                <button class="icon-btn small" title="Скачать запись" on:click|stopPropagation={() => entryDownload(e.name)}>
+                <button class="icon-btn small" title="Скачать запись" onclick={stopPropagation(() => entryDownload(e.name))}>
                   <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                 </button>
               </div>

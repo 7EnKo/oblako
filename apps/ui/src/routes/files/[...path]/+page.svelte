@@ -5,8 +5,8 @@
   import Files from '../../../views/Files.svelte';
   import { openDir, openItem, demoFrom } from '../../../lib/nav.js';
 
-  $: demo = demoFrom($page.url);
-  $: dir = '/' + ($page.params.path || '');
+  let demo = $derived(demoFrom($page.url));
+  let dir = $derived('/' + ($page.params.path || ''));
 </script>
 
 <Files {demo} {dir}

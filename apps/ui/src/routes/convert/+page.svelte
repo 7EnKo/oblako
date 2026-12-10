@@ -3,7 +3,7 @@
   import Convert from '../../views/Convert.svelte';
   import { demoFrom } from '../../lib/nav.js';
 
-  $: demo = demoFrom($page.url);
+  let demo = $derived(demoFrom($page.url));
 </script>
 
 <Convert {demo} />

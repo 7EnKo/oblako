@@ -1,38 +1,51 @@
 <script>
+  import { run, createBubbler, preventDefault, stopPropagation } from 'svelte/legacy';
+
+  const bubble = createBubbler();
   import { createEventDispatcher, onMount } from 'svelte';
   import * as api from '../lib/api.js';
   import { downloadOwn } from '../lib/savefile.js';
   import { humanSize, humanDate, kindOf, chain, plural } from '../lib/format.js';
 
-  export let dir = '/';
-  export let demo = false;
-  export let favorites = false;
-  export let trash = false;
+  /**
+   * @typedef {Object} Props
+   * @property {string} [dir]
+   * @property {boolean} [demo]
+   * @property {boolean} [favorites]
+   * @property {boolean} [trash]
+   */
+
+  /** @type {Props} */
+  let {
+    dir = '/',
+    demo = false,
+    favorites = false,
+    trash = false
+  } = $props();
 
   const dispatch = createEventDispatcher();
 
-  let items = [];
-  let loading = true;
-  let error = '';
-  let notice = '';
-  let view = 'tiles';
-  let sort = 'time';
-  let asc = false;
-  let picked = [];
+  let items = $state([]);
+  let loading = $state(true);
+  let error = $state('');
+  let notice = $state('');
+  let view = $state('tiles');
+  let sort = $state('time');
+  let asc = $state(false);
+  let picked = $state([]);
   /* Размер плиток: чем меньше карточек в ряду, тем крупнее каждая. Ширина
      ряда и высота превью задаются двумя числами — [ширина, высота]. */
   const TILE = { s: [132, 88], m: [178, 112], l: [244, 152] };
-  let tileSize = 'm';
+  let tileSize = $state('m');
   try { const v = localStorage.getItem('tb.tiles'); if (v && TILE[v]) tileSize = v; } catch (e) { /* обычный размер */ }
   function setTile(s) {
     tileSize = s;
     try { localStorage.setItem('tb.tiles', s); } catch (e) { /* необязательно */ }
   }
-  $: tileVars = '--tile-min:' + TILE[tileSize][0] + 'px;--tile-thumb:' + TILE[tileSize][1] + 'px';
   /* У некоторых файлов уменьшенной копии на стороне службы нет вовсе (мелкие
      тексты, часть картинок). Такую плитку показываем значком, а не пустым
      серым прямоугольником. */
-  let noThumb = {};
+  let noThumb = $state({});
 
   async function load() {
     loading = true;
@@ -48,13 +61,7 @@
     loading = false;
   }
 
-  $: if (dir || favorites || trash) load();
 
-  $: shown = sortItems(items, sort, asc);
-  $: crumbs = chain(dir);
-  $: title = trash ? 'Корзина' : (favorites ? 'Избранное' : (crumbs[crumbs.length - 1].name === 'Мои файлы' ? 'Мои файлы' : crumbs[crumbs.length - 1].name));
-  $: folders = items.filter((i) => i.isdir).length;
-  $: filesN = items.length - folders;
 
   function sortItems(list, by, up) {
     const l = list.slice();
@@ -75,17 +82,6 @@
     else picked = picked.filter((x) => x !== item.fs_id);
   }
   const isPicked = (item) => picked.indexOf(item.fs_id) !== -1;
-  /* Набор отмеченных — отдельной переменной. Вид плитки/строки пересобирается
-     только когда меняется то, что видно прямо в разметке: обращение к самому
-     набору из разметки видно сборщику, а вызов помощника — нет, поэтому
-     подсветка без этой переменной не обновлялась до перерисовки списка. */
-  $: pickedSet = new Set(picked);
-  /* Пока отметок нет, у каждого объекта видны кнопки действий. Как только
-     отметка появилась, кнопки у объектов убираем: работа идёт сразу с набором,
-     а для отметки на каждом объекте остаётся обычный флажок. */
-  $: selection = picked.length > 0;
-  $: shownIds = shown.map((i) => i.fs_id);
-  $: allPicked = shownIds.length > 0 && shownIds.every((id) => picked.indexOf(id) !== -1);
   function toggleAll() {
     if (allPicked) picked = picked.filter((id) => shownIds.indexOf(id) === -1);
     else picked = picked.concat(shownIds.filter((id) => picked.indexOf(id) === -1));
@@ -96,7 +92,7 @@
      просил владелец: соседние отметки она не снимает, поэтому набирать можно
      с пропусками. Снять отметку можно флажком или кнопкой «Снять выбор».
      Рамку считаем по видимой части объектов и рисуем поверх окна. */
-  let band = null;      /* рамка, как её рисовать в окне (подрезана по видимой части) */
+  let band = $state(null);      /* рамка, как её рисовать в окне (подрезана по видимой части) */
   let bandC = null;     /* та же рамка в точках содержимого списка — по ним считаем попадания */
   let bandPtr = null;   /* где стоит курсор (координаты окна) */
   let bandBase = [];    /* отметки, к которым добавляем */
@@ -317,12 +313,12 @@
   /* ==================== загрузка файлов в облако ====================
      Три дорожки: кнопкой (выбор в окне системы), перетаскиванием в окно и
      вставкой из буфера обмена. Все три кладут файл в открытую сейчас папку. */
-  let fileEl = null;
-  let upBusy = false;
-  let upName = '';
-  let upPct = 0;
-  let upDone = 0;
-  let upAll = 0;
+  let fileEl = $state(null);
+  let upBusy = $state(false);
+  let upName = $state('');
+  let upPct = $state(0);
+  let upDone = $state(0);
+  let upAll = $state(0);
 
   function pickFiles() {
     if (demo) { notice = 'В предпросмотре загрузка отключена — здесь только вид интерфейса.'; return; }
@@ -337,7 +333,7 @@
   /* Перетаскивание: считаем входы и выходы, иначе подсветка пропадает,
      стоит курсору пройти над вложенной надписью. */
   let dragDepth = 0;
-  let dragging = false;
+  let dragging = $state(false);
   function hasFiles(e) {
     const t = e && e.dataTransfer && e.dataTransfer.types;
     return !!t && Array.prototype.indexOf.call(t, 'Files') >= 0;
@@ -354,7 +350,7 @@
 
   /* Вставка из буфера: снимок экрана или скопированный файл. Обычный текст
      не трогаем — он должен попасть в то поле, где стоит курсор. */
-  let viewEl = null;
+  let viewEl = $state(null);
   function onPaste(e) {
     if (demo) return;
     if (!viewEl || viewEl.offsetParent === null) return;
@@ -426,9 +422,9 @@
   /* ==================== папка, имя, копия, перемещение ==================== */
   /* Одна заслонка на все дела: создание папки, переименование и импорт по
      ссылке. Названия кнопок и подсказки зависят от вида дела. */
-  let dlg = null;   /* { kind: 'folder' | 'rename', input: '', item: null } */
-  let dlgErr = '';
-  let dlgBusy = false;
+  let dlg = $state(null);   /* { kind: 'folder' | 'rename', input: '', item: null } */
+  let dlgErr = $state('');
+  let dlgBusy = $state(false);
 
   function openFolder() {
     if (demo) { notice = 'В предпросмотре создание папки отключено.'; return; }
@@ -465,7 +461,7 @@
 
   /* Выбор папки назначения — для копирования и перемещения. Ходим по папкам
      так же, как по ним ходит список: показываем только папки. */
-  let pk = null;   /* { mode:'copy'|'move', items:[], dir:'/', list:[], busy:false, err:'' } */
+  let pk = $state(null);   /* { mode:'copy'|'move', items:[], dir:'/', list:[], busy:false, err:'' } */
   function openPick(mode, list) {
     if (demo) { notice = 'В предпросмотре копирование и перемещение отключены.'; return; }
     const its = (list || []).filter((i) => i && i.path);
@@ -589,7 +585,7 @@
       notice = (e && e.message) || 'Вернуть из корзины не вышло.';
     }
   }
-  let gone = null;   /* { items: [], all: false, busy: false, err: '' } — уборка навсегда */
+  let gone = $state(null);   /* { items: [], all: false, busy: false, err: '' } — уборка навсегда */
   function openGone(list, all) {
     if (demo) { notice = 'В предпросмотре уборка корзины отключена — здесь только вид интерфейса.'; return; }
     const its = (list || []).filter((i) => i && i.fs_id);
@@ -617,7 +613,7 @@
   /* Удаление: у одиночного объекта — со строки или плитки, у нескольких — из
      нижней панели. Сперва спрашиваем подтверждение: объекты уезжают в
      корзину, откуда их ещё можно вернуть. */
-  let del = null;   /* { items: [], busy: false, err: '' } */
+  let del = $state(null);   /* { items: [], busy: false, err: '' } */
   function openDelete(list) {
     if (demo) { notice = 'В предпросмотре удаление отключено — здесь только вид интерфейса.'; return; }
     const its = (list || []).filter((i) => i && i.path);
@@ -655,17 +651,37 @@
         : 'Облако удаление приняло, но объекты остались на месте — подождите пару минут и повторите.');
     d.busy = false; del = del;
   }
+  let tileVars = $derived('--tile-min:' + TILE[tileSize][0] + 'px;--tile-thumb:' + TILE[tileSize][1] + 'px');
+  run(() => {
+    if (dir || favorites || trash) load();
+  });
+  let shown = $derived(sortItems(items, sort, asc));
+  let crumbs = $derived(chain(dir));
+  let title = $derived(trash ? 'Корзина' : (favorites ? 'Избранное' : (crumbs[crumbs.length - 1].name === 'Мои файлы' ? 'Мои файлы' : crumbs[crumbs.length - 1].name)));
+  let folders = $derived(items.filter((i) => i.isdir).length);
+  let filesN = $derived(items.length - folders);
+  /* Набор отмеченных — отдельной переменной. Вид плитки/строки пересобирается
+     только когда меняется то, что видно прямо в разметке: обращение к самому
+     набору из разметки видно сборщику, а вызов помощника — нет, поэтому
+     подсветка без этой переменной не обновлялась до перерисовки списка. */
+  let pickedSet = $derived(new Set(picked));
+  /* Пока отметок нет, у каждого объекта видны кнопки действий. Как только
+     отметка появилась, кнопки у объектов убираем: работа идёт сразу с набором,
+     а для отметки на каждом объекте остаётся обычный флажок. */
+  let selection = $derived(picked.length > 0);
+  let shownIds = $derived(shown.map((i) => i.fs_id));
+  let allPicked = $derived(shownIds.length > 0 && shownIds.every((id) => picked.indexOf(id) !== -1));
 </script>
 
 <div class="files-view" class:sel={selection} bind:this={viewEl} tabindex="-1"
-     on:pointerdown={bandStart}
-     on:dragstart|preventDefault
-     on:dragenter|preventDefault={dragIn}
-     on:dragover|preventDefault={dragOver}
-     on:dragleave|preventDefault={dragOut}
-     on:drop|preventDefault={dragDrop}>
+     onpointerdown={bandStart}
+     ondragstart={preventDefault(bubble('dragstart'))}
+     ondragenter={preventDefault(dragIn)}
+     ondragover={preventDefault(dragOver)}
+     ondragleave={preventDefault(dragOut)}
+     ondrop={preventDefault(dragDrop)}>
 
-  <input class="hidden-file" type="file" multiple bind:this={fileEl} on:change={onPick} aria-hidden="true" tabindex="-1" />
+  <input class="hidden-file" type="file" multiple bind:this={fileEl} onchange={onPick} aria-hidden="true" tabindex="-1" />
 
   <!-- Рамка выделения: тянется за курсором поверх списка. -->
   {#if band && (Math.abs(band.x1 - band.x0) > 5 || Math.abs(band.y1 - band.y0) > 5)}
@@ -679,7 +695,7 @@
         {#if i === crumbs.length - 1}
           <span class="now">{c.name}</span>
         {:else}
-          <button on:click={() => dispatch('navigate', c.path)}>{c.name}</button>
+          <button onclick={() => dispatch('navigate', c.path)}>{c.name}</button>
         {/if}
       {/each}
     </nav>
@@ -689,9 +705,9 @@
     <h1>{title}</h1>
     <span class="chip">{folders} {plural(folders, 'папка', 'папки', 'папок')} · {filesN} {plural(filesN, 'файл', 'файла', 'файлов')}</span>
     {#if !error && !trash}
-      <button class="chip act-add" on:click={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
+      <button class="chip act-add" onclick={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
       {#if !favorites}
-        <button class="chip act-add" on:click={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
+        <button class="chip act-add" onclick={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
       {/if}
     {/if}
   </div>
@@ -701,34 +717,34 @@
       <div class="tools-l">
         <span class="lbl">Порядок</span>
         <div class="seg">
-          <button class:on={sort === 'time'} on:click={() => setSort('time')} title="Сначала новые; щёлкните ещё раз — перевернётся">по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
-          <button class:on={sort === 'name'} on:click={() => setSort('name')} title="По названию; щёлкните ещё раз — перевернётся">по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
-          <button class:on={sort === 'size'} on:click={() => setSort('size')} title="По размеру; щёлкните ещё раз — перевернётся">по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
+          <button class:on={sort === 'time'} onclick={() => setSort('time')} title="Сначала новые; щёлкните ещё раз — перевернётся">по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
+          <button class:on={sort === 'name'} onclick={() => setSort('name')} title="По названию; щёлкните ещё раз — перевернётся">по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
+          <button class:on={sort === 'size'} onclick={() => setSort('size')} title="По размеру; щёлкните ещё раз — перевернётся">по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
         </div>
         <span class="lbl">Вид</span>
         <div class="seg">
-          <button class:on={view === 'tiles'} on:click={() => (view = 'tiles')} title="Карточками, с превью">плитки</button>
-          <button class:on={view === 'list'} on:click={() => (view = 'list')} title="Списком, в одну строку на объект">список</button>
+          <button class:on={view === 'tiles'} onclick={() => (view = 'tiles')} title="Карточками, с превью">плитки</button>
+          <button class:on={view === 'list'} onclick={() => (view = 'list')} title="Списком, в одну строку на объект">список</button>
         </div>
         {#if view === 'tiles'}
           <span class="lbl">Размер</span>
           <div class="seg">
-            <button class:on={tileSize === 's'} on:click={() => setTile('s')} title="Больше карточек в ряду — каждая мельче">мелкие</button>
-            <button class:on={tileSize === 'm'} on:click={() => setTile('m')} title="Обычный размер карточек">обычные</button>
-            <button class:on={tileSize === 'l'} on:click={() => setTile('l')} title="Меньше карточек в ряду — каждая крупнее">крупные</button>
+            <button class:on={tileSize === 's'} onclick={() => setTile('s')} title="Больше карточек в ряду — каждая мельче">мелкие</button>
+            <button class:on={tileSize === 'm'} onclick={() => setTile('m')} title="Обычный размер карточек">обычные</button>
+            <button class:on={tileSize === 'l'} onclick={() => setTile('l')} title="Меньше карточек в ряду — каждая крупнее">крупные</button>
           </div>
         {/if}
       </div>
       <div class="tools-r">
         {#if items.length}
           <div class="seg">
-            <button class:on={allPicked} on:click={toggleAll}
+            <button class:on={allPicked} onclick={toggleAll}
                     title={allPicked ? 'Снять все отметки на этой странице' : 'Отметить все объекты на этой странице'}>{allPicked ? 'Снять отметки' : 'Выбрать все'}</button>
           </div>
         {/if}
         {#if trash && items.length}
           <div class="seg">
-            <button class="danger" on:click={() => openGone(items, true)}
+            <button class="danger" onclick={() => openGone(items, true)}
                     title="Убрать из корзины все объекты окончательно — вернуть их после этого будет нельзя">Очистить корзину</button>
           </div>
         {/if}
@@ -780,13 +796,13 @@
         <div class={'tile' + (pickedSet.has(item.fs_id) ? ' on picked' : '')} data-id={item.fs_id}>
           <div class="t-top">
             <label class="tick" title={pickedSet.has(item.fs_id) ? 'Отметка стоит — снять' : 'Отметить для общего действия'}>
-              <input type="checkbox" checked={pickedSet.has(item.fs_id)} on:change={() => toggle(item)}
+              <input type="checkbox" checked={pickedSet.has(item.fs_id)} onchange={() => toggle(item)}
                      aria-label={'Отметить ' + item.server_filename} />
             </label>
-            <button class="thumb" on:click={() => act(item)} title={item.server_filename}>
+            <button class="thumb" onclick={() => act(item)} title={item.server_filename}>
             {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
               <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy" draggable="false"
-                   on:error={() => (noThumb = { ...noThumb, [item.fs_id]: true })} />
+                   onerror={() => (noThumb = { ...noThumb, [item.fs_id]: true })} />
             {:else}
               <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
                 {item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 4).toUpperCase() : 'ФАЙЛ')}
@@ -802,17 +818,17 @@
             {#if !selection}
               <div class="t-act">
                 {#if trash}
-                  <button class="t-btn" title="Вернуть из корзины на прежнее место" on:click={() => doRestore([item])}>↩</button>
-                  <button class="t-btn danger" title="Убрать из корзины окончательно — вернуть будет нельзя" on:click={() => openGone([item], false)}>🗑</button>
+                  <button class="t-btn" title="Вернуть из корзины на прежнее место" onclick={() => doRestore([item])}>↩</button>
+                  <button class="t-btn danger" title="Убрать из корзины окончательно — вернуть будет нельзя" onclick={() => openGone([item], false)}>🗑</button>
                 {:else}
-                  <button class="t-btn" title="Открыть" on:click={() => act(item)}>↗</button>
-                  <button class="t-btn" title="Переименовать" on:click={() => renameOne(item)}>✎</button>
-                  <button class="t-btn" title="Скопировать в другую папку" on:click={() => openPick('copy', [item])}>⧉</button>
-                  <button class="t-btn" title="Переместить в другую папку" on:click={() => openPick('move', [item])}>⇄</button>
-                  <button class="t-btn danger" title="Удалить — объект уедет в корзину" on:click={() => openDelete([item])}>🗑</button>
+                  <button class="t-btn" title="Открыть" onclick={() => act(item)}>↗</button>
+                  <button class="t-btn" title="Переименовать" onclick={() => renameOne(item)}>✎</button>
+                  <button class="t-btn" title="Скопировать в другую папку" onclick={() => openPick('copy', [item])}>⧉</button>
+                  <button class="t-btn" title="Переместить в другую папку" onclick={() => openPick('move', [item])}>⇄</button>
+                  <button class="t-btn danger" title="Удалить — объект уедет в корзину" onclick={() => openDelete([item])}>🗑</button>
                   {#if !item.isdir}
-                    <button class="t-btn" title="Скачать" on:click={() => download(item)}>↓</button>
-                    <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" on:click={() => share(item)}>⇪</button>
+                    <button class="t-btn" title="Скачать" onclick={() => download(item)}>↓</button>
+                    <button class="t-btn" title="Поделиться — получить ссылку, открывается без пароля сайта" onclick={() => share(item)}>⇪</button>
                   {/if}
                 {/if}
               </div>
@@ -840,8 +856,8 @@
       {#each shown as item (item.fs_id)}
         {@const k = kindOf(item)}
         <div class={'row' + (pickedSet.has(item.fs_id) ? ' on picked' : '')} data-id={item.fs_id}>
-          <input type="checkbox" checked={pickedSet.has(item.fs_id)} on:change={() => toggle(item)} aria-label="Выбрать" />
-          <button class="r-name" on:click={() => act(item)} title={item.server_filename}>
+          <input type="checkbox" checked={pickedSet.has(item.fs_id)} onchange={() => toggle(item)} aria-label="Выбрать" />
+          <button class="r-name" onclick={() => act(item)} title={item.server_filename}>
             <span class="ico-box {k.cls}">{item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 3).toUpperCase() : 'Ф')}</span>
             <span>{item.server_filename}</span>
           </button>
@@ -849,16 +865,16 @@
           <span class="r-date">{trash ? leftText(item) : humanDate(item.server_ctime).slice(0, 16)}</span>
           <div class="r-acts" class:off={selection}>
             {#if trash}
-              <button class="r-act chip" on:click={() => doRestore([item])} title="Вернуть из корзины на прежнее место">↩</button>
-              <button class="r-act chip del" on:click={() => openGone([item], false)} title="Убрать из корзины окончательно — вернуть будет нельзя">🗑</button>
+              <button class="r-act chip" onclick={() => doRestore([item])} title="Вернуть из корзины на прежнее место">↩</button>
+              <button class="r-act chip del" onclick={() => openGone([item], false)} title="Убрать из корзины окончательно — вернуть будет нельзя">🗑</button>
             {:else}
-              <button class="r-act chip" on:click={() => renameOne(item)} title="Переименовать">✎</button>
-              <button class="r-act chip" on:click={() => openPick('copy', [item])} title="Скопировать в другую папку">⧉</button>
-              <button class="r-act chip" on:click={() => openPick('move', [item])} title="Переместить в другую папку">⇄</button>
-              <button class="r-act chip del" on:click={() => openDelete([item])} title="Удалить — объект уедет в корзину">🗑</button>
+              <button class="r-act chip" onclick={() => renameOne(item)} title="Переименовать">✎</button>
+              <button class="r-act chip" onclick={() => openPick('copy', [item])} title="Скопировать в другую папку">⧉</button>
+              <button class="r-act chip" onclick={() => openPick('move', [item])} title="Переместить в другую папку">⇄</button>
+              <button class="r-act chip del" onclick={() => openDelete([item])} title="Удалить — объект уедет в корзину">🗑</button>
               {#if !item.isdir}
-                <button class="r-act chip" on:click={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
-                <button class="r-act chip" on:click={() => download(item)} title="Скачать">↓</button>
+                <button class="r-act chip" onclick={() => share(item)} title="Поделиться — получить ссылку, открывается без пароля сайта">⇪</button>
+                <button class="r-act chip" onclick={() => download(item)} title="Скачать">↓</button>
               {/if}
             {/if}
           </div>
@@ -871,37 +887,37 @@
     <div class="dock">
       <span class="count">Выбрано: {picked.length}</span>
       {#if trash}
-        <button class="btn primary" on:click={() => doRestore(pickedItems())}>Вернуть на место</button>
-        <button class="btn danger" on:click={() => openGone(pickedItems(), false)}>Убрать навсегда</button>
+        <button class="btn primary" onclick={() => doRestore(pickedItems())}>Вернуть на место</button>
+        <button class="btn danger" onclick={() => openGone(pickedItems(), false)}>Убрать навсегда</button>
       {:else}
-        <button class="btn primary" on:click={downloadPicked}>Скачать</button>
-        <button class="btn" on:click={() => pickPicked('copy')}>Копировать в…</button>
-        <button class="btn" on:click={() => pickPicked('move')}>Переместить в…</button>
-        <button class="btn danger" on:click={() => openDelete(pickedItems())}>Удалить</button>
+        <button class="btn primary" onclick={downloadPicked}>Скачать</button>
+        <button class="btn" onclick={() => pickPicked('copy')}>Копировать в…</button>
+        <button class="btn" onclick={() => pickPicked('move')}>Переместить в…</button>
+        <button class="btn danger" onclick={() => openDelete(pickedItems())}>Удалить</button>
       {/if}
-      <button class="btn" on:click={() => (picked = [])}>Снять выбор</button>
+      <button class="btn" onclick={() => (picked = [])}>Снять выбор</button>
     </div>
   {/if}
 
   {#if dlg}
-    <div class="dlg-back" on:click={closeDlg}>
-      <div class="dlg" on:click|stopPropagation>
+    <div class="dlg-back" onclick={closeDlg}>
+      <div class="dlg" onclick={stopPropagation(bubble('click'))}>
         <div class="dlg-t">
           {dlg.kind === 'folder' ? 'Новая папка' : 'Переименовать'}
         </div>
         {#if dlg.kind === 'folder'}
           <div class="dlg-s">Папка появится внутри «{title}».</div>
           <input class="dlg-in" bind:value={dlg.input} placeholder="Название папки"
-                 on:keydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
+                 onkeydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
         {:else if dlg.kind === 'rename'}
           <div class="dlg-s">Новое имя для «{dlg.item.server_filename}».</div>
           <input class="dlg-in" bind:value={dlg.input} placeholder="Новое имя"
-                 on:keydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
+                 onkeydown={(e) => (e.key === 'Enter' ? dlgGo() : null)} />
         {/if}
         {#if dlgErr}<div class="dlg-e">{dlgErr}</div>{/if}
         <div class="dlg-b">
-          <button class="btn" on:click={closeDlg} disabled={dlgBusy}>Отмена</button>
-          <button class="btn primary" on:click={dlgGo} disabled={dlgBusy}>
+          <button class="btn" onclick={closeDlg} disabled={dlgBusy}>Отмена</button>
+          <button class="btn primary" onclick={dlgGo} disabled={dlgBusy}>
             {dlg.kind === 'folder' ? 'Создать' : 'Готово'}
           </button>
         </div>
@@ -910,12 +926,12 @@
   {/if}
 
   {#if pk}
-    <div class="dlg-back" on:click={closePick}>
-      <div class="dlg wide" on:click|stopPropagation>
+    <div class="dlg-back" onclick={closePick}>
+      <div class="dlg wide" onclick={stopPropagation(bubble('click'))}>
         <div class="dlg-t">{pk.mode === 'copy' ? 'Скопировать в…' : 'Переместить в…'}</div>
         <div class="dlg-s">Выбрано объектов: {pk.items.length}. Куда положить?</div>
         <div class="pk-top">
-          <button class="chip" on:click={pickUp} disabled={regularDir(pk.dir) === '/'}>↑ Наверх</button>
+          <button class="chip" onclick={pickUp} disabled={regularDir(pk.dir) === '/'}>↑ Наверх</button>
           <span class="pk-dir">{pk.dir === '/' ? 'Мои файлы' : pk.dir}</span>
         </div>
         <div class="pk-list">
@@ -924,7 +940,7 @@
           {:else if !pk.list.length}<div class="pk-empty">Вложенных папок нет.</div>
           {:else}
             {#each pk.list as f (f.fs_id)}
-              <button class="pk-item" on:click={() => pickInto(f.server_filename)} title="Открыть папку">
+              <button class="pk-item" onclick={() => pickInto(f.server_filename)} title="Открыть папку">
                 <span>📁</span><span class="pk-name">{f.server_filename}</span>
               </button>
             {/each}
@@ -932,8 +948,8 @@
         </div>
         {#if pk.err}<div class="dlg-e">{pk.err}</div>{/if}
         <div class="dlg-b">
-          <button class="btn" on:click={closePick} disabled={pk.busy}>Отмена</button>
-          <button class="btn primary" on:click={() => runTransfer(pk.mode)} disabled={pk.busy}>
+          <button class="btn" onclick={closePick} disabled={pk.busy}>Отмена</button>
+          <button class="btn primary" onclick={() => runTransfer(pk.mode)} disabled={pk.busy}>
             Положить сюда {pk.dir === '/' ? '(в «Мои файлы»)' : ''}
           </button>
         </div>
@@ -942,8 +958,8 @@
   {/if}
 
   {#if del}
-    <div class="dlg-back" on:click={closeDel}>
-      <div class="dlg" on:click|stopPropagation>
+    <div class="dlg-back" onclick={closeDel}>
+      <div class="dlg" onclick={stopPropagation(bubble('click'))}>
         <div class="dlg-t">Удаление</div>
         <div class="dlg-s">
           {#if del.items.length === 1}
@@ -955,8 +971,8 @@
         <div class="dlg-h">Объекты будут окончательно удалены через 10 дней; всё это время их можно вернуть из корзины — раздел «Корзина» есть в левом меню.</div>
         {#if del.err}<div class="dlg-e">{del.err}</div>{/if}
         <div class="dlg-b">
-          <button class="btn" on:click={closeDel} disabled={del.busy}>Отмена</button>
-          <button class="btn danger" on:click={doDelete} disabled={del.busy}>
+          <button class="btn" onclick={closeDel} disabled={del.busy}>Отмена</button>
+          <button class="btn danger" onclick={doDelete} disabled={del.busy}>
             {del.busy ? 'Удаляем…' : 'Удалить'}
           </button>
         </div>
@@ -965,8 +981,8 @@
   {/if}
 
   {#if gone}
-    <div class="dlg-back" on:click={closeGone}>
-      <div class="dlg" on:click|stopPropagation>
+    <div class="dlg-back" onclick={closeGone}>
+      <div class="dlg" onclick={stopPropagation(bubble('click'))}>
         <div class="dlg-t">Убрать навсегда</div>
         <div class="dlg-s">
           {#if gone.all}
@@ -980,8 +996,8 @@
         <div class="dlg-h">Это действие не отменить: после него восстановить объекты уже не получится.</div>
         {#if gone.err}<div class="dlg-e">{gone.err}</div>{/if}
         <div class="dlg-b">
-          <button class="btn" on:click={closeGone} disabled={gone.busy}>Отмена</button>
-          <button class="btn danger" on:click={doGone} disabled={gone.busy}>
+          <button class="btn" onclick={closeGone} disabled={gone.busy}>Отмена</button>
+          <button class="btn danger" onclick={doGone} disabled={gone.busy}>
             {gone.busy ? 'Убираем…' : 'Убрать навсегда'}
           </button>
         </div>

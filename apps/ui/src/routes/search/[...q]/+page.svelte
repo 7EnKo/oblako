@@ -5,7 +5,7 @@
   import Search from '../../../views/Search.svelte';
   import { openItem } from '../../../lib/nav.js';
 
-  $: key = $page.params.q || '';
+  let key = $derived($page.params.q || '');
 </script>
 
 <Search {key} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />

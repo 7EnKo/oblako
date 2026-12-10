@@ -1,4 +1,7 @@
 <script>
+  import { createBubbler, preventDefault, stopPropagation } from 'svelte/legacy';
+
+  const bubble = createBubbler();
   /* Раздел «Преобразовать»: для каждого направления — отдельная плашка.
      Файл можно взять из облака или перетащить/выбрать с компьютера.
      Преобразование считает служба облака, готовый файл появляется в
@@ -8,22 +11,28 @@
   import { humanSize } from '../lib/format.js';
   import { extOfName } from '../lib/docview.js';
 
-  export let demo = false;
+  /**
+   * @typedef {Object} Props
+   * @property {boolean} [demo]
+   */
+
+  /** @type {Props} */
+  let { demo = false } = $props();
 
   const dirs = api.convertDirections();
 
-  let cloudFiles = [];
-  let loadingCloud = true;
-  let cloudErr = '';
+  let cloudFiles = $state([]);
+  let loadingCloud = $state(true);
+  let cloudErr = $state('');
 
-  let srcByKey = {};
-  let stByKey = {};
-  let dragKey = '';
+  let srcByKey = $state({});
+  let stByKey = $state({});
+  let dragKey = $state('');
   let pendingKey = '';
-  let fileEl = null;
+  let fileEl = $state(null);
 
-  let pickerKey = '';
-  let pickFilter = '';
+  let pickerKey = $state('');
+  let pickFilter = $state('');
 
   const MAX_DIRS = 80;
   const MAX_FILES = 400;
@@ -65,10 +74,10 @@
   const labelOf = (key) => { const d = dirOf(key); return d ? d.label : key; };
   const accepts = (key, ext) => extSetOf(key).indexOf(String(ext || '').toLowerCase()) >= 0;
 
-  $: pickList = pickerKey
+  let pickList = $derived(pickerKey
     ? cloudFiles.filter((f) => accepts(pickerKey, f.ext)
         && (!pickFilter || f.name.toLowerCase().indexOf(pickFilter.toLowerCase()) >= 0))
-    : [];
+    : []);
 
   function openPicker(key) { pickerKey = key; pickFilter = ''; }
   const closePicker = () => (pickerKey = '');
@@ -147,12 +156,12 @@
   }
 </script>
 
-<svelte:window on:dragover|preventDefault on:drop|preventDefault />
+<svelte:window ondragover={preventDefault(bubble('dragover'))} ondrop={preventDefault(bubble('drop'))} />
 
 <div class="bar">
   <h1>Преобразование документов</h1>
   <span class="chip">Word, PDF, Excel, презентации</span>
-  <button class="chip" on:click={scanCloud} disabled={loadingCloud}>{loadingCloud ? 'Обновляем…' : 'Обновить облако'}</button>
+  <button class="chip" onclick={scanCloud} disabled={loadingCloud}>{loadingCloud ? 'Обновляем…' : 'Обновить облако'}</button>
 </div>
 
 {#if cloudErr}<div class="demo-flag">{cloudErr}</div>{/if}
@@ -162,9 +171,9 @@
     {@const s = srcByKey[d.key]}
     {@const st = stByKey[d.key] || {}}
     <div class="conv-plate" class:drag={dragKey === d.key}
-         on:dragover|preventDefault={() => (dragKey = d.key)}
-         on:dragleave|preventDefault={() => (dragKey === d.key ? dragKey = '' : null)}
-         on:drop|preventDefault={(e) => onDrop(d.key, e)}>
+         ondragover={preventDefault(() => (dragKey = d.key))}
+         ondragleave={preventDefault(() => (dragKey === d.key ? dragKey = '' : null))}
+         ondrop={preventDefault((e) => onDrop(d.key, e))}>
       <div class="cp-head">
         <h3>{d.label}</h3>
         <span class="cp-from">{d.from.map((x) => x.toUpperCase()).join(' / ')}</span>
@@ -175,8 +184,8 @@
           <span>Перетащите файл сюда</span>
           <span class="cp-or">или</span>
           <div class="cp-choose">
-            <button class="chip small" on:click={() => openPicker(d.key)} disabled={loadingCloud}>Из облака</button>
-            <button class="chip small" on:click={() => openLocal(d.key)}>С компьютера</button>
+            <button class="chip small" onclick={() => openPicker(d.key)} disabled={loadingCloud}>Из облака</button>
+            <button class="chip small" onclick={() => openLocal(d.key)}>С компьютера</button>
           </div>
         </div>
       {:else}
@@ -185,29 +194,29 @@
           <span class="cp-fmeta">{s.type === 'cloud' ? 'из облака' : 'с компьютера'}{s.size ? ' · ' + humanSize(s.size) : ''}</span>
         </div>
         <div class="cp-actions">
-          <button class="btn primary" disabled={!!st.busy} on:click={() => run(d.key)}>{st.busy || 'Преобразовать'}</button>
-          <button class="btn" disabled={!!st.busy} on:click={() => clearSrc(d.key)}>Другой файл</button>
+          <button class="btn primary" disabled={!!st.busy} onclick={() => run(d.key)}>{st.busy || 'Преобразовать'}</button>
+          <button class="btn" disabled={!!st.busy} onclick={() => clearSrc(d.key)}>Другой файл</button>
         </div>
       {/if}
 
       {#if st.note}
         <div class="cp-note">
           <span>{st.note}</span>
-          {#if st.path}<button class="chip small" on:click={() => save(d.key, st)}>Скачать готовый файл</button>{/if}
+          {#if st.path}<button class="chip small" onclick={() => save(d.key, st)}>Скачать готовый файл</button>{/if}
         </div>
       {/if}
     </div>
   {/each}
 </div>
 
-<input class="hidden-file" type="file" bind:this={fileEl} on:change={onFileChange} />
+<input class="hidden-file" type="file" bind:this={fileEl} onchange={onFileChange} />
 
 {#if pickerKey}
-  <div class="pick-overlay" on:click={closePicker}>
-    <div class="pick-box" on:click|stopPropagation={() => {}}>
+  <div class="pick-overlay" onclick={closePicker}>
+    <div class="pick-box" onclick={stopPropagation(() => {})}>
       <div class="pick-head">
         <strong>Файл из облака — «{labelOf(pickerKey)}»</strong>
-        <button class="chip small" on:click={closePicker}>Закрыть</button>
+        <button class="chip small" onclick={closePicker}>Закрыть</button>
       </div>
       <input class="chip" style="width:100%" placeholder="поиск по имени" bind:value={pickFilter} />
       <div class="pick-list">
@@ -215,7 +224,7 @@
           <div class="pick-empty">В облаке нет подходящих файлов.</div>
         {:else}
           {#each pickList as f (f.name + f.md5)}
-            <button class="pick-row" on:click={() => setCloud(pickerKey, f)}>
+            <button class="pick-row" onclick={() => setCloud(pickerKey, f)}>
               <span class="pick-name">{f.name}</span>
               <span class="pick-size">{humanSize(f.size)}</span>
             </button>

@@ -1,4 +1,6 @@
 <script>
+  import { stopPropagation } from 'svelte/legacy';
+
   /* Показ собственного файла из облака: документ Word открывается упрощённым
      видом из стилей самого документа, а «как в Word» — страницами. Тексты и
      разметку показываем своим разбором, картинки, звук, видео и страницы PDF —
@@ -22,15 +24,21 @@
   import { humanSize } from '../lib/format.js';
   import { downloadOwn, downloadShown, startDownload } from '../lib/savefile.js';
 
-  export let item = null;
-  /* Панель можно свернуть и вернуть: свёрнутая остаётся рядом, чтобы
-     показать её снова можно было одной кнопкой. */
-  export let hidden = false;
+  
+  /**
+   * @typedef {Object} Props
+   * @property {any} [item]
+   * @property {boolean} [hidden] - Панель можно свернуть и вернуть: свёрнутая остаётся рядом, чтобы
+показать её снова можно было одной кнопкой.
+   */
 
-  let pvWidth = pvSavedWidth();
-  let pvPanelEl = null;
-  let pvGrip = null;
-  $: pvWidthStyleNow = pvWidthStyle(pvWidth);
+  /** @type {Props} */
+  let { item = null, hidden = false } = $props();
+
+  let pvWidth = $state(pvSavedWidth());
+  let pvPanelEl = $state(null);
+  let pvGrip = $state(null);
+  let pvWidthStyleNow = $derived(pvWidthStyle(pvWidth));
   function pvGripDown(e) {
     if (e.button !== undefined && e.button !== 0) return;
     const box = pvPanelEl ? pvPanelEl.getBoundingClientRect() : null;
@@ -58,35 +66,35 @@
     : (modeOf === 'sound' ? 'audio'
       : (modeOf === 'word' ? 'docx' : modeOf));
 
-  let busy = true;
-  let note = '';
-  let html = '';
-  let text = '';
-  let link = '';
-  let buf = null;
+  let busy = $state(true);
+  let note = $state('');
+  let html = $state('');
+  let text = $state('');
+  let link = $state('');
+  let buf = $state(null);
   let zip = null;           /* разобранный архив: перечень и сами записи */
-  let entries = [];         /* записи архива — для общего перечня */
-  let unpacked = 0;         /* сколько в архиве в распакованном виде */
-  let part = false;         /* перечень длинный: показаны первые записи */
-  let entryName = '';       /* выбранная запись архива */
-  let entryHtml = '';       /* показ выбранной записи */
-  let entryNote = '';       /* пояснение про выбранную запись */
-  let entryPage = '';       /* выбранная запись, если это веб-страница */
-  let pageSnap = '';        /* страница из снимка (mhtml), развёрнутая для показа */
-  let entryText = '';       /* текст выбранной записи: для переключателей вверху */
-  let entrySrc = false;     /* запись-код показать без подсветки */
-  let entryFull = false;    /* запись-разметку показать её исходником */
-  let showPage = true;      /* веб-страница: страница или её исходный код */
-  let showSrc = false;      /* в разметке: показывать исходный текст */
-  let small = false;        /* картинка показана уменьшенной копией */
-  let pageOn = false;       /* документ Word: страницы «как в Word» */
-  let revOn = true;         /* документ Word: показывать ли правки рецензента */
-  let hasRev = false;       /* есть ли в документе правки */
-  let pageEl = null;
+  let entries = $state([]);         /* записи архива — для общего перечня */
+  let unpacked = $state(0);         /* сколько в архиве в распакованном виде */
+  let part = $state(false);         /* перечень длинный: показаны первые записи */
+  let entryName = $state('');       /* выбранная запись архива */
+  let entryHtml = $state('');       /* показ выбранной записи */
+  let entryNote = $state('');       /* пояснение про выбранную запись */
+  let entryPage = $state('');       /* выбранная запись, если это веб-страница */
+  let pageSnap = $state('');        /* страница из снимка (mhtml), развёрнутая для показа */
+  let entryText = $state('');       /* текст выбранной записи: для переключателей вверху */
+  let entrySrc = $state(false);     /* запись-код показать без подсветки */
+  let entryFull = $state(false);    /* запись-разметку показать её исходником */
+  let showPage = $state(true);      /* веб-страница: страница или её исходный код */
+  let showSrc = $state(false);      /* в разметке: показывать исходный текст */
+  let small = $state(false);        /* картинка показана уменьшенной копией */
+  let pageOn = $state(false);       /* документ Word: страницы «как в Word» */
+  let revOn = $state(true);         /* документ Word: показывать ли правки рецензента */
+  let hasRev = $state(false);       /* есть ли в документе правки */
+  let pageEl = $state(null);
   let pageReady = false;
-  let pagesN = 0;
-  let page = 0;
-  let bodyEl = null;
+  let pagesN = $state(0);
+  let page = $state(0);
+  let bodyEl = $state(null);
   let srcUrl = '';
 
   const size = Number((item && item.size) || 0);
@@ -94,10 +102,10 @@
   /* Преобразование документа считает служба облака; готовый файл появляется
      в облаке (папка «Format Conversion»). Набор направлений зависит от вида
      открытого файла. */
-  let convOpen = false;
-  let convBusy = '';
-  let convNote = '';
-  let convLink = '';
+  let convOpen = $state(false);
+  let convBusy = $state('');
+  let convNote = $state('');
+  let convLink = $state('');
   let convName = '';
   const convTargets = (() => { try { return api.convertTargets(ext); } catch (e) { return []; } })();
 
@@ -464,10 +472,10 @@
   }
 </script>
 
-<svelte:window on:keydown={onKey} />
+<svelte:window onkeydown={onKey} />
 
 {#if hidden}
-  <button class="chip pv-again" title="Вернуть окно просмотра на место" on:click={() => dispatch('show')}>
+  <button class="chip pv-again" title="Вернуть окно просмотра на место" onclick={() => dispatch('show')}>
     Показать просмотр
   </button>
 {/if}
@@ -475,8 +483,8 @@
 <aside class="pv" class:open={!hidden} style={pvWidthStyleNow} bind:this={pvPanelEl} aria-label="Просмотр файла">
   <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
        title="Потяните, чтобы изменить ширину. Двойной щелчок — обычная ширина"
-       on:pointerdown={pvGripDown} on:pointermove={pvGripMove} on:pointerup={pvGripUp}
-       on:pointercancel={pvGripUp} on:dblclick={pvGripReset}></div>
+       onpointerdown={pvGripDown} onpointermove={pvGripMove} onpointerup={pvGripUp}
+       onpointercancel={pvGripUp} ondblclick={pvGripReset}></div>
   <div class="pv-bar">
     <span class="pv-name" title={name}>{name}</span>
     {#if mode === 'code' && lang}<span class="pv-pages" title="Язык файла">{lang}</span>{/if}
@@ -484,57 +492,57 @@
     {#if pageOn && pagesN > 1}<span class="pv-count">{page + 1} / {pagesN}</span>{/if}
     <span class="pv-tools">
       <button class="chip small" title="Поделиться файлом — ссылка открывается без пароля сайта"
-              on:click|stopPropagation={shareIt}>Поделиться</button>
+              onclick={stopPropagation(shareIt)}>Поделиться</button>
       {#if mode === 'docx' && buf}
         <button class="chip small" title="Упрощённый вид из стилей документа или страницы — как в Word"
-                on:click={toWord}>{pageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
+                onclick={toWord}>{pageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
       {/if}
       {#if mode === 'docx' && buf && hasRev}
         <button class="chip small" title="Показать документ с правками рецензента или уже без них"
-                on:click={toggleRev}>{revOn ? 'Без правок' : 'С правками'}</button>
+                onclick={toggleRev}>{revOn ? 'Без правок' : 'С правками'}</button>
       {/if}
       {#if mode === 'md' && html}
         <button class="chip small" title="Показать разметку или исходный текст"
-                on:click={() => (showSrc = !showSrc)}>{showSrc ? 'С разметкой' : 'Исходник'}</button>
+                onclick={() => (showSrc = !showSrc)}>{showSrc ? 'С разметкой' : 'Исходник'}</button>
       {/if}
       {#if mode === 'code' && html}
         <button class="chip small" title="Показать код с подсветкой или как обычный текст"
-                on:click={() => (showSrc = !showSrc)}>{showSrc ? 'С подсветкой' : 'Без подсветки'}</button>
+                onclick={() => (showSrc = !showSrc)}>{showSrc ? 'С подсветкой' : 'Без подсветки'}</button>
       {/if}
       {#if mode === 'page' && text}
         <button class="chip small" title="Показать страницу или её исходный код"
-                on:click={() => (showPage = !showPage)}>{showPage ? 'Исходник' : 'Страница'}</button>
+                onclick={() => (showPage = !showPage)}>{showPage ? 'Исходник' : 'Страница'}</button>
       {/if}
       {#if entryName && entryMode(entryName) === 'code'}
         <button class="chip small" title="Показать код записи с подсветкой или как обычный текст"
-                on:click={() => (entrySrc = !entrySrc)}>{entrySrc ? 'С подсветкой' : 'Без подсветки'}</button>
+                onclick={() => (entrySrc = !entrySrc)}>{entrySrc ? 'С подсветкой' : 'Без подсветки'}</button>
       {/if}
       {#if entryPage}
         <button class="chip small" title="Показать страницу записи или её исходный код"
-                on:click={() => (entryFull = !entryFull)}>{entryFull ? 'Страница' : 'Исходник'}</button>
+                onclick={() => (entryFull = !entryFull)}>{entryFull ? 'Страница' : 'Исходник'}</button>
       {/if}
       {#if entryName && entryMode(entryName) === 'md'}
         <button class="chip small" title="Показать разметку записи или её исходный текст"
-                on:click={() => (entryFull = !entryFull)}>{entryFull ? 'С разметкой' : 'Исходник'}</button>
+                onclick={() => (entryFull = !entryFull)}>{entryFull ? 'С разметкой' : 'Исходник'}</button>
       {/if}
       {#if convTargets.length}
         <span class="conv-wrap">
           <button class="chip small" title="Преобразовать файл на сервере — готовый документ появится в облаке"
                   disabled={!!convBusy}
-                  on:click|stopPropagation={() => (convOpen = !convOpen)}>{convBusy || 'Преобразовать'}</button>
+                  onclick={stopPropagation(() => (convOpen = !convOpen))}>{convBusy || 'Преобразовать'}</button>
           {#if convOpen}
-            <span class="conv-menu" on:click|stopPropagation={() => {}}>
+            <span class="conv-menu" onclick={stopPropagation(() => {})}>
               {#each convTargets as t (t.key)}
-                <button class="conv-item" on:click={() => convert(t.key)}>{t.label}</button>
+                <button class="conv-item" onclick={() => convert(t.key)}>{t.label}</button>
               {/each}
             </span>
           {/if}
         </span>
       {/if}
-      <button class="icon-btn" title="Скачать" on:click={save}>
+      <button class="icon-btn" title="Скачать" onclick={save}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
       </button>
-      <button class="icon-btn" title="Свернуть просмотр" on:click={() => dispatch('hide')}>
+      <button class="icon-btn" title="Свернуть просмотр" onclick={() => dispatch('hide')}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
       </button>
     </span>
@@ -543,15 +551,15 @@
   {#if convNote}
     <div class="conv-note">
       <span>{convNote}</span>
-      {#if convLink}<button class="chip small" on:click={convSave}>Скачать результат</button>{/if}
+      {#if convLink}<button class="chip small" onclick={convSave}>Скачать результат</button>{/if}
     </div>
   {/if}
 
-  <div class="pv-body" class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 })} bind:this={bodyEl} on:scroll={onScroll}>
+  <div class="pv-body" class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 })} bind:this={bodyEl} onscroll={onScroll}>
     {#if busy}
       <div class="pv-note">Открываем файл…</div>
     {:else if mode === 'pic' && link}
-      <img class="pv-media" src={link} alt={name} on:error={thumbFail} />
+      <img class="pv-media" src={link} alt={name} onerror={thumbFail} />
       {#if small}<div class="mini" style="margin:8px 0 0">{note}</div>{/if}
     {:else if mode === 'video' && link}
       <video class="pv-media" src={link} controls playsinline></video>
@@ -563,15 +571,15 @@
       {#if pageOn}
         <div class="docx-page" bind:this={pageEl}></div>
       {:else if html}
-        <div class="doc-view docx" class:norev={!revOn} on:click={docLink}>{@html html}</div>
+        <div class="doc-view docx" class:norev={!revOn} onclick={docLink}>{@html html}</div>
       {:else}
         <div class="pv-note">{note}</div>
       {/if}
       {#if note && !pageOn}<div class="mini" style="margin:10px 2px 0">{note}</div>{/if}
     {:else if mode === 'md' && html}
-      {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view" on:click={docLink}>{@html html}</div>{/if}
+      {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view" onclick={docLink}>{@html html}</div>{/if}
     {:else if mode === 'code' && html}
-      {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view code" on:click={docLink}>{@html html}</div>{/if}
+      {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view code" onclick={docLink}>{@html html}</div>{/if}
     {:else if mode === 'page' && text}
       {#if showPage}<iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pageSnap || text} title={name}></iframe>
       {:else}<pre class="code-view">{text}</pre>{/if}
@@ -582,7 +590,7 @@
         <pre class="code-view">{entryText}</pre>
       {:else}
         {#if entryPage}<iframe class="doc-frame" sandbox="allow-scripts" srcdoc={entryPage} title={entryName}></iframe>{/if}
-        {#if entryHtml}<div class="doc-view" on:click={docLink}>{@html entryHtml}</div>{/if}
+        {#if entryHtml}<div class="doc-view" onclick={docLink}>{@html entryHtml}</div>{/if}
       {/if}
     {:else if text}
       <pre class="code-view">{text}</pre>
@@ -592,7 +600,7 @@
   </div>
 
   {#if pageOn && pagesN > 1}
-    <button class="pv-nav left" on:click={() => step(-1)} title="Предыдущая страница">‹</button>
-    <button class="pv-nav right" on:click={() => step(1)} title="Следующая страница">›</button>
+    <button class="pv-nav left" onclick={() => step(-1)} title="Предыдущая страница">‹</button>
+    <button class="pv-nav right" onclick={() => step(1)} title="Следующая страница">›</button>
   {/if}
 </aside>

@@ -1,4 +1,7 @@
 <script>
+  import { run as run_1, preventDefault, stopPropagation, createBubbler } from 'svelte/legacy';
+
+  const bubble_1 = createBubbler();
   import { onMount, onDestroy, tick } from 'svelte';
   import * as api from '../lib/api.js';
   import { niceText, plainText, niceUserText } from '../lib/aiText.js';
@@ -21,10 +24,16 @@
   import JSZip from 'jszip';
   import { createVirtualizer } from '@tanstack/svelte-virtual';
 
-  export let demo = false;
-  /* Номер открытой беседы в адресе страницы: по нему после перезагрузки
-     возвращаемся в ту же беседу, а не к общему списку. */
-  export let chat = '';
+  
+  /**
+   * @typedef {Object} Props
+   * @property {boolean} [demo]
+   * @property {string} [chat] - Номер открытой беседы в адресе страницы: по нему после перезагрузки
+возвращаемся в ту же беседу, а не к общему списку.
+   */
+
+  /** @type {Props} */
+  let { demo = false, chat = '' } = $props();
 
   /* Сколько сообщений показываем сразу при входе в беседу. Старые
      подгружаются порциями при прокрутке вверх. */
@@ -46,7 +55,7 @@
      устройстве. Старшее ждёт в запасе и подаётся кнопкой «Загрузить ещё». */
   const SHOW_WAYS = [10, 20, 40, 6];
   const SHOW_KEY = 'tb.ai.showRows';
-  let showRows = 10;
+  let showRows = $state(10);
   try { const v = Number(localStorage.getItem(SHOW_KEY) || 0); if (SHOW_WAYS.indexOf(v) >= 0) showRows = v; } catch (e) { showRows = 10; }
   function toggleShowRows() {
     const i = SHOW_WAYS.indexOf(showRows);
@@ -68,9 +77,9 @@
     'Предложи идеи для проекта'
   ];
 
-  let dialogs = [];
-  let currentId = '';
-  let messages = [];
+  let dialogs = $state([]);
+  let currentId = $state('');
+  let messages = $state([]);
   /* Сверились ли мы со службой по последним сообщениям этой беседы именно
      сейчас. Пока показан только наш слепок из памяти — слово о конце ответа
      ещё не спрошено, и живой вид показывать нельзя. */
@@ -79,19 +88,19 @@
   let stickyBottom = false;
   let bottomPin = 0;
   let bottomPinAt = 0;
-  let input = '';
+  let input = $state('');
   /* Единственный признак «получаем события этого ответа»: горит, пока мы
      принимаем ответ — своим потоком, привязкой после перезагрузки или
      присмотром за беседой. По нему же горит кнопка «Остановить». Закрывает
      его только слово службы: она одна знает, дописан ответ или нет. Отдельные
      отметки (поток, присмотр, догон, таймер доделки) убраны — по ним и
      расходилось поведение то кнопок, то сторожей. */
-  let busy = false;
-  let gate = '';
+  let busy = $state(false);
+  let gate = $state('');
   let loadingHistory = false;
   let histPage = 1;
-  let histHasMore = false;
-  let histBusy = false;
+  let histHasMore = $state(false);
+  let histBusy = $state(false);
   let histCreate = 0;
   /* Размер порции у текущего листания. Ставится при открытии беседы по
      выбранному показу и дальше не меняется, пока листаем: иначе соседние
@@ -165,13 +174,13 @@
       i += n;
     }
   }
-  let logEl;
+  let logEl = $state();
   /* ---------- показ беседы окном ----------
      В дереве держим только видимые строки и небольшой запас сверху и снизу,
      а остальным место отмеряем распорками. Так память не растёт с числом
      прогруженных страниц. Разметка и стили строк остаются прежними. */
-  let aboveH = 0;                 /* высота того, что стоит над строками (кнопка «Загрузить ещё») */
-  let vOn = false;                /* включён ли показ окном */
+  let aboveH = $state(0);                 /* высота того, что стоит над строками (кнопка «Загрузить ещё») */
+  let vOn = $state(false);                /* включён ли показ окном */
   const vz = createVirtualizer({
     count: 0,
     getScrollElement: () => logEl,
@@ -179,30 +188,7 @@
     overscan: 6,
     scrollMargin: 0
   });
-  let vzCount = -1, vzMargin = -1, vzOn = null, vzHead = '', vzTail = '';
-  $: vOn = messages.length > 40 && !mineJump;
-  $: {
-    const head = messages.length ? messages[0].id : '';
-    const tail = messages.length ? messages[messages.length - 1].id : '';
-    /* Список заменили целиком (переход по «Моим сообщениям», другая беседа) —
-       стали другими и начало, и конец. При подгрузке старше меняется только
-       начало, при дозаписи свежего — только конец: там прежние мерки верны. */
-    const swapped = !!head && !!tail && head !== vzHead && tail !== vzTail && vzCount !== -1;
-    if (messages.length !== vzCount || aboveH !== vzMargin || vOn !== vzOn || swapped) {
-      vzCount = messages.length; vzMargin = aboveH; vzOn = vOn; vzHead = head; vzTail = tail;
-      $vz.setOptions({ count: vOn ? messages.length : 0, scrollMargin: aboveH });
-      /* Прежние мерки строк к заменённому списку не подходят: строки вставали
-         бы в чужие места, и часть беседы пропадала бы с глаз. Забываем их —
-         новые строки смерятся заново, по своей настоящей высоте. */
-      if (swapped) { try { $vz.measure(); } catch (e) { /* необязательно */ } }
-    }
-  }
-  $: vItems = vOn
-    ? $vz.getVirtualItems().filter((it) => it.index >= 0 && it.index < messages.length)
-    : messages.map((m, i) => ({ index: i, key: (m && m.id) || i, start: 0, size: 0 }));
-  $: vTotal = vOn ? $vz.getTotalSize() : 0;
-  $: vTop = (vOn && vItems.length) ? Math.max(0, vItems[0].start - aboveH) : 0;
-  $: vBot = (vOn && vItems.length) ? Math.max(0, vTotal - (vItems[vItems.length - 1].start + vItems[vItems.length - 1].size)) : 0;
+  let vzCount = $state(-1), vzMargin = $state(-1), vzOn = $state(null), vzHead = $state(''), vzTail = $state('');
   /* Размер строки меряем по её же настоящей высоте: строки у нас меняются
      (разворачиваются «Размышления», подходят картинки). */
   function vmeasure(node, on) {
@@ -225,24 +211,24 @@
   }
   /* Файлы, приложенные к следующему вопросу (выбираются из вашего облака), и
      окно выбора с содержимым ваших папок. */
-  let attach = [];
-  let pickOpen = false;
-  let pickDir = '/';
-  let pickItems = [];
-  let pickSel = [];
-  let pickBusy = false;
-  let pickErr = '';
+  let attach = $state([]);
+  let pickOpen = $state(false);
+  let pickDir = $state('/');
+  let pickItems = $state([]);
+  let pickSel = $state([]);
+  let pickBusy = $state(false);
+  let pickErr = $state('');
   /* Приложить можно и файл со своего устройства: выбор, загрузка и
      подсказка, когда файл просто перетащили в окно беседы. */
-  let attOpen = false;
-  let fileEl = null;
-  let upBusy = false;
-  let upName = '';
-  let upPct = 0;
-  let upErr = '';
+  let attOpen = $state(false);
+  let fileEl = $state(null);
+  let upBusy = $state(false);
+  let upName = $state('');
+  let upPct = $state(0);
+  let upErr = $state('');
   /* Короткая строка-подсказка внизу беседы: что происходит сейчас. */
-  let sayLine = '';
-  let sayBusy = false;
+  let sayLine = $state('');
+  let sayBusy = $state(false);
   let sayTimer = 0;
   /* busy = true — показываем крутящийся значок, чтобы было видно: идёт подготовка файла. */
   function say(msg, busy) {
@@ -251,37 +237,20 @@
     if (sayTimer) clearTimeout(sayTimer);
     sayTimer = setTimeout(() => { sayLine = ''; sayBusy = false; }, 9000);
   }
-  let upVerify = false;
-  let dragging = false;
+  let upVerify = $state(false);
+  let dragging = $state(false);
   let dragDepth = 0;
   let demoTimer = null;
-  let pendingChat = '';
+  let pendingChat = $state('');
   /* Беседы, показанные из своей копии оглавления. Если служба их не
      подтвердит — уходят из панели: копия лишь ускоряет показ. */
   let fromCopyChats = [];
   let hashLock = false;
-  let lastChat = null;
+  let lastChat = $state(null);
 
-  /* Адрес сменился извне (переход, перезагрузка) — открываем нужную беседу. */
-  $: if (!demo && chat !== lastChat) {
-    lastChat = chat;
-    const want = String(chat || '');
-    if (want && want !== chatId) {
-      /* Эта беседа уже открыта: адрес сменился лишь потому, что служба
-         назвала её номер прямо во время ответа. Заново её не открываем —
-         иначе вопрос и идущий ответ пропали бы с экрана. */
-      const cur = dialogs.filter((x) => x.id === currentId)[0];
-      const same = !!(cur && String(cur.chatId || '') === want);
-      if (!same) {
-        const d = byChat(want);
-        if (d) openDialog(d.id);
-        else { pendingChat = want; tryOpenPending(); }
-      }
-    }
-  }
 
   let stream = null;
-  let chatId = '';
+  let chatId = $state('');
   let queryId = '';
   let messageId = '';
   let gotText = false;
@@ -358,7 +327,7 @@
   /* Присмотр за ответом, который остался недописанным после перезагрузки:
      один путь догона — пока живой поток ведёт ответ, слушаем поток; поток
      отвалился — читаем файл ответа до слова службы «ответ закончен». */
-  let finishTimer = 0;
+  let finishTimer = $state(0);
   /* Пока оборванный перезагрузкой ответ не выложен, показываем его как живой:
      «печатает ответ…», «Обдумываю…» с идущими секундами и «Остановить».
      Отдельной отметки «догоняю» больше нет — этим ответом занят общий признак
@@ -1892,7 +1861,7 @@
      решает накопленное движение вверх (а не одно событие), а каждое изменение
      ленты, пока читатель внизу, немедленно возвращает вид к низу. Именно это
      удерживает последние сообщения на экране при подгрузке переписки. */
-  let logWatch = null, logWatchEl = null;
+  let logWatch = null, logWatchEl = $state(null);
   let logLastTop = 0, logUpAcc = 0, logLastH = 0;
   let logOpenAt = 0, logExAt = 0;
   /* Место прокрутки ленты меняем только через местную ссылку. Прямое обращение
@@ -1957,10 +1926,6 @@
   function startBottomPin() { watchLogBottom(); }
   function stopBottomPin() { if (logEl) holdBottomNow(); }
 
-  /* Лента только что появилась — включаем слежку за низом. */
-  $: if (logEl && logWatchEl !== logEl) watchLogBottom();
-  /* Вход в беседу (в том числе после перезагрузки): сразу тянем вид к низу. */
-  $: if (currentId && !demo && logEl) watchLogBottom();
 
   /* Пока ответ готовится, заглядываем в беседу время от времени:
      он появится сам, без перезагрузки страницы. */
@@ -2881,7 +2846,7 @@
   }
 
   /* Язык названий шагов: наш русский или как прислал сервис (обычно английский). */
-  let stepLang = 'ru';
+  let stepLang = $state('ru');
   try { if (localStorage.getItem('tb.ai.stepLang') === 'orig') stepLang = 'orig'; } catch (e) { /* необязательно */ }
   function toggleStepLang() {
     stepLang = stepLang === 'ru' ? 'orig' : 'ru';
@@ -2968,9 +2933,9 @@
     return parts.filter(Boolean).join('\n\n');
   }
 
-  let svOpen = false;
-  let svTitle = '';
-  let svText = '';
+  let svOpen = $state(false);
+  let svTitle = $state('');
+  let svText = $state('');
   function openStep(s) {
     svTitle = stepTitle(s, stepLang);
     svText = stepFullText(s);
@@ -4595,19 +4560,19 @@
   }
 
   /* ---------- просмотр вложений: панель справа ---------- */
-  let pv = null;        // { kind: 'image'|'video'|'audio'|'file', items: [], index: 0 }
+  let pv = $state(null);        // { kind: 'image'|'video'|'audio'|'file', items: [], index: 0 }
   let pvTok = null;     // current viewer object while a file is being loaded
   let pvGen = 0;        // счёт показов: по нему прежний показ видит, что его сменили
-  let pvPage = 0;       // выбранная страница документа — из ряда картинок страниц
-  let badImg = {};      // снимки, которые наша сторона не смогла отдать, — показываем значок
-  let pvOpen = false;   // панель показана
-  let pvText = '';      // текст файла или выбранной записи архива
-  let pvHtml = '';      // тот же текст, но уже размеченный для показа
-  let pvMode = '';      // как его показываем: разметка, страница, код, Word
-  let pvFull = false;   // «как есть» вместо разметки
-  let pvSnap = false;   // снимок веб-страницы, у которого не хватает частей
+  let pvPage = $state(0);       // выбранная страница документа — из ряда картинок страниц
+  let badImg = $state({});      // снимки, которые наша сторона не смогла отдать, — показываем значок
+  let pvOpen = $state(false);   // панель показана
+  let pvText = $state('');      // текст файла или выбранной записи архива
+  let pvHtml = $state('');      // тот же текст, но уже размеченный для показа
+  let pvMode = $state('');      // как его показываем: разметка, страница, код, Word
+  let pvFull = $state(false);   // «как есть» вместо разметки
+  let pvSnap = $state(false);   // снимок веб-страницы, у которого не хватает частей
   let pvMhtml = false;  // снимок одним файлом (mhtml), развёрнутый в страницу
-  let pvNote = '';      // пояснение, если посмотреть нельзя
+  let pvNote = $state('');      // пояснение, если посмотреть нельзя
   let pvArc = null;     // разбор архива: из него дочитываем запись по требованию
 
   /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
@@ -4633,42 +4598,41 @@
     }
   }
   let pvRaw = '';       // адрес, по которому файл удалось посмотреть (пригодится для скачивания)
-  let pvDocEl = null;   // место, куда встал размеченный документ Word
-  let pvBytes = null;   // сам файл Word: вид переключаем без новой загрузки
-  let pvPageOn = false; // показываем документ страницами — как он свёрстан в файле
-  let pvRevOn = true;   // документ Word: показывать ли правки рецензента
-  let pvRev = false;    // есть ли в документе правки рецензента
-  let pvPageEl = null;  // место, куда встали страницы документа
+  let pvDocEl = $state(null);   // место, куда встал размеченный документ Word
+  let pvBytes = $state(null);   // сам файл Word: вид переключаем без новой загрузки
+  let pvPageOn = $state(false); // показываем документ страницами — как он свёрстан в файле
+  let pvRevOn = $state(true);   // документ Word: показывать ли правки рецензента
+  let pvRev = $state(false);    // есть ли в документе правки рецензента
+  let pvPageEl = $state(null);  // место, куда встали страницы документа
   let pvPageBox = null; // та сборка документа, что сейчас показана страницами
   let pvFitObs = null;  // следит за шириной окна: постраничный вид не должен уезжать вбок
   let pvPrep = null;     // документ, разбитый на страницы, — готовится в фоне
-  let pvPageReady = false; // разбивка готова: «как в Word» открывается сразу
+  let pvPageReady = $state(false); // разбивка готова: «как в Word» открывается сразу
   let pvPrepBusy = false;
   const DOCX_PREP_MAX = 6000000;   // крупнее этого — страницы готовим по требованию
   const DOCX_PREP_NODES = 8000;    // и если в документе очень много элементов
-  let pvPageNote = '';  // сколько страниц собрано
-  let pvPageCount = 0;  // страниц в документе Word — по нашей сборке
+  let pvPageNote = $state('');  // сколько страниц собрано
+  let pvPageCount = $state(0);  // страниц в документе Word — по нашей сборке
   let docImgs = [];     // картинки документа, ещё не подставленные в текст
   let docUrls = [];     // готовые ссылки на показанные картинки (освобождаем при закрытии)
   /* С какого размера документ собираем в фоне: небольшой файл быстрее показать
      сразу, чем заводить для него отдельный поток. */
   const DOCX_BIG = 400000;
-  let pvEntries = [];   // содержимое архива
-  let pvUnpack = 0;
-  let pvTab = '';       // выбранная запись архива
-  let pvMore = null;    // место, с которого продолжить большой текст
-  let pvPart = false;
-  let pvSize = 0;      /* сколько всего в файле — чтобы показать, что уже прогружено */
-  let pvPlain = false; /* код без подсветки — переключатель тот же, что и в облаке */
-  let pvBody = null;   /* окно просмотра: помним его прокрутку при догрузке */
+  let pvEntries = $state([]);   // содержимое архива
+  let pvUnpack = $state(0);
+  let pvTab = $state('');       // выбранная запись архива
+  let pvMore = $state(null);    // место, с которого продолжить большой текст
+  let pvPart = $state(false);
+  let pvSize = $state(0);      /* сколько всего в файле — чтобы показать, что уже прогружено */
+  let pvPlain = $state(false); /* код без подсветки — переключатель тот же, что и в облаке */
+  let pvBody = $state(null);   /* окно просмотра: помним его прокрутку при догрузке */
   /* Ширина боковой панели просмотра. Ноль — ширина по оформлению; свою ширину
      человек задаёт, потянув за левый край панели, и она запоминается. */
-  let pvWidth = 0;
-  let pvPanelEl = null;
-  let pvGrip = null;
+  let pvWidth = $state(0);
+  let pvPanelEl = $state(null);
+  let pvGrip = $state(null);
   /* Ширина панели: правила общие с облаком (см. src/lib/pvpanel.js). */
   const PV_W_MIN = 300;
-  $: pvWidthStyleNow = pvWidthStyle(pvWidth);
   pvWidth = pvSavedWidth();
   /* Потянули за левый край панели: новую ширину считаем по месту указателя. */
   function pvGripDown(e) {
@@ -5669,20 +5633,20 @@
   }
 
   /* ---------- список своих сообщений ---------- */
-  let msgOpen = false;
-  let markMsg = '';
-  let myTotal = 0;         // сколько всего ваших сообщений в беседе
-  let counting = false;
-  let countDone = false;   // беседа просмотрена до самого начала — числа верные
+  let msgOpen = $state(false);
+  let markMsg = $state('');
+  let myTotal = $state(0);         // сколько всего ваших сообщений в беседе
+  let counting = $state(false);
+  let countDone = $state(false);   // беседа просмотрена до самого начала — числа верные
   let curDlg = null;       // открытая беседа (чтобы не искать её по списку)
   /* Все свои сообщения беседы: те, что уже прочитаны на экране, ничем не
      отличаются от остальных — они просто берутся тем же просмотром. */
-  let mineAll = [];
-  let mineScan = { chat: '', busy: false, done: false, pages: 0, note: '' };
-  let mineFilter = '';     // поиск по своим сообщениям
-  let mineJump = '';       // какое сообщение сейчас открываем
+  let mineAll = $state([]);
+  let mineScan = $state({ chat: '', busy: false, done: false, pages: 0, note: '' });
+  let mineFilter = $state('');     // поиск по своим сообщениям
+  let mineJump = $state('');       // какое сообщение сейчас открываем
   let mineHold = 0;        // короткое удержание вида на выбранном сообщении
-  let mineJumpNote = '';   // что говорим про открытие
+  let mineJumpNote = $state('');   // что говорим про открытие
 
   function firstLine(t) {
     const s = String(t || '').split('\n').filter((x) => x.trim())[0] || '';
@@ -5979,35 +5943,7 @@
   }
 
 
-  /* Живое состояние бесед для списка слева ---------- */
-  $: lastUserText = (messages.filter((m) => m.role === 'user').slice(-1)[0] || {}).text || '';
-  $: leftChars = 2000 - input.length;
-  $: ordered = dialogs.slice().sort((a, b) => (b.at || 0) - (a.at || 0));
 
-  /* Свои сообщения нумеруем от начала беседы: самое давнее — первое.
-     Номера показываем только тогда, когда беседа просмотрена до самого
-     начала: иначе они оказались бы неверными. */
-  $: mine = messages.filter((m) => m.role === 'user' && String(m.text || '').trim());
-  $: base = Math.max(myTotal, mine.length);
-  $: mineList = mineAll.map((it, k) => ({
-    key: it.key,
-    mid: it.mid,
-    uiId: it.uiId || '',
-    text: it.text,
-    ctime: it.ctime,
-    page: it.page,
-    num: (countDone && mineAll.length) ? mineAll.length - k : 0
-  })).reverse();          /* от давних к свежим: так номера идут по порядку */
-  $: mineShown = mineFilter.trim()
-    ? mineList.filter((x) => x.text.toLowerCase().indexOf(mineFilter.trim().toLowerCase()) >= 0)
-    : mineList;
-  /* Что из списка уже стоит в ленте: по этому видно, куда ведёт нажатие. */
-  $: onScreenMid = (() => {
-    const s = Object.create(null);
-    messages.forEach((m) => { if (m.messageId) s[m.messageId] = 1; });
-    mine.filter((m) => !m.messageId).forEach((m) => { s['u' + m.id] = 1; });
-    return s;
-  })();
   function inChat(it) {
     if (!it) return false;
     if (it.mid) return !!onScreenMid[it.mid];
@@ -6053,7 +5989,6 @@
       hide: () => { msgOpen = false; }
     });
   }
-  $: publishNav(ordered, currentId, msgOpen, base, countDone, busy, finishTimer);
 
   /* После открытия беседы просмотр не запускаем: он читает всю беседу
      страница за страницей, и раньше это была самая большая нагрузка на службу —
@@ -6080,7 +6015,7 @@
   let docBusy = {};
 
   const FILE_VIEW_KEY = 'ai.files.orig';
-  let origFiles = false;
+  let origFiles = $state(false);
   try { origFiles = localStorage.getItem(FILE_VIEW_KEY) === '1'; } catch (e) { origFiles = false; }
 
   /* Как показывать загружаемые сообщения. «Сразу» — строки выходят на экран,
@@ -6102,7 +6037,7 @@
   /* Раз в минуту сверяем, не вышел ли новый выпуск: страница в браузере может
      жить открытой часами, и тогда читатель остаётся на прежней сборке, ничего
      об этом не зная. Нашли новый — показываем кнопку «Обновить». */
-  let staleBuild = '';
+  let staleBuild = $state('');
   async function checkBuild() {
     try {
       const url = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
@@ -6121,7 +6056,7 @@
   });
 
   const PARTIAL_KEY = 'tb.ai.showMessages';
-  let partialLoad = true;
+  let partialLoad = $state(true);
   try { partialLoad = localStorage.getItem(PARTIAL_KEY) !== 'celikom'; } catch (e) { partialLoad = true; }
   function togglePartial() {
     partialLoad = !partialLoad;
@@ -6140,16 +6075,16 @@
      копия в браузере), из общей копии на нашем сервере, прямо из хранилища
      или в обход копий у идущего ответа, — а рядом сколько заняли чтение и
      разбор. Открывается кнопкой «Источники» в шапке беседы. */
-  let devOpen = false;
-  let devTick = 0;                   /* отметка обновления панели, пока она открыта */
+  let devOpen = $state(false);
+  let devTick = $state(0);                   /* отметка обновления панели, пока она открыта */
   let devTimer = 0;                  /* побудка панели; при закрытой панели её нет */
-  let devCopyN = -1;                 /* сколько файлов ответов лежит в копии на устройстве */
-  let devChatN = -1;                 /* сколько бесед лежит в копии на устройстве */
-  let devListN = -1;                 /* сколько бесед в оглавлении на устройстве */
-  let devInfoN = -1;                 /* сколько сведений о файлах лежит на устройстве */
-  let devCopyRows = -1;              /* сколько строк беседы лежит в копии на устройстве */
-  let cleanBusy = '';                /* идёт очистка копий: 'server' или 'device' */
-  let cleanMsg = '';                 /* что сказать о последней очистке */
+  let devCopyN = $state(-1);                 /* сколько файлов ответов лежит в копии на устройстве */
+  let devChatN = $state(-1);                 /* сколько бесед лежит в копии на устройстве */
+  let devListN = $state(-1);                 /* сколько бесед в оглавлении на устройстве */
+  let devInfoN = $state(-1);                 /* сколько сведений о файлах лежит на устройстве */
+  let devCopyRows = $state(-1);              /* сколько строк беседы лежит в копии на устройстве */
+  let cleanBusy = $state('');                /* идёт очистка копий: 'server' или 'device' */
+  let cleanMsg = $state('');                 /* что сказать о последней очистке */
   const SRC_TEXT = {
     device: 'с устройства — своя копия в браузере',
     host: 'из общей копии на нашем сервере',
@@ -6181,12 +6116,6 @@
     if (m && m.snapText) return { dot: 'snap', text: 'текст из копии беседы на устройстве — файл не читался' };
     return { dot: '', text: 'ещё не читался' };
   }
-  /* Строки панели собираются сами. Пока она открыта, раз в секунду обновляем
-     её и заодно пересчитываем копию на устройстве; при закрытой панели ничего
-     в фоне не считаем. devTick — та отметка, вместе с ней пересобираются и
-     строки, и нижняя строка с отметками времени. */
-  $: devRowsNow = devOpen ? devRows(messages, devTick) : [];
-  $: devFootNow = devOpen ? devSteps(devTick) : '';
   function devRows(list, tick) {
     /* В панели показываем и ответы, и свои сообщения — и у тех и у других
        видно, откуда они взяты. Номера считаем отдельно: «Вопрос 1», «Ответ 1». */
@@ -6449,7 +6378,7 @@
      строк в нём ни было. Состояние держим по опознавательному номеру ответа,
      а саму подпись читаем напрямую из него: только так перерисовка замечает
      нажатие. */
-  let svcShow = {};
+  let svcShow = $state({});
   function svcKey(m) {
     if (!m) return '';
     return String(m.messageId || m.id || '');
@@ -6464,21 +6393,111 @@
     svcShow = Object.assign({}, svcShow, { [k]: !svcOpenNow(m) });
   }
 
+  run_1(() => {
+    vOn = messages.length > 40 && !mineJump;
+  });
+  run_1(() => {
+    const head = messages.length ? messages[0].id : '';
+    const tail = messages.length ? messages[messages.length - 1].id : '';
+    /* Список заменили целиком (переход по «Моим сообщениям», другая беседа) —
+       стали другими и начало, и конец. При подгрузке старше меняется только
+       начало, при дозаписи свежего — только конец: там прежние мерки верны. */
+    const swapped = !!head && !!tail && head !== vzHead && tail !== vzTail && vzCount !== -1;
+    if (messages.length !== vzCount || aboveH !== vzMargin || vOn !== vzOn || swapped) {
+      vzCount = messages.length; vzMargin = aboveH; vzOn = vOn; vzHead = head; vzTail = tail;
+      $vz.setOptions({ count: vOn ? messages.length : 0, scrollMargin: aboveH });
+      /* Прежние мерки строк к заменённому списку не подходят: строки вставали
+         бы в чужие места, и часть беседы пропадала бы с глаз. Забываем их —
+         новые строки смерятся заново, по своей настоящей высоте. */
+      if (swapped) { try { $vz.measure(); } catch (e) { /* необязательно */ } }
+    }
+  });
+  let vItems = $derived(vOn
+    ? $vz.getVirtualItems().filter((it) => it.index >= 0 && it.index < messages.length)
+    : messages.map((m, i) => ({ index: i, key: (m && m.id) || i, start: 0, size: 0 })));
+  let vTotal = $derived(vOn ? $vz.getTotalSize() : 0);
+  let vTop = $derived((vOn && vItems.length) ? Math.max(0, vItems[0].start - aboveH) : 0);
+  let vBot = $derived((vOn && vItems.length) ? Math.max(0, vTotal - (vItems[vItems.length - 1].start + vItems[vItems.length - 1].size)) : 0);
+  /* Адрес сменился извне (переход, перезагрузка) — открываем нужную беседу. */
+  run_1(() => {
+    if (!demo && chat !== lastChat) {
+      lastChat = chat;
+      const want = String(chat || '');
+      if (want && want !== chatId) {
+        /* Эта беседа уже открыта: адрес сменился лишь потому, что служба
+           назвала её номер прямо во время ответа. Заново её не открываем —
+           иначе вопрос и идущий ответ пропали бы с экрана. */
+        const cur = dialogs.filter((x) => x.id === currentId)[0];
+        const same = !!(cur && String(cur.chatId || '') === want);
+        if (!same) {
+          const d = byChat(want);
+          if (d) openDialog(d.id);
+          else { pendingChat = want; tryOpenPending(); }
+        }
+      }
+    }
+  });
+  /* Лента только что появилась — включаем слежку за низом. */
+  run_1(() => {
+    if (logEl && logWatchEl !== logEl) watchLogBottom();
+  });
+  /* Вход в беседу (в том числе после перезагрузки): сразу тянем вид к низу. */
+  run_1(() => {
+    if (currentId && !demo && logEl) watchLogBottom();
+  });
+  let pvWidthStyleNow = $derived(pvWidthStyle(pvWidth));
+  /* Живое состояние бесед для списка слева ---------- */
+  let lastUserText = $derived((messages.filter((m) => m.role === 'user').slice(-1)[0] || {}).text || '');
+  let leftChars = $derived(2000 - input.length);
+  let ordered = $derived(dialogs.slice().sort((a, b) => (b.at || 0) - (a.at || 0)));
+  /* Свои сообщения нумеруем от начала беседы: самое давнее — первое.
+     Номера показываем только тогда, когда беседа просмотрена до самого
+     начала: иначе они оказались бы неверными. */
+  let mine = $derived(messages.filter((m) => m.role === 'user' && String(m.text || '').trim()));
+  let base = $derived(Math.max(myTotal, mine.length));
+  let mineList = $derived(mineAll.map((it, k) => ({
+    key: it.key,
+    mid: it.mid,
+    uiId: it.uiId || '',
+    text: it.text,
+    ctime: it.ctime,
+    page: it.page,
+    num: (countDone && mineAll.length) ? mineAll.length - k : 0
+  })).reverse());          /* от давних к свежим: так номера идут по порядку */
+  let mineShown = $derived(mineFilter.trim()
+    ? mineList.filter((x) => x.text.toLowerCase().indexOf(mineFilter.trim().toLowerCase()) >= 0)
+    : mineList);
+  /* Что из списка уже стоит в ленте: по этому видно, куда ведёт нажатие. */
+  let onScreenMid = $derived((() => {
+    const s = Object.create(null);
+    messages.forEach((m) => { if (m.messageId) s[m.messageId] = 1; });
+    mine.filter((m) => !m.messageId).forEach((m) => { s['u' + m.id] = 1; });
+    return s;
+  })());
+  run_1(() => {
+    publishNav(ordered, currentId, msgOpen, base, countDone, busy, finishTimer);
+  });
+  /* Строки панели собираются сами. Пока она открыта, раз в секунду обновляем
+     её и заодно пересчитываем копию на устройстве; при закрытой панели ничего
+     в фоне не считаем. devTick — та отметка, вместе с ней пересобираются и
+     строки, и нижняя строка с отметками времени. */
+  let devRowsNow = $derived(devOpen ? devRows(messages, devTick) : []);
+  let devFootNow = $derived(devOpen ? devSteps(devTick) : '');
 </script>
 
-<svelte:window on:keydown={onGlobalKey} on:focus={onPageFocus} />
+<svelte:window onkeydown={onGlobalKey} onfocus={onPageFocus} />
 
 <div class="ai-wrap">
   <aside class="msg-side" class:open={msgOpen}>
     <div class="msg-side-head">
       <span>Мои сообщения{myTotal ? ' (' + base + ')' : (counting ? ' — смотрю…' : '')}</span>
-      <button class="mini-btn" title="Скрыть" on:click={() => (msgOpen = false)}>✕</button>
+      <button class="mini-btn" title="Скрыть" onclick={() => (msgOpen = false)}>✕</button>
     </div>
     {#if counting}
       <div class="mini msg-status">Просматриваю беседу…{#if mineScan.pages} просмотрено записей: {mineScan.pages * 50}{/if}</div>
     {:else if !countDone}
       <div class="mini msg-status">{mineScan.note || 'Список может быть неполным.'}
-        <button class="link-btn" on:click={() => refreshCount(true)}>досмотреть</button>
+        <button class="link-btn" onclick={() => refreshCount(true)}>досмотреть</button>
       </div>
     {/if}
     {#if mineJumpNote}
@@ -6493,7 +6512,7 @@
       {#each mineShown as it (it.key)}
         <div class="msg-item" class:on={it.mid && it.mid === markMsg} class:busy={mineJump === it.key}
              role="button" tabindex="0" title={inChat(it) ? 'Это сообщение уже открыто — перейти к нему' : 'Догрузить беседу до этого сообщения и перейти'}
-             on:click={() => mineOpen(it)} on:keydown={(e) => (e.key === 'Enter' ? mineOpen(it) : null)}>
+             onclick={() => mineOpen(it)} onkeydown={(e) => (e.key === 'Enter' ? mineOpen(it) : null)}>
           <span class="msg-num">{it.num || ''}</span>
           <span class="msg-line">{firstLine(it.text)}</span>
           <span class="msg-where" class:here={inChat(it)}>{inChat(it) ? '•' : '↓'}</span>
@@ -6510,13 +6529,13 @@
 
   <div
     class="chat"
-    on:dragenter|preventDefault={dragIn}
-    on:dragover|preventDefault={dragOver}
-    on:dragleave|preventDefault={dragOut}
-    on:drop|preventDefault={dragDrop}
-    on:paste={onPaste}
+    ondragenter={preventDefault(dragIn)}
+    ondragover={preventDefault(dragOver)}
+    ondragleave={preventDefault(dragOut)}
+    ondrop={preventDefault(dragDrop)}
+    onpaste={onPaste}
   >
-    <input class="hidden-file" type="file" multiple bind:this={fileEl} on:change={onLocalPick} aria-hidden="true" tabindex="-1" />
+    <input class="hidden-file" type="file" multiple bind:this={fileEl} onchange={onLocalPick} aria-hidden="true" tabindex="-1" />
     {#if dragging}
       <div class="drop-mask"><div class="drop-box">Отпустите файл — приложим его к вопросу</div></div>
     {/if}
@@ -6532,34 +6551,34 @@
       </div>
       <div class="head-btns">
         {#if staleBuild}
-          <button class="chip on" title="На сайте уже новый выпуск: нажмите, чтобы открыть его" on:click={() => location.reload()}>
+          <button class="chip on" title="На сайте уже новый выпуск: нажмите, чтобы открыть его" onclick={() => location.reload()}>
             Обновить до {staleBuild}
           </button>
         {:else if buildTag}
-          <button class="chip" title="Какая сборка сейчас открыта в браузере. Если номер не меняется после обновления страницы — браузер показывает прежний выпуск" on:click={() => location.reload()}>
+          <button class="chip" title="Какая сборка сейчас открыта в браузере. Если номер не меняется после обновления страницы — браузер показывает прежний выпуск" onclick={() => location.reload()}>
             Сборка {buildTag}
           </button>
         {/if}
-        <button class="chip" title="Сколько строк беседы показывать сразу после перезагрузки: 5 вопросов и 5 ответов (по умолчанию), больше или меньше. Больше — сразу видно больше, но и памяти под ответы занимает больше; остальное ждёт в запасе под кнопкой «Загрузить ещё»" on:click={toggleShowRows}>
+        <button class="chip" title="Сколько строк беседы показывать сразу после перезагрузки: 5 вопросов и 5 ответов (по умолчанию), больше или меньше. Больше — сразу видно больше, но и памяти под ответы занимает больше; остальное ждёт в запасе под кнопкой «Загрузить ещё»" onclick={toggleShowRows}>
           Показ: {showRows} строк
         </button>
-        <button class="chip" class:on={!partialLoad} title="Как показывать загружаемые сообщения. Сразу: строки видны, как только служба отдала порцию, а ответы и файлы догружаются в фоне. Целиком: порция дочитывается полностью и только потом показывается одним куском" on:click={togglePartial}>
+        <button class="chip" class:on={!partialLoad} title="Как показывать загружаемые сообщения. Сразу: строки видны, как только служба отдала порцию, а ответы и файлы догружаются в фоне. Целиком: порция дочитывается полностью и только потом показывается одним куском" onclick={togglePartial}>
           Сообщения: {partialLoad ? 'сразу' : 'целиком'}
         </button>
-        <button class="chip" class:on={devOpen} title="Панель разработчика: откуда взят каждый ответ беседы и сколько это заняло" on:click={toggleDev}>
+        <button class="chip" class:on={devOpen} title="Панель разработчика: откуда взят каждый ответ беседы и сколько это заняло" onclick={toggleDev}>
           Источники
         </button>
-        <button class="chip" title="Язык названий шагов: русский или как присылает служба" on:click={toggleStepLang}>
+        <button class="chip" title="Язык названий шагов: русский или как присылает служба" onclick={toggleStepLang}>
           Шаги: {stepLang === 'ru' ? 'Рус' : 'Ориг'}
         </button>
-        <button class="chip" title="Раскрыть или сжать все блоки размышлений сразу" on:click={toggleThinkAll}>
+        <button class="chip" title="Раскрыть или сжать все блоки размышлений сразу" onclick={toggleThinkAll}>
           {anyThinkClosed() ? 'Развернуть всё' : 'Свернуть всё'}
         </button>
-        <button class="chip" title="Как показывать файлы ответа: без повторов или ровно как перечисляет служба" on:click={toggleFileView}>
+        <button class="chip" title="Как показывать файлы ответа: без повторов или ровно как перечисляет служба" onclick={toggleFileView}>
           Файлы: {origFiles ? 'как в оригинале' : 'без повторов'}
         </button>
         {#if pv && !pvOpen}
-          <button class="icon-btn" title="Показать просмотр" on:click={showPreview}>
+          <button class="icon-btn" title="Показать просмотр" onclick={showPreview}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10 3.5 5.5 8l4.5 4.5" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </button>
         {/if}
@@ -6573,11 +6592,11 @@
         <div class="devp-head">
           <span class="devp-t">Панель разработчика: откуда взято каждое сообщение</span>
           <span class="devp-copy">в копии на устройстве: {devCopyN < 0 ? 'нет доступа' : devCopyN} {devCopyN === 1 ? 'файл' : 'файлов'} ответов · бесед {devChatN < 0 ? '?' : devChatN} · оглавление {devListN < 0 ? '?' : devListN} · сведений о файлах {devInfoN < 0 ? '?' : devInfoN} · строк беседы в копии {devCopyRows < 0 ? '?' : devCopyRows}</span>
-          <button class="chip small" on:click={toggleDev}>Скрыть</button>
+          <button class="chip small" onclick={toggleDev}>Скрыть</button>
         </div>
         <div class="devp-tools">
-          <button class="chip small" disabled={!!cleanBusy} on:click={purgeServerNow}>{cleanBusy === 'server' ? 'Очищаю…' : 'Очистить кэш на сервере'}</button>
-          <button class="chip small" disabled={!!cleanBusy} on:click={purgeDeviceNow}>{cleanBusy === 'device' ? 'Очищаю…' : 'Очистить кэш в браузере'}</button>
+          <button class="chip small" disabled={!!cleanBusy} onclick={purgeServerNow}>{cleanBusy === 'server' ? 'Очищаю…' : 'Очистить кэш на сервере'}</button>
+          <button class="chip small" disabled={!!cleanBusy} onclick={purgeDeviceNow}>{cleanBusy === 'device' ? 'Очищаю…' : 'Очистить кэш в браузере'}</button>
           {#if cleanMsg}<span class="devp-note">{cleanMsg}</span>{/if}
         </div>
         <div class="devp-body">
@@ -6611,7 +6630,7 @@
         </div>
       </div>
     {:else}
-      <div class="chat-log" bind:this={logEl} on:scroll={onLogScroll} on:click={closeMenus} on:wheel={onWheel} on:touchstart={markLogUser} on:pointerdown={markLogUser}>
+      <div class="chat-log" bind:this={logEl} onscroll={onLogScroll} onclick={closeMenus} onwheel={onWheel} ontouchstart={markLogUser} onpointerdown={markLogUser}>
         <div class="virt-above" bind:clientHeight={aboveH}>
         {#if !messages.length}
           <div class="mini" style="margin:18px auto">Загружаем беседу…</div>
@@ -6619,7 +6638,7 @@
         {#if messages.length}
           <div class="hist-load" class:quiet={!(histHasMore || histBusy)} aria-live="polite">
             {#if histHasMore}
-              <button class="hist-btn" on:click={loadOlderMore} disabled={histBusy}>
+              <button class="hist-btn" onclick={loadOlderMore} disabled={histBusy}>
                 {#if histBusy}
                   <span class="hd"></span><span class="hd"></span><span class="hd"></span>
                   <span class="hist-load-lb">Загружаем более старые…</span>
@@ -6646,7 +6665,7 @@
                     {:else}
                       {@const g = seg.group}
                       <div class="think" class:on={isThinkOpen(m, seg.bid)}>
-                        <button class="think-head" class:plain={seg.bare} on:click={() => { if (!seg.bare) toggleThink(m.id, seg.bid); }}>
+                        <button class="think-head" class:plain={seg.bare} onclick={() => { if (!seg.bare) toggleThink(m.id, seg.bid); }}>
                           <span class="think-ic" class:busy={seg.active && liveSteps(m)}>
                             {#if seg.active && liveSteps(m)}<span class="think-spin"></span>{:else}
                               <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 2.2a5.8 5.8 0 1 1-4.1 1.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path><path d="M8 5.4 9.3 8 8 10.6 6.7 8 8 5.4Z" fill="currentColor"></path></svg>
@@ -6672,7 +6691,7 @@
                               <div class="think-step" class:done={s.done} class:note={s.kind === 'note'} class:open={stepMore(s) && isStepOpen(m, seg.bid, sj)}>
                                 <span class="think-dot" class:busy={!s.done}></span>
                                 <div class="think-step-main">
-                                  <div class="think-step-head" class:tappable={stepMore(s)} title={stepMore(s) ? (isStepOpen(m, seg.bid, sj) ? 'Свернуть подробности' : 'Показать подробности') : ''} on:click={() => { if (stepMore(s)) toggleStep(m.id, seg.bid, sj); }} on:keydown={(e) => { if (stepMore(s) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(m.id, seg.bid, sj); } }} role={stepMore(s) ? 'button' : undefined} tabindex={stepMore(s) ? 0 : undefined}>
+                                  <div class="think-step-head" class:tappable={stepMore(s)} title={stepMore(s) ? (isStepOpen(m, seg.bid, sj) ? 'Свернуть подробности' : 'Показать подробности') : ''} onclick={() => { if (stepMore(s)) toggleStep(m.id, seg.bid, sj); }} onkeydown={(e) => { if (stepMore(s) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(m.id, seg.bid, sj); } }} role={stepMore(s) ? 'button' : undefined} tabindex={stepMore(s) ? 0 : undefined}>
                                     <span class="think-step-title">{stepTitle(s, stepLang)}</span>
                                     {#if sd.model}<span class="think-step-sec">{sd.model}</span>{/if}
                                     {#if s.secs && s.secs > 0}<span class="think-step-sec">{fmtSecs(s.secs)}</span>{:else if !s.done}<span class="think-step-sec live">идёт</span>{/if}
@@ -6734,7 +6753,7 @@
                                           {#if sd.await}<span class="fx">нужен ответ пользователя</span>{/if}
                                         </div>
                                       {/if}
-                                      {#if canOpen(s)}<button class="think-open" on:click={() => openStep(s)}>Открыть целиком</button>{/if}
+                                      {#if canOpen(s)}<button class="think-open" onclick={() => openStep(s)}>Открыть целиком</button>{/if}
                                     </div>
                                   {/if}
                                   {/if}
@@ -6758,7 +6777,7 @@
                   {/each}
                 {:else if m.role === 'ai' && m.steps && ((m.steps.active && liveSteps(m)) || (m.steps.items && m.steps.items.length))}
                   <div class="think" class:on={isThinkOpen(m)}>
-                    <button class="think-head" on:click={() => toggleThink(m.id)}>
+                    <button class="think-head" onclick={() => toggleThink(m.id)}>
                       <span class="think-ic" class:busy={m.steps.active && liveSteps(m)}>
                         {#if m.steps.active && liveSteps(m)}<span class="think-spin"></span>{:else}
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 2.2a5.8 5.8 0 1 1-4.1 1.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path><path d="M8 5.4 9.3 8 8 10.6 6.7 8 8 5.4Z" fill="currentColor"></path></svg>
@@ -6780,7 +6799,7 @@
                           <div class="think-step" class:done={s.done} class:open={stepMore(s) && isStepOpen(m, 'flat', si)}>
                             <span class="think-dot" class:busy={!s.done}></span>
                             <div class="think-step-main">
-                              <div class="think-step-head" class:tappable={stepMore(s)} title={stepMore(s) ? (isStepOpen(m, 'flat', si) ? 'Свернуть подробности' : 'Показать подробности') : ''} on:click={() => stepMore(s) && toggleStep(m.id, 'flat', si)} on:keydown={(e) => { if (stepMore(s) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(m.id, 'flat', si); } }} role={stepMore(s) ? 'button' : undefined} tabindex={stepMore(s) ? 0 : undefined}>
+                              <div class="think-step-head" class:tappable={stepMore(s)} title={stepMore(s) ? (isStepOpen(m, 'flat', si) ? 'Свернуть подробности' : 'Показать подробности') : ''} onclick={() => stepMore(s) && toggleStep(m.id, 'flat', si)} onkeydown={(e) => { if (stepMore(s) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(m.id, 'flat', si); } }} role={stepMore(s) ? 'button' : undefined} tabindex={stepMore(s) ? 0 : undefined}>
                                 <span class="think-step-title">{stepTitle(s)}</span>
                                 {#if s.secs}<span class="think-step-sec">{fmtSecs(s.secs)}</span>{/if}
                                 {#if stepMore(s)}
@@ -6829,14 +6848,14 @@
                         </div>
                         <div class="file-acts">
                           {#if canPreview(a)}
-                            <button class="icon-btn" title="Открыть" on:click={() => openPreview('file', [a], 0, { queryId: m.queryId })}>
+                            <button class="icon-btn" title="Открыть" onclick={() => openPreview('file', [a], 0, { queryId: m.queryId })}>
                               <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1.4 8s2.5-4.2 6.6-4.2S14.6 8 14.6 8s-2.5 4.2-6.6 4.2S1.4 8 1.4 8Z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"></path><circle cx="8" cy="8" r="1.8" stroke="#fff" stroke-width="1.2"></circle></svg>
                             </button>
                           {/if}
-                          <button class="icon-btn" title="Скачать" on:click={() => grab(a, m)}>
+                          <button class="icon-btn" title="Скачать" onclick={() => grab(a, m)}>
                             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                           </button>
-                          <button class="icon-btn" title="Поделиться" on:click={() => share(a)}>
+                          <button class="icon-btn" title="Поделиться" onclick={() => share(a)}>
                             <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                           </button>
                         </div>
@@ -6869,13 +6888,13 @@
                                   </div>
                                 </div>
                                 <div class="file-acts">
-                                  <button class="icon-btn" title="Открыть" on:click={() => openPreview('video', b.files, vi, { queryId: m.queryId })}>
+                                  <button class="icon-btn" title="Открыть" onclick={() => openPreview('video', b.files, vi, { queryId: m.queryId })}>
                                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1.4 8s2.5-4.2 6.6-4.2S14.6 8 14.6 8s-2.5 4.2-6.6 4.2S1.4 8 1.4 8Z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"></path><circle cx="8" cy="8" r="1.8" stroke="#fff" stroke-width="1.2"></circle></svg>
                                   </button>
-                                  <button class="icon-btn" title="Скачать" on:click={() => grab(f, m)}>
+                                  <button class="icon-btn" title="Скачать" onclick={() => grab(f, m)}>
                                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                                   </button>
-                                  <button class="icon-btn" title="Поделиться" on:click={() => share(f)}>
+                                  <button class="icon-btn" title="Поделиться" onclick={() => share(f)}>
                                     <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                                   </button>
                                 </div>
@@ -6886,19 +6905,19 @@
                       {:else if b.media === 'image'}
                         <div class="image-grid {((b.files || []).length >= 1 && (b.files || []).length <= 3) ? 'grid-col-3' : 'grid-col-4'}">
                           {#each (b.files || []) as f, fi}
-                            <div class="image-thumbnail" role="button" tabindex="0" title={f.filename || 'Открыть'} on:click={() => openPreview(b.media, b.files, fi, { queryId: m.queryId })} on:keydown={(e) => e.key === 'Enter' && openPreview(b.media, b.files, fi, { queryId: m.queryId })}>
+                            <div class="image-thumbnail" role="button" tabindex="0" title={f.filename || 'Открыть'} onclick={() => openPreview(b.media, b.files, fi, { queryId: m.queryId })} onkeydown={(e) => e.key === 'Enter' && openPreview(b.media, b.files, fi, { queryId: m.queryId })}>
                               {#if badImg[f.doc_id || f.filename || fi]}
                                 <div class="image-thumbnail__img img-fallback">{(shownExtOf(f) || 'файл').toUpperCase().slice(0, 4)}</div>
                               {:else if !(f.url || f.preview)}
                                 <div class="image-thumbnail__img img-wait" title="Изображение загружается"></div>
                               {:else}
-                                <img class="image-thumbnail__img" src={api.directUrl(f.url || f.preview || '')} alt={f.filename || 'Вложение'} loading="lazy" on:error={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
+                                <img class="image-thumbnail__img" src={api.directUrl(f.url || f.preview || '')} alt={f.filename || 'Вложение'} loading="lazy" onerror={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
                               {/if}
                               <div class="tool-bar">
-                              <span class="tool-bar-btn" role="button" tabindex="0" title="Поделиться" on:click|stopPropagation={() => share(f)} on:keydown|stopPropagation={(e) => e.key === 'Enter' && share(f)}>
+                              <span class="tool-bar-btn" role="button" tabindex="0" title="Поделиться" onclick={stopPropagation(() => share(f))} onkeydown={stopPropagation((e) => e.key === 'Enter' && share(f))}>
                                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                               </span>
-                                <span class="tool-bar-btn" role="button" tabindex="0" title="Скачать" on:click|stopPropagation={() => grab(f, m)} on:keydown|stopPropagation={(e) => e.key === 'Enter' && grab(f, m)}>
+                                <span class="tool-bar-btn" role="button" tabindex="0" title="Скачать" onclick={stopPropagation(() => grab(f, m))} onkeydown={stopPropagation((e) => e.key === 'Enter' && grab(f, m))}>
                                   <svg class="tool-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                                 </span>
                               </div>
@@ -6919,13 +6938,13 @@
                                   </div>
                                 </div>
                                 <div class="file-acts">
-                                <button class="icon-btn" title="Открыть" on:click={() => openPreview('audio', b.files, ai, { queryId: m.queryId })}>
+                                <button class="icon-btn" title="Открыть" onclick={() => openPreview('audio', b.files, ai, { queryId: m.queryId })}>
                                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1.4 8s2.5-4.2 6.6-4.2S14.6 8 14.6 8s-2.5 4.2-6.6 4.2S1.4 8 1.4 8Z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"></path><circle cx="8" cy="8" r="1.8" stroke="#fff" stroke-width="1.2"></circle></svg>
                                 </button>
-                                <button class="icon-btn" title="Скачать" on:click={() => grab(f, m)}>
+                                <button class="icon-btn" title="Скачать" onclick={() => grab(f, m)}>
                                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                                 </button>
-                                <button class="icon-btn" title="Поделиться" on:click={() => share(f)}>
+                                <button class="icon-btn" title="Поделиться" onclick={() => share(f)}>
                                   <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                                 </button>
                                 </div>
@@ -6946,13 +6965,13 @@
                                 </div>
                               </div>
                               <div class="file-acts">
-                                <button class="icon-btn" title="Открыть" on:click={() => openPreview('file', [f], 0, { queryId: m.queryId })}>
+                                <button class="icon-btn" title="Открыть" onclick={() => openPreview('file', [f], 0, { queryId: m.queryId })}>
                                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1.4 8s2.5-4.2 6.6-4.2S14.6 8 14.6 8s-2.5 4.2-6.6 4.2S1.4 8 1.4 8Z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"></path><circle cx="8" cy="8" r="1.8" stroke="#fff" stroke-width="1.2"></circle></svg>
                                 </button>
-                                <button class="icon-btn" title="Скачать" on:click={() => grab(f, m)}>
+                                <button class="icon-btn" title="Скачать" onclick={() => grab(f, m)}>
                                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                                 </button>
-                                <button class="icon-btn" title="Поделиться" on:click={() => share(f)}>
+                                <button class="icon-btn" title="Поделиться" onclick={() => share(f)}>
                                   <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                                 </button>
                               </div>
@@ -6965,7 +6984,7 @@
                   {#if vw.service.length}
                     {@const svcShown = svcShow[svcKey(m)] === true}
                     <div class="svc-file">
-                      <button class="svc-cap" on:click={() => toggleSvc(m)} title="Служебные выгрузки агента: к этому ответу они не приложены, поэтому показаны отдельным списком ниже. Нажмите, чтобы свернуть или раскрыть.">
+                      <button class="svc-cap" onclick={() => toggleSvc(m)} title="Служебные выгрузки агента: к этому ответу они не приложены, поэтому показаны отдельным списком ниже. Нажмите, чтобы свернуть или раскрыть.">
                         Служебные выгрузки ({vw.service.length})
                         <span class="svc-more" class:rot={svcShown}>▾</span>
                       </button>
@@ -6980,13 +6999,13 @@
                             </div>
                           </div>
                           <div class="file-acts">
-                            <button class="icon-btn" title="Открыть" on:click={() => openPreview('file', [f], 0, { queryId: m.queryId })}>
+                            <button class="icon-btn" title="Открыть" onclick={() => openPreview('file', [f], 0, { queryId: m.queryId })}>
                               <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1.4 8s2.5-4.2 6.6-4.2S14.6 8 14.6 8s-2.5 4.2-6.6 4.2S1.4 8 1.4 8Z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"></path><circle cx="8" cy="8" r="1.8" stroke="#fff" stroke-width="1.2"></circle></svg>
                             </button>
-                            <button class="icon-btn" title="Скачать" on:click={() => grab(f, m)}>
+                            <button class="icon-btn" title="Скачать" onclick={() => grab(f, m)}>
                               <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                             </button>
-                            <button class="icon-btn" title="Поделиться" on:click={() => share(f)}>
+                            <button class="icon-btn" title="Поделиться" onclick={() => share(f)}>
                               <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                             </button>
                           </div>
@@ -6999,13 +7018,13 @@
               </div>
               <div class="acts">
                 {#if m.role === 'ai' && m.text}
-                  <button class="link-btn" on:click={() => copyText(m.text)}>Скопировать</button>
+                  <button class="link-btn" onclick={() => copyText(m.text)}>Скопировать</button>
                 {/if}
                 {#if m.role === 'user' && !busy && m.text === lastUserText}
-                  <button class="link-btn" on:click={() => send(m.text)}>Спросить снова</button>
+                  <button class="link-btn" onclick={() => send(m.text)}>Спросить снова</button>
                 {/if}
                 {#if m.role === 'ai' && !busy && m.status === 'failed' && isLastAi(m)}
-                  <button class="link-btn" on:click={retryFailed}>Повторить отправку</button>
+                  <button class="link-btn" onclick={retryFailed}>Повторить отправку</button>
                 {/if}
               </div>
             </div>
@@ -7017,7 +7036,7 @@
         {#if messages.length <= 1 && !demo}
           <div class="suggest">
             {#each SUGGEST as s}
-              <button class="chip" on:click={() => send(s)}>{s}</button>
+              <button class="chip" onclick={() => send(s)}>{s}</button>
             {/each}
           </div>
         {/if}
@@ -7030,7 +7049,7 @@
               <span class="att-chip" title={a.title}>
                 <span class="att-ext">{shownExtOf(a).toUpperCase().slice(0, 4) || 'ФАЙЛ'}</span>
                 <span class="att-name">{a.title}</span>
-                <button class="att-x" title="Убрать" aria-label="Убрать" on:click={() => delAtt(a)}>×</button>
+                <button class="att-x" title="Убрать" aria-label="Убрать" onclick={() => delAtt(a)}>×</button>
               </span>
             {/each}
           </div>
@@ -7038,8 +7057,8 @@
         <div class="composer-row">
           <textarea
             bind:value={input}
-            on:keydown={onKey}
-            on:input={grow}
+            onkeydown={onKey}
+            oninput={grow}
             placeholder={busy ? 'Дождитесь ответа или нажмите «Остановить» (или Esc)…' : 'Напишите вопрос или задачу…'}
             rows="3"
             maxlength="2000"
@@ -7064,18 +7083,18 @@
               class:on={attOpen}
               title="Приложить файл"
               aria-label="Приложить файл"
-              on:click={() => (attOpen = !attOpen)}
+              onclick={() => (attOpen = !attOpen)}
               disabled={busy || upBusy}
             >
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M12.2 5.4 6.6 11a1.8 1.8 0 0 0 2.5 2.5l5.6-5.6a3.4 3.4 0 0 0-4.8-4.8L4 9a5 5 0 0 0 7 7l4.4-4.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
             </button>
             {#if attOpen}
               <div class="att-menu" role="menu" aria-label="Приложить файл">
-                <button class="att-item" role="menuitem" on:click={() => { closeMenus(); openPick(); }}>
+                <button class="att-item" role="menuitem" onclick={() => { closeMenus(); openPick(); }}>
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.4 8.2a3.6 3.6 0 0 1 3.6-3.6h4.2a3.2 3.2 0 0 1 0 6.4H6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path><path d="M4.6 5.9h5.2a2.4 2.4 0 0 1 0 4.8H5.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path></svg>
                   <span>Файл из облака</span>
                 </button>
-                <button class="att-item" role="menuitem" on:click={() => { closeMenus(); pickLocal(); }}>
+                <button class="att-item" role="menuitem" onclick={() => { closeMenus(); pickLocal(); }}>
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path></svg>
                   <span>Файл с компьютера</span>
                 </button>
@@ -7087,7 +7106,7 @@
             class:stop={busy}
             title={busy ? 'Остановить' : 'Отправить'}
             aria-label={busy ? 'Остановить' : 'Отправить'}
-            on:click={() => (busy ? stop() : send())}
+            onclick={() => (busy ? stop() : send())}
             disabled={(!busy && !input.trim()) || upBusy}
           >
             {#if busy}
@@ -7102,11 +7121,11 @@
   </div>
 
   {#if pickOpen}
-    <div class="pick-mask" role="presentation" on:click={() => (pickOpen = false)}>
-      <div class="pick" role="dialog" aria-label="Выбор файла из облака" on:click|stopPropagation={() => {}}>
+    <div class="pick-mask" role="presentation" onclick={() => (pickOpen = false)}>
+      <div class="pick" role="dialog" aria-label="Выбор файла из облака" onclick={stopPropagation(() => {})}>
         <div class="pick-head">
           <span class="pick-title">Файлы в облаке</span>
-          <button class="icon-btn" title="Закрыть" aria-label="Закрыть" on:click={() => (pickOpen = false)}>
+          <button class="icon-btn" title="Закрыть" aria-label="Закрыть" onclick={() => (pickOpen = false)}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
           </button>
         </div>
@@ -7117,7 +7136,7 @@
           {:else if !pickItems.length}<div class="pick-note">Здесь нет файлов</div>
           {:else}
             {#each pickItems as it (it.fs_id)}
-              <button class="pick-row" class:on={pickSel.indexOf(String(it.fs_id)) >= 0} on:click={() => pickToggle(it)}>
+              <button class="pick-row" class:on={pickSel.indexOf(String(it.fs_id)) >= 0} onclick={() => pickToggle(it)}>
                 <span class="pick-ext">{extOf({ filename: it.server_filename }).toUpperCase().slice(0, 4) || 'ФАЙЛ'}</span>
                 <span class="pick-name" title={it.server_filename}>{it.server_filename}</span>
                 <span class="pick-size">{sizeText(it.size)}</span>
@@ -7127,7 +7146,7 @@
         </div>
         <div class="pick-foot">
           <span class="mini">Выбрано: {pickSel.length}</span>
-          <button class="chip" on:click={pickConfirm} disabled={!pickSel.length}>Приложить</button>
+          <button class="chip" onclick={pickConfirm} disabled={!pickSel.length}>Приложить</button>
         </div>
       </div>
     </div>
@@ -7138,8 +7157,8 @@
     <aside class="pv" class:open={pvOpen} style={pvWidthStyleNow} bind:this={pvPanelEl} aria-label="Просмотр вложения">
       <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
            title="Потяните, чтобы изменить ширину. Двойной щелчок — вернуть прежнюю"
-           on:pointerdown={pvGripDown} on:pointermove={pvGripMove} on:pointerup={pvGripUp}
-           on:pointercancel={pvGripUp} on:dblclick={pvGripReset}></div>
+           onpointerdown={pvGripDown} onpointermove={pvGripMove} onpointerup={pvGripUp}
+           onpointercancel={pvGripUp} ondblclick={pvGripReset}></div>
       <div class="pv-bar">
         <span class="pv-name" title={pvName()}>{pvName()}</span>
         {#if pvMode === 'docx'}
@@ -7151,37 +7170,37 @@
         <span class="pv-tools">
           {#if pvHtml && pvMode === 'md'}
             <button class="chip small" title="Показать документ с разметкой или его исходный текст"
-                    on:click={() => (pvFull = !pvFull)}>{pvFull ? 'С разметкой' : 'Исходник'}</button>
+                    onclick={() => (pvFull = !pvFull)}>{pvFull ? 'С разметкой' : 'Исходник'}</button>
           {/if}
           {#if pvHtml && pvMode === 'html'}
             <button class="chip small" title="Показать страницу или её исходный код"
-                    on:click={() => (pvFull = !pvFull)}>{pvFull ? 'Страница' : 'Исходник'}</button>
+                    onclick={() => (pvFull = !pvFull)}>{pvFull ? 'Страница' : 'Исходник'}</button>
           {/if}
           {#if pvMode === 'code' && pvHtml}
             <button class="chip small" title="Показать код с подсветкой или как обычный текст"
-                    on:click={() => (pvPlain = !pvPlain)}>{pvPlain ? 'С подсветкой' : 'Без подсветки'}</button>
+                    onclick={() => (pvPlain = !pvPlain)}>{pvPlain ? 'С подсветкой' : 'Без подсветки'}</button>
           {/if}
           {#if pvBytes && pvMode === 'docx'}
             <button class="chip small" title="Показать документ разметкой или страницами — как он свёрстан в файле"
-                    on:click={switchDocxView}>{pvPageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
+                    onclick={switchDocxView}>{pvPageOn ? 'Упрощённый вид' : 'Как в Word'}</button>
           {/if}
           {#if pvBytes && pvMode === 'docx' && pvRev}
             <button class="chip small" title="Показать документ с правками рецензента или уже без них"
-                    on:click={toggleRev}>{pvRevOn ? 'Без правок' : 'С правками'}</button>
+                    onclick={toggleRev}>{pvRevOn ? 'Без правок' : 'С правками'}</button>
           {/if}
-          <button class="icon-btn" title="Скачать" on:click={pvDownload}>
+          <button class="icon-btn" title="Скачать" onclick={pvDownload}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </button>
-          <button class="icon-btn" title="Поделиться" on:click={pvShare}>
+          <button class="icon-btn" title="Поделиться" onclick={pvShare}>
             <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
           </button>
-          <button class="icon-btn" title="Закрыть" on:click={closePreview}>
+          <button class="icon-btn" title="Закрыть" onclick={closePreview}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
           </button>
         </span>
       </div>
       <div class="pv-body" class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length })} bind:this={pvBody}
-           on:scroll={pvScroll} on:wheel={pvTouched} on:touchstart={pvTouched} on:pointerdown={pvTouched}>
+           onscroll={pvScroll} onwheel={pvTouched} ontouchstart={pvTouched} onpointerdown={pvTouched}>
         {#if pv.kind === 'file'}
           {#if pv.busy}
             <div class="pv-note">Открываем…</div>
@@ -7192,7 +7211,7 @@
               {#if pvPageOn}
                 <div class="docx-page" bind:this={pvPageEl}></div>
               {:else if pvHtml}
-                <div class="doc-view" class:docx class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
+                <div class="doc-view" class:docx class:norev={!pvRevOn} bind:this={pvDocEl} onclick={docLink}>{@html pvHtml}</div>
               {/if}
             {:else if pvText || pvHtml}
               {#if pvMode === 'code' && pvPlain && pvText}
@@ -7200,7 +7219,7 @@
               {:else if pvMode === 'html' && !pvFull}
                 <iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pvHtml} title={pvName()}></iframe>
               {:else if pvHtml && !pvFull}
-                <div class="doc-view" bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
+                <div class="doc-view" bind:this={pvDocEl} onclick={docLink}>{@html pvHtml}</div>
               {:else}
                 {#if pvSnap}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
                 <pre class="code-view">{pvText}</pre>
@@ -7213,7 +7232,7 @@
             {#if pvPageOn}
               <div class="docx-page" bind:this={pvPageEl}></div>
             {:else}
-              <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
+              <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} onclick={docLink}>{@html pvHtml}</div>
               {#if pvNote}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
               {#if pvPageReady && pvPageCount}
                 <div class="mini" style="margin:0 10px 10px">Страницы готовы: открыть их можно кнопкой «Как в Word» вверху.</div>
@@ -7226,7 +7245,7 @@
               <iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pvHtml} title={pvName()}></iframe>
               <div class="mini" style="margin:8px 10px 10px">Страница показана как есть. Она открыта в отдельной изолированной рамке: до самой программы и ваших данных ей не добраться.</div>
             {:else if pvHtml && !pvFull}
-              <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} on:click={docLink}>{@html pvHtml}</div>
+              <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} onclick={docLink}>{@html pvHtml}</div>
             {:else}
               {#if pvSnap}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
               <pre class="code-view">{pvText || pvHtml}</pre>
@@ -7236,7 +7255,7 @@
               <div class="mini" style="margin:8px 10px 4px">
                 Прогружено {sizeText(pvMore)}{#if pvSize} из {sizeText(pvSize)}{/if}{#if pv.moreBusy} · догружаем…{:else} · дальше подгрузится само при прокрутке вниз{/if}
               </div>
-              <button class="chip" style="margin:6px 8px 10px" on:click={loadMoreText} disabled={pv.moreBusy}>
+              <button class="chip" style="margin:6px 8px 10px" onclick={loadMoreText} disabled={pv.moreBusy}>
                 {pv.moreBusy ? 'Догружаем…' : 'Показать продолжение'}
               </button>
             {:else if pvSize}
@@ -7256,13 +7275,13 @@
         {:else if pv.kind === 'audio'}
           <audio class="pv-audio" src={pv.link} controls autoplay></audio>
         {:else}
-          <img class="pv-media" src={pvPageSrc()} alt={pvName()} on:error={pvMediaError} />
+          <img class="pv-media" src={pvPageSrc()} alt={pvName()} onerror={pvMediaError} />
         {/if}
       </div>
       {#if pvIsWordDoc() && pvMode === 'docx' && pvPageOn && pvPageReady && pvPageCount > 1}
         <div class="pv-thumbs">
           {#each docxThumbs() as ti}
-            <button class="pv-thumb page" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} on:click={() => gotoDocxPage(ti)}>
+            <button class="pv-thumb page" class:on={ti === pvPage} title={'Страница ' + (ti + 1)} onclick={() => gotoDocxPage(ti)}>
               <span class="pv-thumb-mini" data-pg={ti}></span>
               <span class="pv-pg-num">{ti + 1}</span>
             </button>
@@ -7270,19 +7289,19 @@
         </div>
       {/if}
       {#if pv.items.length > 1}
-        <button class="pv-nav left" on:click={() => pvStep(-1)} title="Предыдущий (←)">‹</button>
-        <button class="pv-nav right" on:click={() => pvStep(1)} title="Следующий (→)">›</button>
+        <button class="pv-nav left" onclick={() => pvStep(-1)} title="Предыдущий (←)">‹</button>
+        <button class="pv-nav right" onclick={() => pvStep(1)} title="Следующий (→)">›</button>
       {/if}
     </aside>
     {/key}
   {/if}
 
   {#if svOpen}
-    <div class="step-view" role="presentation" on:click={() => (svOpen = false)}>
-      <div class="sv-box" role="dialog" aria-modal="true" aria-label={svTitle} on:click|stopPropagation>
+    <div class="step-view" role="presentation" onclick={() => (svOpen = false)}>
+      <div class="sv-box" role="dialog" aria-modal="true" aria-label={svTitle} onclick={stopPropagation(bubble_1('click'))}>
         <div class="sv-bar">
           <span class="sv-title" title={svTitle}>{svTitle}</span>
-          <button class="icon-btn" title="Закрыть" on:click={() => (svOpen = false)}>
+          <button class="icon-btn" title="Закрыть" onclick={() => (svOpen = false)}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
           </button>
         </div>

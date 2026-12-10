@@ -1,14 +1,22 @@
 <script>
+  import { run as run_1 } from 'svelte/legacy';
+
   import { createEventDispatcher } from 'svelte';
   import * as api from '../lib/api.js';
   import { humanSize, humanDate, kindOf } from '../lib/format.js';
 
-  export let key = '';
+  /**
+   * @typedef {Object} Props
+   * @property {string} [key]
+   */
+
+  /** @type {Props} */
+  let { key = '' } = $props();
   const dispatch = createEventDispatcher();
 
-  let items = [];
-  let loading = true;
-  let error = '';
+  let items = $state([]);
+  let loading = $state(true);
+  let error = $state('');
 
   async function run() {
     loading = true;
@@ -22,7 +30,9 @@
     loading = false;
   }
 
-  $: if (key !== undefined) run();
+  run_1(() => {
+    if (key !== undefined) run();
+  });
 
   function open(item) { dispatch('open', { item, dir: '/', }); }
   function dirOf(item) { return String(item.path || '').replace(/\/[^/]*$/, '') || '/'; }
@@ -53,7 +63,7 @@
       {@const k = kindOf(item)}
       <div class="row">
         <span class="ico-box {k.cls}">{item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 3).toUpperCase() : 'Ф')}</span>
-        <button class="r-name" on:click={() => open(item)} title={item.server_filename}>
+        <button class="r-name" onclick={() => open(item)} title={item.server_filename}>
           <span>{item.server_filename}</span>
         </button>
         <span class="r-size">{item.isdir ? 'папка' : humanSize(item.size)}</span>

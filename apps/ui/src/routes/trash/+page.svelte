@@ -4,7 +4,7 @@
   import Files from '../../views/Files.svelte';
   import { openDir, openItem, demoFrom } from '../../lib/nav.js';
 
-  $: demo = demoFrom($page.url);
+  let demo = $derived(demoFrom($page.url));
 </script>
 
 <Files {demo} trash
