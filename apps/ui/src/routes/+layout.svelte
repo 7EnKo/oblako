@@ -1,30 +1,74 @@
 <script>
+  /* Оболочка приложения: боковая панель, шапка и общее окно показа файла.
+     Раньше всё это лежало в App.svelte вместе с разбором адреса «#/…».
+     Теперь разделы — отдельные страницы SvelteKit, а оболочка остаётся
+     общим слоем: она не пересобирается при переходах. */
   import { onMount } from 'svelte';
-  import * as api from './lib/api.js';
-  import { humanSize, join } from './lib/format.js';
-  import { chatNav, msgNav } from './lib/store.js';
-  import Files from './views/Files.svelte';
-  import Search from './views/Search.svelte';
-  import Ai from './views/Ai.svelte';
-  import Share from './views/Share.svelte';
-  import FileView from './views/FileView.svelte';
-  import Convert from './views/Convert.svelte';
-  import * as accounts from './lib/accounts.js';
+  import { page } from '$app/stores';
+  import { goto, afterNavigate } from '$app/navigation';
+  import { base } from '$app/paths';
+  import * as api from '../lib/api.js';
+  import { humanSize } from '../lib/format.js';
+  import { chatNav, msgNav, wipeSnapshots } from '../lib/store.js';
+  import { viewer, demoFrom, openDir, openSearch, hideViewer, showViewer, closeViewer } from '../lib/nav.js';
+  import * as accounts from '../lib/accounts.js';
+  import '../app.css';
 
-  export let demo = false;
-  api.setDemo(demo);
+  /* Чистим снимки бесед от прошлых сборок до первой отрисовки. */
+  try { wipeSnapshots(); } catch (e) { /* необязательно */ }
 
-  let route = { name: 'files', arg: '/' };
   let me = null;
   let navOpen = false;
   /* Беседа ИИ-агента, которую держим открытой при переходах по разделам. */
   let aiChat = '';
   /* Заходили ли уже на ИИ-агента: собираем его только после первого захода,
-     чтобы на других разделах он не заводил пустую беседу. */
+     чтобы на других разделах он не заводил пустую беседу. Сборка приходит
+     отдельным куском — на остальных разделах её не загружаем. */
   let aiSeen = false;
-  /* Открытый для просмотра свой файл из облака. */
-  let viewer = null;
+  let AiComp = null;
+  /* Окно показа файла весит больше всего остального: разбор документов, показ
+     PDF и подсветка кода. Собираем его отдельным куском при первом открытии
+     файла, чтобы на остальных разделах он не загружался. */
+  let FvComp = null;
+  let fvSeen = false;
   let query = '';
+
+  /* Адрес без основы сайта: раздел узнаём по нему. */
+  $: path = ($page.url.pathname || '/').replace(/\/+$/, '') || '/';
+  $: rel = base && path.indexOf(base) === 0 ? (path.slice(base.length) || '/') : path;
+  $: name =
+    rel === '/favorites' ? 'favorites' :
+    rel === '/trash' ? 'trash' :
+    rel === '/convert' ? 'convert' :
+    rel.indexOf('/search') === 0 ? 'search' :
+    rel.indexOf('/share') === 0 ? 'share' :
+    rel.indexOf('/ai') === 0 ? 'ai' : 'files';
+  $: route = { name };
+  $: demo = demoFrom($page.url);
+  $: api.setDemo(demo);
+
+  $: initial = (me && me.name ? me.name.trim().charAt(0) : '?').toUpperCase();
+  $: isFiles = route.name === 'files';
+  /* Разделы с файлами: только тут есть поиск и окно показа файла. */
+  $: fileCtx = route.name === 'files' || route.name === 'favorites' || route.name === 'search';
+  /* Помним беседу, открытую у ИИ-агента, чтобы переходы по разделам её не сбрасывали. */
+  $: if (route.name === 'ai' && $page.params.chat) aiChat = $page.params.chat;
+  $: if (route.name === 'ai' && !aiSeen) loadAi();
+  $: if ($viewer && !fvSeen) loadViewer();
+
+  function loadViewer() {
+    fvSeen = true;
+    import('../views/FileView.svelte')
+      .then((m) => { FvComp = m.default; })
+      .catch(() => { FvComp = null; });
+  }
+
+  function loadAi() {
+    aiSeen = true;
+    import('../views/Ai.svelte')
+      .then((m) => { AiComp = m.default; })
+      .catch(() => { AiComp = null; });
+  }
 
   /* Крестики удаления у бесед: их показ включается отдельной кнопкой рядом
      с «+». Сама кнопка ничего не удаляет — только показывает и снова прячет
@@ -132,44 +176,9 @@
 
   const demoFolders = ['Видео', 'Фото', 'Документы', 'Музыка', 'Архивы'];
 
-  function readHash() {
-    const h = location.hash || '#/';
-    if (h.indexOf('#/search') === 0) {
-      route = { name: 'search', arg: decodeURIComponent(h.slice(8)) };
-    } else if (h.indexOf('#/favorites') === 0) {
-      route = { name: 'favorites', arg: '' };
-    } else if (h.indexOf('#/trash') === 0) {
-      route = { name: 'trash', arg: '' };
-    } else if (h.indexOf('#/ai') === 0) {
-      const rest = h.slice(4).replace(/^\//, '');
-      route = { name: 'ai', arg: rest ? decodeURIComponent(rest) : '' };
-    } else if (h.indexOf('#/share') === 0) {
-      route = { name: 'share', arg: h.slice(7).replace(/^[?]/, '') };
-    } else if (h.indexOf('#/convert') === 0) {
-      route = { name: 'convert', arg: '' };
-    } else if (h.indexOf('#/files') === 0) {
-      const rest = h.slice(7).replace(/^\//, '');
-      route = { name: 'files', arg: rest ? decodeURIComponent(rest) : '/' };
-    } else {
-      route = { name: 'files', arg: '/' };
-    }
-  }
-
-  function go(hash) {
-    navOpen = false;
-    if (location.hash === hash) readHash();
-    else location.hash = hash;
-  }
-
-  function openDir(dir) { go('#/files/' + encodeURIComponent(dir)); }
-  function openItem(item, dir) {
-    if (item.isdir) openDir(join(dir, item.server_filename));
-    else viewer = { item, dir, hidden: false };   /* файл открываем в окне показа */
-  }
-
   function submitSearch() {
     const q = query.trim();
-    if (q) go('#/search/' + encodeURIComponent(q));
+    if (q) { navOpen = false; openSearch(q); }
   }
 
   /* Страховка от замирания окна. Если во время перерисовки что-то сломалось,
@@ -273,7 +282,7 @@
       return 'беседа=' + String(d.chat || '') + ' окно=' + document.title.replace(/[^0-9]/g, '') +
         ' ответ=' + (d.busy ? 'пишется' : 'нет') +
         (d.stream ? ' поток' : '') + (d.finish ? ' доделка' : '') +
-        ' сообщений=' + String(d.msgs === undefined ? '?' : d.msgs) + ' путь=' + String(location.hash || '').slice(0, 60);
+        ' сообщений=' + String(d.msgs === undefined ? '?' : d.msgs) + ' путь=' + String(location.pathname || '').slice(0, 60);
     } catch (e) { return ''; }
   }
 
@@ -290,15 +299,25 @@
     crashStrip(rec);
   }
 
+  /* Беседа ИИ-агента пишет свой номер в хвост адреса («#/ai/…»): так её
+     открывает сам агент. При перезагрузке берём номер оттуда — иначе вместо
+     прежней беседы открылась бы пустая. Дальше адресом владеет агент, и
+     подсказывать ему его же выбор не нужно. */
+  function chatFromHash() {
+    try {
+      const h = String(location.hash || '');
+      if (h.indexOf('#/ai/') !== 0) return '';
+      return decodeURIComponent(h.slice(5)) || '';
+    } catch (e) { return ''; }
+  }
+
   onMount(() => {
-    readHash();
-    window.addEventListener('hashchange', readHash);
+    const fromHash = chatFromHash();
+    if (fromHash && !aiChat) aiChat = fromHash;
     window.addEventListener('error', onCrash);
     window.addEventListener('unhandledrejection', onCrash);
     api.user().then((u) => (me = u)).catch(() => (me = null));
     loadAccts();
-    /* Если в прошлый раз окно уже сбоило — показываем, что именно, и отправляем
-       запись в журнал сайта: тогда причину видно и без захода в консоль. */
     /* Записи о сбоях прошлых сборок больше не показываем: после новой сборки
        они к делу не относятся (в журнал сайта они уже ушли). */
     const ver0 = document.title.replace(/[^0-9]/g, '');
@@ -318,20 +337,15 @@
     const onDoc = () => { acctOpen = false; };
     window.addEventListener('click', onDoc);
     return () => {
-      window.removeEventListener('hashchange', readHash);
       window.removeEventListener('error', onCrash);
       window.removeEventListener('unhandledrejection', onCrash);
       window.removeEventListener('click', onDoc);
     };
   });
 
-  $: initial = (me && me.name ? me.name.trim().charAt(0) : '?').toUpperCase();
-  $: isFiles = route.name === 'files';
-  /* Разделы с файлами: только тут есть поиск и окно показа файла. */
-  $: fileCtx = route.name === 'files' || route.name === 'favorites' || route.name === 'search';
-  $: if (route.name === 'ai') aiSeen = true;
-  /* Помним беседу, открытую у ИИ-агента, чтобы переходы по разделам её не сбрасывали. */
-  $: if (route.name === 'ai' && route.arg) aiChat = route.arg;
+  /* При переходе между разделами меню на узком экране закрываем — так же,
+     как это делал прежний переход по «#/…». */
+  afterNavigate(() => { navOpen = false; });
 </script>
 
 <svelte:head>
@@ -417,21 +431,21 @@
     </div>
 
     <div class="nav-label">Обзор</div>
-    <button class="nav-item" class:on={isFiles} on:click={() => go('#/files/')}>
+    <a class="nav-item" class:on={isFiles} href={base + '/files'}>
       <span class="ico">🗂</span> Мои файлы
-    </button>
-    <button class="nav-item" class:on={route.name === 'favorites'} on:click={() => go('#/favorites')}>
+    </a>
+    <a class="nav-item" class:on={route.name === 'favorites'} href={base + '/favorites'}>
       <span class="ico">★</span> Избранное <span class="tag">{demo ? 3 : ''}</span>
-    </button>
-    <button class="nav-item" class:on={route.name === 'trash'} on:click={() => go('#/trash')}>
+    </a>
+    <a class="nav-item" class:on={route.name === 'trash'} href={base + '/trash'}>
       <span class="ico">🗑</span> Корзина
-    </button>
-    <button class="nav-item" class:on={route.name === 'ai'} on:click={() => go('#/ai')}>
+    </a>
+    <a class="nav-item" class:on={route.name === 'ai'} href={base + '/ai'}>
       <span class="ico">✨</span> ИИ-агент
-    </button>
-    <button class="nav-item" class:on={route.name === 'convert'} on:click={() => go('#/convert')}>
+    </a>
+    <a class="nav-item" class:on={route.name === 'convert'} href={base + '/convert'}>
       <span class="ico">🔁</span> Преобразовать
-    </button>
+    </a>
 
     {#if route.name === 'ai' && $msgNav}
       <button class="nav-item sub" class:on={$msgNav.open} on:click={$msgNav.toggle}>
@@ -515,41 +529,31 @@
         <div class="demo-flag">Это предпросмотр вида на примерных данных. Размеры, имена и папки выдуманы — ваши файлы тут не показываются.</div>
       {/if}
 
-      {#if route.name === 'files'}
-        <Files {demo} dir={route.arg} on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
-      {:else if route.name === 'favorites'}
-        <Files {demo} favorites dir="/избранное" on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
-      {:else if route.name === 'trash'}
-        <Files {demo} trash on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
-      {:else if route.name === 'search'}
-        <Search key={route.arg} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
-      {:else if route.name === 'convert'}
-        <Convert {demo} />
-      {:else if route.name === 'share'}
-        <Share arg={route.arg} />
-      {:else if route.name !== 'ai'}
-        <Files {demo} dir="/" on:navigate={(e) => openDir(e.detail)} on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
-      {/if}
+      <!-- Здесь рисуется раздел: файлы, поиск, избранное, корзина,
+           преобразование или общая ссылка. -->
+      <slot />
 
       <!-- ИИ-агент остаётся на странице, когда уходим в другой раздел: уезжает
            за край экрана, но не пересобирается. Поэтому беседа, открытые панели
            «Мои сообщения» и положение прокрутки сохраняются при возврате. -->
       {#if aiSeen}
         <div class="ai-pane" class:off={route.name !== 'ai'} aria-hidden={route.name !== 'ai'}>
-          <Ai {demo} chat={aiChat} />
+          {#if AiComp}
+            <AiComp {demo} chat={aiChat} />
+          {/if}
         </div>
       {/if}
 
-      {#if viewer && fileCtx}
+      {#if $viewer && fileCtx && FvComp}
         <!-- Окно показа собирается заново на каждый файл: оно всё своё — и имя,
              и вид файла, и уже загруженное содержимое — читает один раз при
              открытии. Если оставить прежнее окно, следующий файл в нём уже не
              откроется. Свёрнутое окно не пересобираем: файл тот же. -->
-        {#key viewer.item}
-          <FileView item={viewer.item} hidden={viewer.hidden}
-                    on:hide={() => (viewer = { item: viewer.item, dir: viewer.dir, hidden: true })}
-                    on:show={() => (viewer = { item: viewer.item, dir: viewer.dir, hidden: false })}
-                    on:close={() => (viewer = null)} />
+        {#key $viewer.item}
+          <FvComp item={$viewer.item} hidden={$viewer.hidden}
+                    on:hide={hideViewer}
+                    on:show={showViewer}
+                    on:close={closeViewer} />
         {/key}
       {/if}
     </div>

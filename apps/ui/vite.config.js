@@ -1,5 +1,5 @@
+import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
-import { svelte } from '@sveltejs/vite-plugin-svelte';
 
 /* Отметка сборки идёт в заголовок окна: иначе по вкладке не видно, что на сайте
    уже новая версия. По умолчанию отметку ставит сама сборка (номер меняется
@@ -13,8 +13,7 @@ const build = process.env.BUILD_STAMP ||
   ' ' + [pad(d.getHours()), pad(d.getMinutes())].join(':'));
 
 export default defineConfig({
-  plugins: [svelte()],
-  base: './',
+  plugins: [sveltekit()],
   define: { __BUILD__: JSON.stringify(build), __VER__: JSON.stringify(ver) },
-  build: { outDir: 'dist', assetsDir: 'assets', target: 'es2019', cssCodeSplit: false, modulePreload: false }
+  build: { sourcemap: true }
 });
