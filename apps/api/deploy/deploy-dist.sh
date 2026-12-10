@@ -3,33 +3,75 @@
 # Архив сборки уже лежит на сервере (/root/cloud-dist.tgz), скрипт запускается
 # на самом сервере. Доступы к странице передаются снаружи, в файле их нет:
 #
-#   SITE_USER=<имя> SITE_PASS=<пароль> sh deploy-dist.sh
+#   SITE_USER=<имя> SITE_PASS=<пароль> sh deploy-dist.sh [архив]
 #
-# Порядок: снимок прежней сборки -> разворот новой -> проверка, что страница
-# отдаётся и что в сборке есть ожидаемые признаки.
+# Архив — содержимое папки build/ (после переезда на SvelteKit это index.html,
+# каталог _app/ и значки), а не прежний dist/ с каталогом assets/.
+#
+# Порядок: проверка раздачи -> снимок прежней сборки -> разворот новой ->
+# проверка, что страница отдаётся и что в сборке есть ожидаемые признаки.
 set -e
+
+ARCHIVE=${1:-/root/cloud-dist.tgz}
+SITE=/var/www/agent-dark/cloud
+URL=https://127.0.0.1
+
+# Раздача должна отдавать оболочку на любой путь внутри /cloud/: разделы стали
+# обычными адресами страниц, и файлов на такие адреса на диске нет. Проверяем до
+# того, как что-то менять, — иначе прямая ссылка на папку упрётся в 404 уже
+# после выкладки. Настройка описана в conf/README.txt клиентского репозитория.
+printf 'оболочка на вложенном пути: '
+code=$(curl -sk -u "$SITE_USER:$SITE_PASS" -H 'Host: ai.konstant.tech' \
+  -o /dev/null -w '%{http_code}' "$URL/cloud/proverka-glubokoj-ssylki")
+echo "$code"
+if [ "$code" != "200" ]; then
+  echo "раздача не отдаёт оболочку на неизвестный путь — нужна настройка try_files" >&2
+  exit 1
+fi
 
 mkdir -p /root/work
 ts=$(date +%Y%m%d-%H%M)
-tar czf /root/work/cloud-do-nomerov-$ts.tgz -C /var/www/agent-dark/cloud . 2>/dev/null || true
+tar czf /root/work/cloud-do-nomerov-$ts.tgz -C "$SITE" . 2>/dev/null || true
 echo "снимок прежней сборки: /root/work/cloud-do-nomerov-$ts.tgz"
 
 rm -rf /var/www/agent-dark/cloud/*
-tar xzf /root/cloud-dist.tgz -C /var/www/agent-dark/cloud
-ls /var/www/agent-dark/cloud/assets
+tar xzf "$ARCHIVE" -C "$SITE"
+ls "$SITE/_app/immutable/entry"
 
 printf 'страница: '
-curl -sk -u "$SITE_USER:$SITE_PASS" -H 'Host: ai.konstant.tech' -o /tmp/ix.html -w '%{http_code}\n' https://127.0.0.1/cloud/
-grep -o 'assets/index-[a-z0-9]*\.js' /tmp/ix.html
-f=$(ls /var/www/agent-dark/cloud/assets/index-*.js)
-echo "bundle: $f"
+curl -sk -u "$SITE_USER:$SITE_PASS" -H 'Host: ai.konstant.tech' -o /tmp/ix.html -w '%{http_code}\n' "$URL/cloud/"
+grep -o '_app/immutable/entry/[a-zA-Z0-9._-]*\.js' /tmp/ix.html | head -3
 
-printf 'номера строк: '; grep -c 'docx-ln' "$f"
-printf 'разделитель сносок: '; grep -c 'background-size:25% 2px' "$f"
-printf 'заполнитель оглавления: '; grep -c 'linear-gradient(to right, currentColor 0 2px' "$f"
-printf 'ровный шрифт кода: '; grep -c 'consolas|courier' "$f"
-printf 'переносы запрещены: '; grep -c 'hyphens' "$f"
-printf 'особый колонтитул первой страницы: '; grep -c 'titlePg' "$f"
-printf 'основание степени: '; grep -c 'mathvariant=.normal.' "$f"
-printf 'правки рецензента: '; grep -c 'D13438' "$f"
-printf 'примечания: '; grep -c 'docx-comment' "$f"
+# Код разложен по кускам, поэтому признаки ищем по всему дереву сборки,
+# а не в одном общем файле. Ищем буквальные строки: в образцах есть скобки.
+check() {
+  printf '%s: ' "$1"
+  n=$(grep -rlF --exclude='*.map' -- "$2" "$SITE" 2>/dev/null | wc -l)
+  echo "$n"
+  if [ "$n" -eq 0 ]; then
+    echo "признак не найден: $2" >&2
+    exit 1
+  fi
+}
+
+checkre() {
+  printf '%s: ' "$1"
+  n=$(grep -rlE --exclude='*.map' -- "$2" "$SITE" 2>/dev/null | wc -l)
+  echo "$n"
+  if [ "$n" -eq 0 ]; then
+    echo "признак не найден: $2" >&2
+    exit 1
+  fi
+}
+
+check 'номера строк' 'docx-ln'
+check 'разделитель сносок' 'background-size:25% 2px'
+check 'заполнитель оглавления' 'linear-gradient(to right, currentColor 0 2px'
+check 'ровный шрифт кода' 'consolas|courier'
+check 'переносы запрещены' 'hyphens'
+check 'особый колонтитул первой страницы' 'titlePg'
+# Здесь образец с точками вместо кавычек: их вид после сжатия зависит от сборщика,
+# поэтому проверяем образцом, а не буквальной строкой.
+checkre 'основание степени' 'mathvariant=.normal.'
+check 'правки рецензента' 'D13438'
+check 'примечания' 'docx-comment'
