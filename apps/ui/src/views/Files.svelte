@@ -407,6 +407,8 @@
     upBusy = false; upPct = 0; upName = ''; upStage = ''; upParts = null; upJob = null; upAll = 0; upDone = 0;
     await load();
   }
+  /* Сколько файлов — столько и слова: «2 файла», «5 файлов». */
+  function fileWord(n) { const a = Math.abs(n) % 100, b = a % 10; if (a > 10 && a < 20) return 'файлов'; if (b > 1 && b < 5) return 'файла'; if (b === 1) return 'файл'; return 'файлов'; }
   function dropPending() {
     const rec = pendUp; pendUp = null;
     if (rec && rec.id) { try { api.dropPendingUpload(rec.id); } catch (e) { /* необязательно */ } }
@@ -426,7 +428,7 @@
     const pct = list.map(() => 0);
     const jobs = [];
     const calc = () => { upPct = list.length ? Math.round(pct.reduce((a, b) => a + b, 0) / list.length) : 0; };
-    upName = list.length > 1 ? (list.length + ' файлов') : (list[0].name || 'файл');
+    upName = list.length > 1 ? (list.length + ' ' + fileWord(list.length)) : (list[0].name || 'файл');
     const group = {
       pause() { jobs.forEach((j) => j.pause()); },
       resume() { jobs.forEach((j) => j.resume()); },

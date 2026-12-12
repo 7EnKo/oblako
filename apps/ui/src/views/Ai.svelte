@@ -4173,6 +4173,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       upJob = null; upPaused = false; upStage = ''; upParts = null;
     }
   }
+  /* Сколько файлов — столько и слова: «2 файла», «5 файлов». */
+  function fileWord(n) { const a = Math.abs(n) % 100, b = a % 10; if (a > 10 && a < 20) return 'файлов'; if (b > 1 && b < 5) return 'файла'; if (b === 1) return 'файл'; return 'файлов'; }
   function upPause() { if (upJob) { upJob.pause(); upPaused = true; } }
   function upResume() { if (upJob) { upJob.resume(); upPaused = false; } }
   function upCancel() { if (upJob) { upJob.cancel(); upPaused = false; upStage = ''; upParts = null; } }
@@ -4288,7 +4290,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       const pct = ready.map(() => 0);
       let doneN = 0;
       const calc = () => { upPct = ready.length ? Math.round(pct.reduce((a, b) => a + b, 0) / ready.length) : 0; };
-      if (ready.length > 1) { upName = ready.length + ' файлов'; upFiles = { done: 0, total: ready.length }; }
+      if (ready.length > 1) { upName = ready.length + ' ' + fileWord(ready.length); upFiles = { done: 0, total: ready.length }; }
       const jobs = [];
       const group = {
         pause() { jobs.forEach((j) => j.pause()); },
@@ -7368,9 +7370,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           {/if}
           {#if upBusy}
             <span class="mini up-line">
-              {#if upStage === 'hash'}Готовим «{upName}» к отправке — {upPct}% · считаем отпечатки
-              {:else if upStage === 'finish'}Закрепляем «{upName}» в облаке…
-              {:else}Отправляем в облако «{upName}» — {upPct}%{#if upFiles}{' · '}готово {upFiles.done} из {upFiles.total} файлов{:else if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{/if}
+              {#if upStage === 'hash'}{#if upFiles}Готовим {upFiles.total} {fileWord(upFiles.total)} к отправке — {upPct}% · считаем отпечатки{:else}Готовим «{upName}» к отправке — {upPct}% · считаем отпечатки{/if}
+              {:else if upStage === 'finish'}{#if upFiles}Закрепляем {upFiles.total} {fileWord(upFiles.total)} в облаке…{:else}Закрепляем «{upName}» в облаке…{/if}
+              {:else}{#if upFiles}Отправляем в облако {upFiles.total} {fileWord(upFiles.total)} — {upPct}% · готово {upFiles.done} из {upFiles.total}{:else}Отправляем в облако «{upName}» — {upPct}%{#if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{/if}{/if}
               {#if upPaused} · пауза{/if}
             </span>
             {#if upJob && upStage !== 'finish'}
