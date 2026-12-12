@@ -6303,14 +6303,20 @@
   /* Вид файла как у службы: DOCX у заметок, TGZ у архивов. Служба иногда
      пишет вид с разделителем — берём последнюю понятную часть. */
   function labelOf(f) {
+    /* Сначала расширение из имени файла: его и видит человек в карточке.
+       Служебная подпись вида нередко расходится с именем — у обычного .tar
+       служба писала «gz», и карточка показывала «GZ» у файла с именем .tar. */
+    const n = String(extOf(f) || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (n && n.length <= 5) return n.toUpperCase();
+    /* Запасной путь — служебная подпись вида. Она иногда приходит
+       с разделителем: берём последнюю понятную часть. */
     let s = String((f && (f.content_type || f.kind || f.file_type || f.ext)) || '').toLowerCase();
     if (s.indexOf('|') >= 0) {
       const parts = s.split('|').filter((x) => x.trim());
       s = parts.length ? parts[parts.length - 1] : '';
     }
     s = s.replace(/^\./, '').replace(/[^a-z0-9]/g, '');
-    if (!s || s.length > 5) s = String(extOf(f) || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    /* Вид из имени файла не выдумываем: подпись — только короткая и понятная. */
+    /* Вид из служебной подписи тоже не выдумываем: подпись — короткая. */
     if (s.length > 5) s = '';
     return s ? s.toUpperCase() : '';
   }
