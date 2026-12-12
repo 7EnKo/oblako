@@ -18,7 +18,7 @@
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
     previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
     isMhtmlText, mhtmlToHtml, mhtmlNote, entryTextNow } from '../lib/preview.js';
-import { looksTar, tarToZip } from '../lib/repack.js';
+import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
@@ -226,6 +226,11 @@ import { looksTar, tarToZip } from '../lib/repack.js';
   let upBusy = $state(false);
   let upName = $state('');
   let upPct = $state(0);
+  /* «Пульт» текущей передачи: пауза, продолжение, отмена — и в беседе, и в
+     облаке кнопки работают через него. */
+  let upJob = $state(null);
+  let upPaused = $state(false);
+  let upStage = $state('');
   let upErr = $state('');
   /* Файл, который агент не принимает как есть (архив tar, снимок страницы
      mhtml): держим его на виду и объясняем, что делать, вместо отправки наугад. */
@@ -4142,22 +4147,45 @@ import { looksTar, tarToZip } from '../lib/repack.js';
      предлагаем выход. Для архива tar выход один — перепаковать в zip. */
   function dropAttNote() { attNote = null; }
 
-  async function attachAsZip() {
+  /* ---------- передача файла в облако ----------
+     Ведём её «пультом»: пока файл идёт, можно поставить передачу на паузу,
+     продолжить или отменить — и здесь, в беседе, и на странице облака. */
+  async function runUpload(f) {
+    upStage = 'hash'; upPaused = false;
+    const job = api.uploadFileJob(f, (p) => { upPct = p; });
+    job.onStage((st) => { upStage = st; });
+    upJob = job;
+    try {
+      return await job.promise;
+    } finally {
+      upJob = null; upPaused = false; upStage = '';
+    }
+  }
+  function upPause() { if (upJob) { upJob.pause(); upPaused = true; } }
+  function upResume() { if (upJob) { upJob.resume(); upPaused = false; } }
+  function upCancel() { if (upJob) { upJob.cancel(); upPaused = false; upStage = ''; } }
+
+  async function attachRepacked() {
     const n = attNote;
     if (!n || n.busy || !n.file) return;
-    attNote = { ...n, busy: true, text: 'Перепаковываю «' + n.name + '» в zip…' };
+    const asGz = n.kind === 'gz';
+    attNote = { ...n, busy: true, text: (asGz ? 'Распаковываю «' : 'Перепаковываю «') + n.name + '» в zip…' };
     try {
-      const zip = await tarToZip(n.file, (s) => {
-        if (attNote) attNote.text = 'Перепаковываю «' + n.name + '» в zip (' + s + ')…';
-      });
+      const zip = asGz
+        ? await gzToZip(n.file, (st) => { if (attNote) attNote.text = 'Распаковываю «' + n.name + '» (' + st + ')…'; })
+        : await tarToZip(n.file, (st) => { if (attNote) attNote.text = 'Перепаковываю «' + n.name + '» в zip (' + st + ')…'; });
       attNote = null;
       upErr = ''; upBusy = true; upPct = 0; upName = zip.name;
-      say('Архив «' + n.name + '» перепаковал в «' + zip.name + '» (' + sizeText(zip.size) + ') — прикладываю его: zip агент принимает.', true);
-      const r = await api.uploadFile(zip, (p) => { upPct = p; });
+      say((asGz ? 'Файл «' + n.name + '» распаковал и свернул в «' : 'Архив «' + n.name + '» перепаковал в «') + zip.name + '» (' + sizeText(zip.size) + ') — прикладываю его: zip агент принимает.', true);
+      const r = await runUpload(zip);
       addAtt([upToAtt(r, zip.name)]);
     } catch (e) {
-      attNote = { kind: 'tar', file: n.file, name: n.name, busy: false,
-        text: 'Этот архив перепаковать не удалось (' + ((e && e.message) || 'ошибка') + '). Приложите, пожалуйста, zip из него вручную — такой формат агент принимает.' };
+      if (e && (e.stopped || e.cancelled)) {
+        attNote = null; upErr = 'Загрузка отменена — файл не приложен.';
+      } else {
+        attNote = { kind: asGz ? 'gz' : 'tar', file: n.file, name: n.name, busy: false,
+          text: (asGz ? 'Этот сжатый файл распаковать не удалось (' : 'Этот архив перепаковать не удалось (') + ((e && e.message) || 'ошибка') + '). Сделайте, пожалуйста, zip из него вручную — такой формат агент принимает.' };
+      }
     }
     upBusy = false; upPct = 0; upName = '';
   }
@@ -4181,9 +4209,16 @@ import { looksTar, tarToZip } from '../lib/repack.js';
         /* Архивы tar агент не читает: служба отвечает отказом, и вопрос не
            уходит. Не тащим такой файл по сети впустую — спрашиваем заранее
            и предлагаем перепаковать в zip. */
-        if (await looksTar(f)) {
-          attNote = { kind: 'tar', file: f, name: f.name, busy: false,
-            text: 'Файл «' + f.name + '» агенту не отправить: архивы tar (и .tgz) служба не принимает — отвечает отказом. Могу перепаковать его в .zip: такой формат проходит.' };
+        const packed = await looksPacked(f);
+        if (packed) {
+          attNote = packed === 'tar'
+            ? { kind: 'tar', file: f, name: f.name, busy: false,
+                text: 'Файл «' + f.name + '» агенту не отправить: архивы tar (и .tgz) служба не принимает — отвечает отказом. Могу перепаковать его в .zip: такой формат проходит.' }
+            : (packed === 'gz'
+              ? { kind: 'gz', file: f, name: f.name, busy: false,
+                  text: 'Файл «' + f.name + '» агенту не отправить: сжатые файлы служба не принимает (проверено и на обычном .gz, не только на архиве). Могу распаковать его и приложить в .zip.' }
+              : { kind: 'other', file: f, name: f.name, busy: false,
+                  text: 'Файл «' + f.name + '» агенту не отправить: сжатые файлы этого вида (.bz2, .xz, .zst) служба не принимает. Распакуйте его в .zip и приложите снова.' });
           upErr = ''; upBusy = false; upPct = 0; upName = ''; upVerify = false;
           return;
         }
@@ -4208,12 +4243,16 @@ import { looksTar, tarToZip } from '../lib/repack.js';
           }
         }
         upName = f.name;
-        const r = await api.uploadFile(f, (p) => { upPct = p; });
+        const r = await runUpload(f);
         addAtt([upToAtt(r, f.name)]);
       }
     } catch (err) {
-      upErr = (err && err.message) ? err.message : 'Файл не приложился — попробуйте ещё раз';
-      upVerify = !!(err && err.needVerify);
+      if (err && (err.stopped || err.cancelled)) {
+        upErr = 'Загрузка отменена — файл не приложен.';
+      } else {
+        upErr = (err && err.message) ? err.message : 'Файл не приложился — попробуйте ещё раз';
+        upVerify = !!(err && err.needVerify);
+      }
     }
     upBusy = false; upPct = 0; upName = '';
   }
@@ -7235,8 +7274,8 @@ import { looksTar, tarToZip } from '../lib/repack.js';
         <div class="composer-foot">
           {#if attNote}
             <span class="mini up-line bad">{attNote.text}
-              {#if attNote.kind === 'tar'}
-                <button class="up-act" onclick={attachAsZip} disabled={attNote.busy}>{attNote.busy ? 'Перепаковываю…' : 'Перепаковать в .zip и приложить'}</button>
+              {#if attNote.kind === 'tar' || attNote.kind === 'gz'}
+                <button class="up-act" onclick={attachRepacked} disabled={attNote.busy}>{attNote.busy ? 'Готовлю…' : (attNote.kind === 'gz' ? 'Распаковать и приложить в .zip' : 'Перепаковать в .zip и приложить')}</button>
                 <button class="up-act" onclick={dropAttNote} disabled={attNote.busy}>Не прикладывать</button>
               {:else}
                 <button class="up-act" onclick={dropAttNote}>Понятно</button>
@@ -7244,7 +7283,21 @@ import { looksTar, tarToZip } from '../lib/repack.js';
             </span>
           {/if}
           {#if upBusy}
-            <span class="mini up-line">Загружаем «{upName}» — {upPct}%</span>
+            <span class="mini up-line">
+              {#if upStage === 'hash'}Проверяем «{upName}» перед отправкой — {upPct}%
+              {:else if upStage === 'finish'}Закрепляем «{upName}» в облаке…
+              {:else}Загружаем в облако «{upName}» — {upPct}%{/if}
+              {#if upPaused} · пауза{/if}
+            </span>
+            {#if upJob && upStage !== 'finish'}
+              {#if upPaused}
+                <button class="up-act" onclick={upResume} title="Дошлём только недостающие части">Продолжить</button>
+              {:else}
+                <button class="up-act" onclick={upPause} title="Передачу можно продолжить с того же места">Пауза</button>
+              {/if}
+              <button class="up-act" onclick={upCancel} title="Прервать передачу файла">Отменить</button>
+            {/if}
+            {#if upStage !== 'finish'}<span class="mini">файл уходит в облако — в папку Upload</span>{/if}
           {:else if upErr}
             <span class="mini up-line bad">{upErr}</span>
           {:else if sayLine}
@@ -7275,6 +7328,7 @@ import { looksTar, tarToZip } from '../lib/repack.js';
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path></svg>
                   <span>Файл с компьютера</span>
                 </button>
+                <div class="att-note">Файл сразу сохраняется в облако (папка Upload) — оттуда его берёт агент.</div>
               </div>
             {/if}
           </span>

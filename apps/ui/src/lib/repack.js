@@ -10,6 +10,44 @@ import JSZip from 'jszip';
 /* Имена, которые заведомо достаём из tar (или из сжатого tar). */
 const TAR_NAME = /\.(tar|tgz|tbz2|txz|tzst|tar\.(gz|bz2|xz|zst|lz|lzma))$/i;
 
+/* Проверено по одному: служба отклоняет не только tar, а всё сжатое —
+   обычные .gz и .bz2 без архива тоже (и даже те же байты под именем .txt).
+   Смотрим по содержимому, а по имени лишь подсказываем вид. */
+const GZ_NAME = /\.(gz|tgz|tar\.gz)$/i;
+const PACK_NAME = /\.(bz2|tbz2|xz|txz|zst|tzst|lz|lzma|tar\.(bz2|xz|zst|lz|lzma))$/i;
+
+/* Метки сжатия в первых байтах: gzip — 1f 8b, bzip2 — «BZh», xz — fd 37 7a 58,
+   zstd — 28 b5 2f fd. Такой вид служба не принимает. */
+export function marksOf(head) {
+  if (!head || head.length < 3) return '';
+  if (head[0] === 0x1f && head[1] === 0x8b) return 'gzip';
+  if (head[0] === 0x42 && head[1] === 0x5a && head[2] === 0x68) return 'bzip2';
+  if (head[0] === 0xfd && head[1] === 0x37 && head[2] === 0x7a && head[3] === 0x58) return 'xz';
+  if (head[0] === 0x28 && head[1] === 0xb5 && head[2] === 0x2f && head[3] === 0xfd) return 'zstd';
+  return '';
+}
+
+/* Какой это сжатый файл и умеем ли мы его перепаковать:
+   'tar' — архив tar (в том числе сжатый gzip), 'gz' — обычный gzip,
+   'other' — сжатое, но не gzip (распаковать в браузере нечем),
+   '' — обычный файл. */
+export async function looksPacked(file) {
+  if (!file) return '';
+  const name = String(file.name || '');
+  let mark = '';
+  try {
+    mark = marksOf(new Uint8Array(await file.slice(0, 4).arrayBuffer()));
+  } catch (e) { /* не прочитали — решим по имени */ }
+  if (TAR_NAME.test(name)) return (mark === 'gzip' || name.toLowerCase().indexOf('.tgz') > 0 || /\.tar\.gz$/i.test(name) || /\.tar$/i.test(name)) ? 'tar' : 'other';
+  if (mark === 'gzip' || GZ_NAME.test(name)) return 'gz';
+  if (mark === 'bzip2' || mark === 'xz' || mark === 'zstd' || PACK_NAME.test(name)) return 'other';
+  try {
+    const head = new Uint8Array(await file.slice(0, 512).arrayBuffer());
+    if (head.length >= 266 && txt(head, 257, 5).indexOf('ustar') === 0) return 'tar';
+  } catch (e) { /* не прочитали — считаем обычным */ }
+  return '';
+}
+
 /* Перепаковывать в браузере большие архивы незачем — говорим прямо. */
 const ZIP_MAX = 200 * 1024 * 1024;
 
@@ -69,6 +107,26 @@ function parseTar(buf) {
     p = nextAt;
   }
   return out;
+}
+
+/* Обычный gzip (не архив): распаковываем и сворачиваем в zip — такой файл
+   агент принимает. Имя берём из имени исходного файла. */
+export async function gzToZip(file, onStep) {
+  const step = onStep || (() => {});
+  if (!file) throw new Error('файл не выбран');
+  if ((file.size || 0) > ZIP_MAX) throw new Error('файл больше 200 МБ — распакуйте его в zip вручную');
+  if (typeof DecompressionStream !== 'function') throw new Error('сжатый файл здесь не распаковать — сделайте zip вручную');
+  const raw = new Uint8Array(await file.arrayBuffer());
+  if (!(raw[0] === 0x1f && raw[1] === 0x8b)) throw new Error('это не gzip');
+  step('распаковка');
+  const out = await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  const bytes = new Uint8Array(out);
+  step('сборка');
+  const base = String(file.name || 'файл').replace(/\.gz$/i, '');
+  const zip = new JSZip();
+  zip.file(base || 'файл', bytes);
+  const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+  return new File([blob], (base || 'файл') + '.zip', { type: 'application/zip' });
 }
 
 /* Собрать из tar zip. Возвращает готовый файл — его и прикладываем к вопросу. */

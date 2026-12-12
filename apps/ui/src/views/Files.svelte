@@ -317,6 +317,11 @@
   let upBusy = $state(false);
   let upName = $state('');
   let upPct = $state(0);
+  /* Текущая передача и её «пульт»: пауза, продолжение, отмена. Дорожка та же,
+     что и в беседе, поэтому и кнопки ведут себя одинаково. */
+  let upJob = $state(null);
+  let upPaused = $state(false);
+  let upStage = $state('');
   let upDone = $state(0);
   let upAll = $state(0);
 
@@ -379,6 +384,10 @@
     try { return new File([f], name, { type: f.type || 'application/octet-stream' }); } catch (e) { return f; }
   }
 
+  function upPause() { if (upJob) { upJob.pause(); upPaused = true; } }
+  function upResume() { if (upJob) { upJob.resume(); upPaused = false; } }
+  function upCancel() { if (upJob) { upJob.cancel(); upPaused = false; upStage = ''; } }
+
   async function uploadList(files) {
     const list = Array.prototype.slice.call(files || []).filter((f) => f && (f.size || f.name));
     if (!list.length) return;
@@ -386,19 +395,29 @@
     notice = '';
     upBusy = true; upAll = list.length; upDone = 0; upPct = 0;
     const failed = [];
+    let stopped = false;
     for (let i = 0; i < list.length; i += 1) {
       const f = list[i];
       upName = f.name || ('файл ' + (i + 1));
-      upPct = 0;
+      upPct = 0; upStage = 'hash'; upPaused = false;
+      const job = api.uploadFileJob(f, (p) => { upPct = p; }, dir);
+      job.onStage((st) => { upStage = st; });
+      upJob = job;
       try {
-        await api.uploadFile(f, (p) => { upPct = p; }, dir);
+        await job.promise;
         upDone += 1;
-      } catch (e) { failed.push((f.name || 'файл') + ': ' + ((e && e.message) || 'не принят')); }
+      } catch (e) {
+        if (e && (e.stopped || e.cancelled)) { stopped = true; break; }
+        failed.push((f.name || 'файл') + ': ' + ((e && e.message) || 'не принят'));
+      } finally { upJob = null; upPaused = false; upStage = ''; }
     }
     upBusy = false; upPct = 0; upName = '';
     await load();
     const many = list.length > 1;
-    if (failed.length) notice = 'Не всё принялось. ' + failed.slice(0, 3).join('; ');
+    if (stopped) notice = upDone
+      ? ('Загрузка отменена. Успели загрузить файлов: ' + upDone + '.')
+      : 'Загрузка отменена — ничего не загружено.';
+    else if (failed.length) notice = 'Не всё принялось. ' + failed.slice(0, 3).join('; ');
     else notice = many ? ('Загружено файлов: ' + upDone + '.') : ('Файл загружен в «' + title + '».');
     upAll = 0; upDone = 0;
   }
@@ -754,9 +773,22 @@
 
   {#if upBusy}
     <div class="up-flag">
-      <span class="up-txt">Кладём в «{title}»: {upName}{upAll > 1 ? (' — ' + (upDone + 1) + ' из ' + upAll) : ''}</span>
+      <span class="up-txt">
+        {#if upStage === 'hash'}Проверяем «{upName}» перед отправкой
+        {:else if upStage === 'finish'}Закрепляем «{upName}» в облаке…
+        {:else}Загружаем в облако («{title}»): {upName}{/if}
+        {upAll > 1 ? (' — ' + (upDone + 1) + ' из ' + upAll) : ''}{upPaused ? ' · пауза' : ''}
+      </span>
       <span class="up-bar"><i style="width:{Math.max(2, Math.min(100, Math.round(upPct)))}%"></i></span>
       <span class="up-pct">{Math.round(upPct)}%</span>
+      {#if upJob && upStage !== 'finish'}
+        {#if upPaused}
+          <button class="up-act" onclick={upResume} title="Дошлём только недостающие части">Продолжить</button>
+        {:else}
+          <button class="up-act" onclick={upPause} title="Передачу можно продолжить с того же места">Пауза</button>
+        {/if}
+        <button class="up-act" onclick={upCancel} title="Прервать передачу файла">Отменить</button>
+      {/if}
     </div>
   {/if}
 

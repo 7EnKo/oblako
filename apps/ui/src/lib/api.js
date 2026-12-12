@@ -551,7 +551,11 @@ async function postForm(path, data) {
    так же, как это делает облако при обычной загрузке. */
 const UP_DIR = '/Upload';
 const UP_MAX = 2 * 1024 * 1024 * 1024;
-const UP_PLACEHOLDER = '5910a591dd8fc18c32a8f3df4fdc1761';
+/* Файл уходит в облако частями. Так передача идёт заметно быстрее (несколько
+   частей разом), а при обрыве досылаются только недостающие — на этом же
+   держатся «Пауза», «Продолжить» и «Отменить». */
+const UP_PART = 10 * 1024 * 1024;
+const UP_AT_ONCE = 4;
 
 /* Облако подписывает каждый свой запрос ключами со страницы. Без них проверка
    безопасности отвечает «need verify» и загрузка не проходит. */
@@ -663,12 +667,17 @@ function format(v) {
   return typeof v === 'object' ? JSON.stringify(v) : String(v);
 }
 
-/* Отправка файла в облако. Часть шлём через XHR, а не fetch: только так
-   видно, сколько байт уже ушло, и полоска загрузки не висит на месте. */
-function sendBody(url, blob, name, onProgress) {
+/* Ошибка «остановились по просьбе человека» — это не сбой службы, поэтому
+   показываем её отдельно: «Отменить» и «Пауза» не должны выглядеть поломкой. */
+function stopErr() { const e = new Error('Передача остановлена'); e.stopped = true; return e; }
+function isStop(e) { return !!(e && (e.stopped || e.cancelled)); }
+
+/* Отправка части файла в облако. Тело собираем сами: проверка службы принимает
+   такую передачу стабильно, а браузерная сборка формы у неё то и дело не
+   проходит. Идём через обычную передачу, а не запрос чтения: только так видно,
+   сколько байт уже ушло, и передачу можно оборвать на полпути. */
+function sendBody(url, blob, name, onProgress, ctl) {
   return new Promise((resolve, reject) => {
-    /* Тело собираем сами: проверка службы принимает такую передачу стабильно,
-       а браузерная сборка формы у неё то и дело не проходит. */
     const bd = '----tb' + Date.now().toString(16) + Math.random().toString(16).slice(2, 10);
     let safe = String(name || 'file').replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '_').trim();
     if (!safe) safe = 'file';
@@ -677,29 +686,58 @@ function sendBody(url, blob, name, onProgress) {
     const tail = '\r\n--' + bd + '--\r\n';
     const body = new Blob([head, blob, tail]);
     const x = new XMLHttpRequest();
+    if (ctl && ctl.live) ctl.live.add(x);
+    const fin = (fn, arg) => { if (ctl && ctl.live) ctl.live.delete(x); fn(arg); };
     x.open('POST', url, true);
     x.withCredentials = true;
     x.upload.onprogress = (e) => {
       if (onProgress && e.lengthComputable && e.total) onProgress(e.loaded / e.total);
     };
-    x.onerror = () => reject(new Error('Связь с облаком оборвалась — попробуйте ещё раз'));
-    x.onload = () => resolve(x.responseText);
+    x.onerror = () => fin(reject, new Error('Связь с облаком оборвалась — попробуйте ещё раз'));
+    x.onabort = () => fin(reject, stopErr());
+    x.onload = () => fin(resolve, x.responseText);
     x.setRequestHeader('Content-Type', 'multipart/form-data; boundary=' + bd);
     x.send(body);
   });
 }
 
-/* Загрузка одного файла: место под файл -> передача -> закрепление в облаке.
+function cutLive(ctl) { (ctl.live || []).forEach((x) => { try { x.abort(); } catch (e) { /* уже закрыт */ } }); }
+function wakeUp(ctl) { if (ctl.wake) { const w = ctl.wake; ctl.wake = null; w(); } }
+function stageSay(ctl, what) { if (ctl && ctl.stage) { try { ctl.stage(what); } catch (e) { /* показ не мешать */ } } }
+function hold(ctl) { return new Promise((res) => { ctl.wake = res; }); }
+
+/* Загрузка одного файла: место под файл -> части -> закрепление в облаке.
    Эту же дорожку использует и преобразование: файл с устройства сперва
-   кладётся в облако, а дальше берётся по отпечатку. */
-export async function uploadFile(file, onProgress, dirOverride) {
-  return uploadCore(file && file.name, file, (file && file.size) || 0, onProgress, dirOverride);
+   кладётся в облако, а дальше берётся по отпечатку.
+
+   Возвращаем «пульт»: им можно поставить передачу на паузу, продолжить её
+   или отменить совсем. И беседа, и облако работают с ним — поэтому кнопки
+   появляются в обоих местах от одной правки. */
+export function uploadFileJob(file, onProgress, dirOverride) {
+  const ctl = { live: new Set(), cancelled: false, paused: false, wake: null, stage: null };
+  const job = {
+    cancel() { ctl.cancelled = true; ctl.paused = false; cutLive(ctl); wakeUp(ctl); },
+    pause() { if (ctl.cancelled) return; ctl.paused = true; cutLive(ctl); },
+    resume() { if (ctl.cancelled) return; ctl.paused = false; wakeUp(ctl); },
+    isPaused() { return ctl.paused; },
+    isStopped() { return ctl.cancelled; },
+    onStage(fn) { ctl.stage = fn; },
+    promise: null
+  };
+  job.promise = uploadCore(file && file.name, file, (file && file.size) || 0, onProgress, dirOverride, ctl);
+  return job;
 }
 
-async function uploadCore(rawName, blob, size, onProgress, dirOverride) {
+export async function uploadFile(file, onProgress, dirOverride) {
+  return uploadFileJob(file, onProgress, dirOverride).promise;
+}
+
+async function uploadCore(rawName, blob, size, onProgress, dirOverride, ctl) {
+  ctl = ctl || { live: new Set(), cancelled: false, paused: false };
   const name = upName(rawName);
   if (!size) throw new Error('Пустой файл загрузить нельзя');
   if (size > UP_MAX) throw new Error('Файл больше 2 ГБ — такой не загрузить');
+  if (ctl.cancelled) throw stopErr();
 
   const sig = await keyParams();
   /* Куда класть: без указания — в папку загрузок (так делает сам сайт),
@@ -709,44 +747,123 @@ async function uploadCore(rawName, blob, size, onProgress, dirOverride) {
   upTo = upTo.replace(/\/+$/g, '');
   const path = upTo + '/' + name;
   const dir = path.slice(0, path.lastIndexOf('/') + 1);
+
+  /* Сперва считаем отпечаток каждой части: служба спрашивает их ещё при
+     подготовке места и по ним понимает, тот же это файл, что уже лежит в
+     облаке (тогда передавать ничего не нужно). */
+  stageSay(ctl, 'hash');
+  const parts = [];
+  const blockList = [];
+  for (let at = 0; at < size; at += UP_PART) {
+    const len = Math.min(UP_PART, size - at);
+    if (ctl.cancelled) throw stopErr();
+    while (ctl.paused) { await hold(ctl); if (ctl.cancelled) throw stopErr(); }
+    const bytes = new Uint8Array(await blob.slice(at, at + len).arrayBuffer());
+    const md5 = md5hex(bytes);
+    parts.push({ at: at, len: len, md5: md5, done: false, got: 0, tries: 0, busy: false });
+    blockList.push(md5);
+    if (onProgress) onProgress(Math.round(((at + len) / size) * 8));
+  }
+
   const pre = await postApi('/api/precreate?' + enc(sig), {
     path: path, size: size, isdir: 0, autoinit: 1, target_path: dir,
     local_mtime: Math.floor(Date.now() / 1000),
-    block_list: JSON.stringify([UP_PLACEHOLDER]),
+    block_list: JSON.stringify(blockList),
     file_limit_switch_v34: true
   });
   if (pre && pre.errno) throw upFail(pre);
 
-  const uploadid = (pre && (pre.uploadid !== undefined ? pre.uploadid : pre.upload_id)) || '';
-  const upSign = (pre && (pre.uploadsign !== undefined ? pre.uploadsign : pre.upload_sign)) || 0;
-  /* Файл уже есть в облаке — забрали мгновенно. */
-  if (pre && Number(pre.return_type) === 1 && (pre.fs_id || pre.file_id)) {
+  /* Такой же файл уже был в облаке — его отдали сразу, передавать нечего. */
+  if (pre && !pre.uploadid && (pre.fs_id || pre.file_id)) {
     if (onProgress) onProgress(100);
     return { fs_id: String(pre.fs_id || pre.file_id), server_filename: name, size: size, md5: pre.md5 || '' };
   }
 
-  /* Файл уходит одной частью, целиком. Так служба принимает файлы до 2 ГБ, и
-     только в этом виде закрепление сходится с тем, что записано при подготовке:
-     прежняя разбивка по 4 МБ ломала закрепление, и служба отвечала «param err»
-     у каждого файла крупнее 4 МБ. */
-  const q = enc(Object.assign({}, sig, {
-    method: 'upload', path: path, uploadid: String(uploadid), uploadsign: String(upSign), partseq: 0
-  }));
-  let part = null;
-  try {
-    const text = await sendBody('/rest/2.0/pcs/superfile2?' + q, blob, name, (f) => {
-      if (onProgress) onProgress(Math.round(f * 90));
-    });
-    part = JSON.parse(text);
-  } catch (e) {
-    if (e && (e.needVerify || /Связь с облаком/.test(e.message || ''))) throw e;
-    throw new Error('Файл не дошёл — попробуйте ещё раз');
-  }
-  if (part.error_code || (part.errno && part.errno !== 0)) throw upFail(part);
+  const uploadid = (pre && (pre.uploadid !== undefined ? pre.uploadid : pre.upload_id)) || '';
+  const upSign = (pre && (pre.uploadsign !== undefined ? pre.uploadsign : pre.upload_sign)) || 0;
 
-  const done = await postApi('/api/create?' + enc(sig), {
-    path: path, size: size, isdir: 0, uploadid: uploadid, target_path: dir,
-    block_list: JSON.stringify([part.md5 || ''])
+  const report = () => {
+    if (!onProgress) return;
+    let got = 0;
+    for (let i = 0; i < parts.length; i++) got += parts[i].done ? parts[i].len : (parts[i].got || 0);
+    onProgress(8 + Math.round((got / size) * 90));
+  };
+
+  /* Одна часть. Служба отвечает отпечатком принятой части — он нам и нужен
+     при закреплении файла. */
+  const one = async (i) => {
+    const p = parts[i];
+    p.got = 0;
+    const q = enc({
+      method: 'upload', type: 'tmpfile', app_id: 250528, path: path,
+      uploadid: String(uploadid), uploadsign: String(upSign), partseq: i
+    });
+    const text = await sendBody('/rest/2.0/pcs/superfile2?' + q, blob.slice(p.at, p.at + p.len), name,
+      (f) => { p.got = Math.round(f * p.len); report(); }, ctl);
+    let part = {};
+    try { part = JSON.parse(text || '{}'); } catch (e) { part = {}; }
+    if (part.error_code || (part.errno && part.errno !== 0)) throw upFail(part);
+    /* Служба отвечает отпечатком принятой части. Не совпал — часть дошла с
+       искажением, и её надо отправить заново (при закреплении служба сверяет
+       отпечатки, и с чужой частью файл бы не собрался). */
+    const got = String(part.md5 || '').toLowerCase();
+    if (got && got !== String(p.md5).toLowerCase()) {
+      throw new Error('Часть файла дошла с искажением — отправляю её заново');
+    }
+    p.done = true; p.got = p.len;
+    report();
+  };
+
+  /* Части идут разом, но не все сразу: несколько передач держат связь ровно и
+     заметно быстрее одной. Незаконченные части при «Паузе» остаются в списке —
+     «Продолжить» дошлёт только их. */
+  const worker = async () => {
+    for (;;) {
+      if (ctl.cancelled) return;
+      if (ctl.paused) return;
+      let i = -1;
+      for (let k = 0; k < parts.length; k++) {
+        if (!parts[k].done && !parts[k].busy) { i = k; break; }
+      }
+      if (i < 0) return;
+      const p = parts[i];
+      p.busy = true;
+      stageSay(ctl, 'upload');
+      try {
+        await one(i);
+        p.busy = false;
+      } catch (e) {
+        p.busy = false; p.got = 0; report();
+        if (isStop(e)) { if (ctl.cancelled) throw stopErr(); return; }
+        if (e && e.needVerify) throw e;
+        p.tries += 1;
+        if (p.tries >= 3) throw (e && e.message ? e : new Error('Файл не дошёл — попробуйте ещё раз'));
+        await new Promise((r) => setTimeout(r, 600 * p.tries));
+      }
+    }
+  };
+
+  for (;;) {
+    if (ctl.cancelled) throw stopErr();
+    while (ctl.paused) { await hold(ctl); if (ctl.cancelled) throw stopErr(); }
+    let left = false;
+    for (let k = 0; k < parts.length; k++) if (!parts[k].done) left = true;
+    if (!left) break;
+    const before = parts.filter((p) => p.done).length;
+    await Promise.all(Array.from({ length: Math.min(UP_AT_ONCE, parts.length) }, () => worker()));
+    if (ctl.cancelled) throw stopErr();
+    if (ctl.paused) continue;
+    if (parts.filter((p) => p.done).length === before) {
+      throw new Error('Файл не дошёл — связь с облаком не удержалась. Попробуйте ещё раз');
+    }
+  }
+
+  /* Все части на месте — закрепляем файл в облаке. Список отпечатков должен
+     быть тем же самым, что и при подготовке места. */
+  stageSay(ctl, 'finish');
+  const done = await postApi('/api/create?' + enc(Object.assign({}, sig, { isdir: 0, rtype: 1 })), {
+    path: path, size: size, uploadid: uploadid, target_path: dir,
+    block_list: JSON.stringify(blockList)
   });
   if (done && done.errno) throw upFail(done);
   if (onProgress) onProgress(100);
