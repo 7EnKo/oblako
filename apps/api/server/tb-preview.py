@@ -1215,52 +1215,12 @@ class H(BaseHTTPRequestHandler):
             total = int(up.get('content-length') or 0)
         except Exception:
             total = 0
-        # Большой файл уходит получателю сразу: куски по 4 МБ, восемь в полёте —
-        # тем же порядком, каким идёт загрузка в облако. Ждать, пока файл приедет
-        # целиком, больше не нужно, и на размер тут ограничения нет.
-        # Всё, что меньше порога (фото, значки, превью), отдаём одним потоком.
-        if (not rng) and total >= BIG_PIECES:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            self.send_response(200)
-            self.send_header('Content-Type', ctype)
-            self.send_header('Content-Length', str(total))
-            self.send_header('Content-Disposition', cd_header(fname, True))
-            self.send_header('Accept-Ranges', 'bytes')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            if self.command == 'HEAD':
-                return
-            part = None
-            fh = None
-            if total <= CACHE_MAX:
-                try:
-                    os.makedirs(CACHE, exist_ok=True)
-                    part = cp + '.part'
-                    fh = open(part, 'wb')
-                except Exception:
-                    part = None
-                    fh = None
-            try:
-                _stream_pieces(u, ck, total, self.wfile, first=head, also=fh)
-            except Exception as e:
-                _log('большой файл кусками не вышел:', type(e).__name__, str(e)[:60])
-                return
-            finally:
-                try:
-                    if fh:
-                        fh.close()
-                except Exception:
-                    pass
-            if part:
-                try:
-                    os.replace(part, cp)
-                except Exception:
-                    pass
-            return
+        # Файл уходит получателю одним потоком: служба отдаёт байты по мере
+        # прихода, не ожидая ни конца файла, ни первого крупного куска.
+        # Кусками тут не выходит: при потолке скорости на аккаунт (около
+        # 1,8 МБ/с) первый кусок по 4 МБ приходит лишь через десятки секунд,
+        # и получатель всё это время видит пустоту. Прежняя попытка именно
+        # так и делала — отсюда «долгая подготовка» перед скачиванием.
         self.send_response(r.status)
         self.send_header('Content-Type', ctype)
         if up.get('content-length'):
@@ -1279,10 +1239,10 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
-        # Обычный путь: один поток, сразу в браузер. Небольшую вещь заодно
-        # кладём в копию — повторный показ обойдётся совсем без службы.
+        # Обычный путь: один поток, сразу в браузер, байты идут не прерываясь.
+        # Копию для повторного показа держим для файлов до 64 МБ включительно.
         keep = None
-        if not rng and total and total <= BIG_PIECES:
+        if not rng and total and total <= CACHE_MAX:
             keep = bytearray()
         try:
             self.wfile.write(head)
@@ -1293,7 +1253,7 @@ class H(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 self.wfile.write(chunk)
-                if keep is not None and len(keep) < BIG_PIECES:
+                if keep is not None and len(keep) < CACHE_MAX:
                     keep.extend(chunk)
         except Exception:
             pass
