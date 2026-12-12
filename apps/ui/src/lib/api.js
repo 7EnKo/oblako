@@ -2461,6 +2461,15 @@ function frameEvents(frame) {
   if (!frame || typeof frame !== 'object') return out;
   const name = String(frame.event || frame.type || '').trim() || 'answer_delta';
   if (name === 'ping') return out;
+  /* Служба умеет отказать сразу и без имени события: в кадре только код
+     ошибки и её слова — так приходит отказ по нечитаемому вложению
+     («convert file err»). Пропустить такой кадр нельзя: показ тогда ждёт
+     ответа, которого уже не будет, и висит на «Ответ ещё готовится». */
+  const bad = Number(frame.errno || 0);
+  if (bad) {
+    out.push({ kind: 'fail', text: serviceErrorText(frame) });
+    return out;
+  }
   /* Номера беседы и ответа лежат внутри кадра: запоминаем их на каждом
      событии — по ним можно вернуться к тому же ответу после перезагрузки. */
   const ids = idsFromFrame(frame);
