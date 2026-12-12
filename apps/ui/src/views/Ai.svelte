@@ -291,14 +291,18 @@
   async function lockBeforeSend() {
     if (demo || !chatId) return true;
     if (lockChat === chatId) return true;
-    const st = await api.chatState(chatId).catch(() => null);
-    if (!(st && st.ok)) return true;
+    /* Две независимые проверки — отметка между вкладками и слово самой
+       службы — идут разом: по очереди они и давали паузу перед отправкой. */
+    const [st, svc] = await Promise.all([
+      api.chatState(chatId).catch(() => null),
+      api.agentAnswerState(chatId).catch(() => null)
+    ]);
     /* Слово самой службы: ответ в этой беседе пишется прямо сейчас. */
-    const svc = await api.agentAnswerState(chatId).catch(() => null);
     if (svc && svc.ok && svc.running) {
       say('В этой беседе уже идёт ответ — дождитесь его окончания');
       return false;
     }
+    if (!(st && st.ok)) return true;
     if (st.busy && !st.mine) {
       /* Отметка осталась от брошенной попытки: забираем, только если молчит. */
       const take = await api.chatSteal(chatId).catch(() => null);
@@ -327,6 +331,9 @@
      подтвердит — уходят из панели: копия лишь ускоряет показ. */
   let fromCopyChats = [];
   let hashLock = false;
+  /* Пока текущий вопрос не принят, следующую отправку не начинаем: второй
+     Enter (или второе нажатие кнопки) уходил вторым вопросом. */
+  let sendLock = false;
   let lastChat = $state(null);
 
 
@@ -4213,19 +4220,33 @@
 
   async function send(textArg, attsArg, opts) {
     const text = String(textArg === undefined ? input : textArg).trim();
-    if (!text || busy || gate) return false;
-    /* Прежде чем отправлять: не идёт ли в этой беседе другой ответ. */
-    if (!(await lockBeforeSend())) return false;
-    input = '';
-    tick().then(grow);
-    livePaintText = null;
-    livePaintId = '';
+    if (!text || busy || gate || sendLock) return false;
+    /* Отметку ставим до первой поездки к службе: второй Enter, нажатый в это
+       же время, видит её и не уходит вторым вопросом. */
+    sendLock = true;
     const first = !messages.some((m) => m.role === 'user');
     /* К вопросу идут приложенные файлы; после отправки список очищаем. */
     const sent = attsArg ? attsArg.slice() : attach.slice();
+    /* Вопрос и «обдумываю…» показываем сразу, а проверку занятости беседы
+       ведём следом: раньше строки ждали её, и между нажатием и появлением
+       вопроса была заметная пауза. */
+    const um = userMsg(text, sent);
+    const am = aiMsg('', 'loading');
+    input = '';
     if (!attsArg) attach = [];
-    messages = messages.concat(userMsg(text, sent), aiMsg('', 'loading'));
+    tick().then(grow);
+    livePaintText = null;
+    livePaintId = '';
+    messages = messages.concat(um, am);
     startBottomPin();
+    if (!(await lockBeforeSend())) {
+      /* Беседа занята: показанное убираем, написанное возвращаем на место. */
+      messages = messages.filter((m) => m.id !== um.id && m.id !== am.id);
+      if (!input) input = text;
+      if (!attsArg) attach = sent;
+      sendLock = false;
+      return false;
+    }
     busy = true;
     gotText = false;
     queryId = '';
@@ -4243,12 +4264,11 @@
     /* Своё новое сообщение сразу попадает в список своих сообщений: оно уже
        стоит в ленте, поэтому пересматривать из-за него всю беседу не нужно. */
     if (countDone && !demo) {
-      const um = messages.filter((m) => m.role === 'user').slice(-1)[0];
-      mineAll = [{ key: 'l:' + (um ? um.id : Date.now()), mid: '', uiId: um ? um.id : '',
+      mineAll = [{ key: 'l:' + um.id, mid: '', uiId: um.id,
                    text: text, ctime: Math.floor(Date.now() / 1000), page: 0, idx: 0 }].concat(mineAll);
       myTotal = mineAll.length;
     }
-    if (demo) { demoAnswer(text); return true; }
+    if (demo) { demoAnswer(text); sendLock = false; return true; }
 
     lastByteAt = Date.now();
     streamOpenedAt = Date.now();
@@ -4262,6 +4282,7 @@
     /* Ответ пишем сами — держим подстраховку на случай, если поток замолчит:
        пока он молчит, показ подтягивается из беседы и файла ответа. */
     startQuietPull(currentId);
+    sendLock = false;
     return true;
   }
 
