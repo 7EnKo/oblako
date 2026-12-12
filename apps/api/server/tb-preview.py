@@ -460,8 +460,69 @@ def read_span(u, cookie, off, size):
     return body, total
 
 
-PAR_MIN = 1024 * 1024       # с какого размера тянем файл кусками сразу
-PAR_PARTS = 6               # на сколько кусков делим
+DL_PART = 4 * 1024 * 1024     # кусок скачивания — как при загрузке: по 4 МБ
+DL_AT_ONCE = 8                # кусков читаем сразу — как при загрузке: восемь
+CACHE_MAX = 64 * 1024 * 1024  # до этого размера держим копию для повторного показа
+
+
+def _stream_pieces(url, cookie, total, sink, first=b'', also=None):
+    """Файл уходит получателю кусками сразу и по порядку: куски по 4 МБ,
+       восемь в полёте — тем же порядком, каким идёт загрузка в облако.
+       Память ограничена числом кусков в работе, а не размером файла."""
+    first = first or b''
+    if first:
+        sink.write(first)
+        if also is not None:
+            also.write(first)
+    spans = []
+    a = len(first)
+    while a < total:
+        b = min(total, a + DL_PART)
+        spans.append((a, b))
+        a = b
+    n = len(spans)
+    if n == 0:
+        return
+    lock = threading.Lock()
+    cond = threading.Condition(lock)
+    ready = {}
+    fails = []
+    running = {}
+
+    def one(i, span):
+        try:
+            body, _t, _s = _range(url, cookie, span[0], span[1] - 1)
+        except Exception as e:
+            with cond:
+                fails.append(e)
+                cond.notify_all()
+            return
+        with cond:
+            ready[i] = body
+            cond.notify_all()
+
+    nxt = 0
+    while nxt < n or running:
+        while nxt < n and len(running) < DL_AT_ONCE:
+            th = threading.Thread(target=one, args=(nxt, spans[nxt]))
+            th.daemon = True
+            th.start()
+            running[nxt] = th
+            nxt += 1
+        i = min(running)
+        with cond:
+            while i not in ready and not fails:
+                cond.wait(0.5)
+        if i not in ready:
+            why = type(fails[0]).__name__ if fails else 'ожидание'
+            raise ValueError('кусок не пришёл: ' + why)
+        body = ready.pop(i)
+        running.pop(i)
+        if not body:
+            raise ValueError('кусок пустой')
+        sink.write(body)
+        if also is not None:
+            also.write(body)
 
 
 def _parallel_pull(url, cookie, total, first=b''):
@@ -1154,34 +1215,49 @@ class H(BaseHTTPRequestHandler):
             total = int(up.get('content-length') or 0)
         except Exception:
             total = 0
-        # Большой файл тянем кусками сразу: их немного, зато приезжают враз.
+        # Большой файл уходит получателю сразу: куски по 4 МБ, восемь в полёте —
+        # тем же порядком, каким идёт загрузка в облако. Ждать, пока файл приедет
+        # целиком, больше не нужно, и на размер тут ограничения нет.
         # Всё, что меньше порога (фото, значки, превью), отдаём одним потоком.
-        if (not rng) and total >= BIG_PIECES and total <= MAXBYTES:
+        if (not rng) and total >= BIG_PIECES:
             try:
                 conn.close()
             except Exception:
                 pass
-            try:
-                data = _parallel_pull(u, ck, total)
-            except Exception as e:
-                _log('большой файл кусками не вышел:', type(e).__name__, str(e)[:60])
-                return self.js({'error': 'файл не скачался: ' + type(e).__name__}, 502)
-            try:
-                _save_cache(cp, data)
-            except Exception:
-                pass
             self.send_response(200)
             self.send_header('Content-Type', ctype)
-            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Content-Length', str(total))
             self.send_header('Content-Disposition', cd_header(fname, True))
             self.send_header('Accept-Ranges', 'bytes')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
-            if self.command != 'HEAD':
+            if self.command == 'HEAD':
+                return
+            part = None
+            fh = None
+            if total <= CACHE_MAX:
                 try:
-                    for i in range(0, len(data), 65536):
-                        self.wfile.write(data[i:i + 65536])
+                    os.makedirs(CACHE, exist_ok=True)
+                    part = cp + '.part'
+                    fh = open(part, 'wb')
+                except Exception:
+                    part = None
+                    fh = None
+            try:
+                _stream_pieces(u, ck, total, self.wfile, first=head, also=fh)
+            except Exception as e:
+                _log('большой файл кусками не вышел:', type(e).__name__, str(e)[:60])
+                return
+            finally:
+                try:
+                    if fh:
+                        fh.close()
+                except Exception:
+                    pass
+            if part:
+                try:
+                    os.replace(part, cp)
                 except Exception:
                     pass
             return
