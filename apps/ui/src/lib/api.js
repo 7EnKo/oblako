@@ -788,6 +788,13 @@ export function resumeUploadJob(rec, onProgress) {
 async function uploadCore(rawName, blob, size, onProgress, dirOverride, ctl, restore) {
   ctl = ctl || { live: new Set(), cancelled: false, paused: false, dropId: null };
   const name = upName(rawName);
+  /* Продолжаем прерванную передачу: сами байты лежат в хранилище браузера,
+     берём их оттуда — иначе слать будет нечего. */
+  if (restore) {
+    let rb = restore.blob;
+    if (!rb && restore.id) { try { const b = await idbGet('blobs', restore.id); rb = b && b.blob; } catch (e) { /* необязательно */ } }
+    if (rb) { blob = rb; size = blob.size || size; }
+  }
   if (!size) throw new Error('Пустой файл загрузить нельзя');
   if (size > UP_MAX) throw new Error('Файл больше 2 ГБ — такой не загрузить');
   if (ctl.cancelled) throw stopErr();

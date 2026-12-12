@@ -4164,7 +4164,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     upStage = restore ? 'upload' : 'hash'; upPaused = false; upParts = null; upPct = 0;
     /* Полоса не должна идти назад: если часть придётся послать заново, покажем
        прежний рубеж, а не откат к нулю. */
-    const job = api.uploadFileJob(f, (p) => { if (p > upPct) upPct = Math.round(p); }, undefined, restore);
+    const job = api.uploadFileJob(f, (p) => { if (p > upPct) upPct = Math.round(p); }, undefined, restore ? f : undefined);
     job.onStage((st, info) => { upStage = st; upParts = info || null; });
     upJob = job;
     try {
@@ -7383,7 +7383,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             {/if}
             {#if upStage === 'upload'}<span class="mini">файл уходит в облако — в папку Upload</span>{/if}
           {:else if pendUp}
-            <span class="mini up-line">Перезагрузка страницы оборвала передачу «{pendUp.name}».
+            <span class="mini up-line">Перезагрузка страницы оборвала передачу «{pendUp.name}».{#if upErr} {upErr}{/if}
               <button class="up-act" onclick={resumePending} title="Дошлём только недостающие части">Продолжить</button>
               <button class="up-act" onclick={dropPending} title="Забыть эту передачу">Не продолжать</button>
             </span>
