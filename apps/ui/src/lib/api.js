@@ -2407,6 +2407,28 @@ export function agentStream(opts) {
       dataLines = [];
       if (frame) frameEvents(frame).forEach(take);
     };
+    /* Одна строка потока. Служба умеет отказать целым кадром без имени события:
+       в теле лежит только код ошибки и её слова — так приходит отказ по
+       нечитаемому вложению («convert file err»). Такую строку за текст ответа
+       не выдаём: это отказ, и о нём надо сказать, а не ждать ответа вечно. */
+    const handleLine = (line0) => {
+      const line = line0.charAt(line0.length - 1) === '\r' ? line0.slice(0, -1) : line0;
+      if (line === '') { flush(); return; }
+      if (line.charAt(0) === ':') return;                 /* пульс связи */
+      const m = /^([a-zA-Z_]+):[ \t]?(.*)$/.exec(line);
+      if (!m) {
+        let obj = null;
+        if (line.charAt(0) === '{') { try { obj = JSON.parse(line); } catch (e) { obj = null; } }
+        if (obj && typeof obj === 'object' && Number(obj.errno || 0)) {
+          take({ kind: 'fail', text: serviceErrorText(obj) });
+          return;
+        }
+        take({ kind: 'text', text: line, delta: true });
+        return;
+      }
+      if (m[1] === 'event') evName = m[2].trim();
+      else if (m[1] === 'data') dataLines.push(m[2]);
+    };
     /* Цикл выходит либо по обрыву связи (ended), либо когда соединение
        действительно закрылось (step.done). Ни то, ни другое не считается
        концом ответа: конец определяет беседа. */
@@ -2420,16 +2442,11 @@ export function agentStream(opts) {
       if (h.onBytes) { try { h.onBytes(step.value.length); } catch (e) { /* пусть */ } }
       const lines = buf.split('\n');
       buf = lines.pop();
-      lines.forEach((line0) => {
-        const line = line0.charAt(line0.length - 1) === '\r' ? line0.slice(0, -1) : line0;
-        if (line === '') { flush(); return; }
-        if (line.charAt(0) === ':') return;                 /* пульс связи */
-        const m = /^([a-zA-Z_]+):[ \t]?(.*)$/.exec(line);
-        if (!m) { take({ kind: 'text', text: line, delta: true }); return; }
-        if (m[1] === 'event') evName = m[2].trim();
-        else if (m[1] === 'data') dataLines.push(m[2]);
-      });
+      lines.forEach(handleLine);
     }
+    /* Последняя строка может прийти без перевода строки на конце: без этого
+       её содержимое терялось — вместе с отказом службы и ответом на вопрос. */
+    if (buf) { const last = buf; buf = ''; handleLine(last); }
     flush();
     if (h.onDone) h.onDone();
   }).catch((e) => {
