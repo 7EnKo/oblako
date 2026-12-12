@@ -14,12 +14,15 @@ const TAR_NAME = /\.(tar|tgz|tbz2|txz|tzst|tar\.(gz|bz2|xz|zst|lz|lzma))$/i;
    обычные .gz и .bz2 без архива тоже (и даже те же байты под именем .txt).
    Смотрим по содержимому, а по имени лишь подсказываем вид. */
 const GZ_NAME = /\.(gz|tgz|tar\.gz)$/i;
+/* Архивы rar служба тоже не принимает: смотрим и по имени, и по метке. */
+const RAR_NAME = /\.rar$/i;
 const PACK_NAME = /\.(bz2|tbz2|xz|txz|zst|tzst|lz|lzma|tar\.(bz2|xz|zst|lz|lzma))$/i;
 
 /* Метки сжатия в первых байтах: gzip — 1f 8b, bzip2 — «BZh», xz — fd 37 7a 58,
    zstd — 28 b5 2f fd. Такой вид служба не принимает. */
 export function marksOf(head) {
-  if (!head || head.length < 3) return '';
+  if (!head || head.length < 4) return '';
+  if (head[0] === 0x52 && head[1] === 0x61 && head[2] === 0x72 && head[3] === 0x21) return 'rar';
   if (head[0] === 0x1f && head[1] === 0x8b) return 'gzip';
   if (head[0] === 0x42 && head[1] === 0x5a && head[2] === 0x68) return 'bzip2';
   if (head[0] === 0xfd && head[1] === 0x37 && head[2] === 0x7a && head[3] === 0x58) return 'xz';
@@ -38,6 +41,7 @@ export async function looksPacked(file) {
   try {
     mark = marksOf(new Uint8Array(await file.slice(0, 4).arrayBuffer()));
   } catch (e) { /* не прочитали — решим по имени */ }
+  if (mark === 'rar' || RAR_NAME.test(name)) return 'rar';
   if (TAR_NAME.test(name)) return (mark === 'gzip' || name.toLowerCase().indexOf('.tgz') > 0 || /\.tar\.gz$/i.test(name) || /\.tar$/i.test(name)) ? 'tar' : 'other';
   if (mark === 'gzip' || GZ_NAME.test(name)) return 'gz';
   if (mark === 'bzip2' || mark === 'xz' || mark === 'zstd' || PACK_NAME.test(name)) return 'other';

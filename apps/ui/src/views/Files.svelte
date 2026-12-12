@@ -323,6 +323,7 @@
   let upPaused = $state(false);
   let upStage = $state('');
   let upParts = $state(null);
+  let upSpeed = $state(0);               /* скорость передачи, байт/с (сглаженная) */
   let upDone = $state(0);
   let upAll = $state(0);
   let pendUp = $state(null);
@@ -386,6 +387,25 @@
     try { return new File([f], name, { type: f.type || 'application/octet-stream' }); } catch (e) { return f; }
   }
 
+  /* Скорость считаем по байтам, что ушли за пределы счёта отпечатков (отпечатки —
+     ещё не передача). Значение сглаживаем, иначе оно скачет на каждом шаге. */
+  let spdPrev = { t: 0, b: 0, v: 0 };
+  function speedReset() { spdPrev = { t: 0, b: 0, v: 0 }; upSpeed = 0; }
+  function speedBytes(bytes) {
+    const t = performance.now();
+    if (!spdPrev.t) { spdPrev = { t: t, b: bytes, v: 0 }; return; }
+    const dt = (t - spdPrev.t) / 1000, db = bytes - spdPrev.b;
+    if (dt < 0.35) return;
+    if (db >= 0) { const v = db / dt; spdPrev.v = spdPrev.v ? (spdPrev.v * 0.65 + v * 0.35) : v; upSpeed = spdPrev.v; }
+    spdPrev.t = t; spdPrev.b = bytes;
+  }
+  function spdText(v) {
+    if (!v || v < 1024) return '';
+    const kb = v / 1024;
+    if (kb < 1024) return Math.round(kb) + ' КБ/с';
+    const mb = kb / 1024;
+    return (mb >= 10 ? Math.round(mb) : (Math.round(mb * 10) / 10)) + ' МБ/с';
+  }
   function upPause() { if (upJob) { upJob.pause(); upPaused = true; } }
   function upResume() { if (upJob) { upJob.resume(); upPaused = false; } }
   function upCancel() { if (upJob) { upJob.cancel(); upPaused = false; upStage = ''; upParts = null; } }
@@ -395,8 +415,8 @@
   async function resumePending() {
     const rec = pendUp;
     if (!rec || rec.size <= 0 || upBusy) return;
-    notice = ''; pendUp = null; upBusy = true; upAll = 1; upDone = 0; upPct = 0; upName = rec.name; upStage = 'hash'; upPaused = false; upParts = null;
-    const job = api.resumeUploadJob(rec, (p) => { if (p > upPct) upPct = Math.round(p); });
+    notice = ''; pendUp = null; upBusy = true; upAll = 1; upDone = 0; upPct = 0; upName = rec.name; upStage = 'hash'; upPaused = false; upParts = null; speedReset();
+    const job = api.resumeUploadJob(rec, (p) => { if (p > upPct) upPct = Math.round(p); speedBytes((rec.size || 0) * Math.max(0, Math.min(1, (p - 8) / 90))); });
     job.onStage((st, info) => { upStage = st; upParts = info || null; });
     upJob = job;
     try { await job.promise; upDone = 1; notice = 'Файл догружен в облако.'; }
@@ -419,7 +439,7 @@
     if (!list.length) return;
     if (demo) { notice = 'В предпросмотре загрузка отключена — здесь только вид интерфейса.'; return; }
     notice = '';
-    upBusy = true; upAll = list.length; upDone = 0; upPct = 0; upStage = 'hash'; upPaused = false; upParts = null;
+    upBusy = true; upAll = list.length; upDone = 0; upPct = 0; upStage = 'hash'; upPaused = false; upParts = null; speedReset();
     const failed = [];
     let stopped = false;
     /* Файлы отправляем разом, а не по одному: несколько передач идут
@@ -428,6 +448,7 @@
     const pct = list.map(() => 0);
     const jobs = [];
     const calc = () => { upPct = list.length ? Math.round(pct.reduce((a, b) => a + b, 0) / list.length) : 0; };
+    const updBytes = () => { let s = 0; for (let q = 0; q < list.length; q++) s += (list[q].size || 0) * Math.max(0, Math.min(1, (pct[q] - 8) / 90)); return s; };
     upName = list.length > 1 ? (list.length + ' ' + fileWord(list.length)) : (list[0].name || 'файл');
     const group = {
       pause() { jobs.forEach((j) => j.pause()); },
@@ -447,7 +468,7 @@
         const k = next; next += 1; if (k >= list.length) return;
         const f = list[k];
         if (list.length === 1) upName = f.name || 'файл';
-        const job = api.uploadFileJob(f, (p) => { if (p > pct[k]) pct[k] = Math.round(p); calc(); }, dir);
+        const job = api.uploadFileJob(f, (p) => { if (p > pct[k]) pct[k] = Math.round(p); calc(); speedBytes(updBytes()); }, dir);
         job.onStage((st, info) => { upStage = st; upParts = info || null; });
         jobs.push(job);
         try { await job.promise; upDone += 1; pct[k] = 100; calc(); }
@@ -823,7 +844,7 @@
         {#if upStage === 'hash'}Готовим «{upName}» к отправке — считаем отпечатки
         {:else if upStage === 'finish'}Закрепляем «{upName}» в облаке…
         {:else}Отправляем в облако («{title}»): {upName}{#if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{/if}
-        {upAll > 1 ? (' — готово ' + upDone + ' из ' + upAll) : ''}{upPaused ? ' · пауза' : ''}
+        {upAll > 1 ? (' — готово ' + upDone + ' из ' + upAll) : ''}{upSpeed ? ' · ' + spdText(upSpeed) : ''}{upPaused ? ' · пауза' : ''}
       </span>
       <span class="up-bar"><i style="width:{Math.max(2, Math.min(100, Math.round(upPct)))}%"></i></span>
       <span class="up-pct">{Math.round(upPct)}%</span>

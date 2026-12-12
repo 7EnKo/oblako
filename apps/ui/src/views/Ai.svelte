@@ -233,6 +233,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let upStage = $state('');
   let upParts = $state(null);
   let upFiles = $state(null);            /* сколько файлов уже ушло, когда отправляем сразу несколько */
+  let upSpeed = $state(0);               /* скорость передачи, байт/с (сглаженная) */
   let upErr = $state('');
   /* Файл, который агент не принимает как есть (архив tar, снимок страницы
      mhtml): держим его на виду и объясняем, что делать, вместо отправки наугад. */
@@ -4087,7 +4088,17 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pickSel = pickSel.indexOf(id) >= 0 ? pickSel.filter((x) => x !== id) : pickSel.concat(id);
   }
   function pickConfirm() {
-    addAtt(pickItems.filter((i) => pickSel.indexOf(String(i.fs_id)) >= 0).map(toAtt));
+    const chosen = pickItems.filter((i) => pickSel.indexOf(String(i.fs_id)) >= 0);
+    /* Слишком большое вложение служба не примет — предупреждаем сразу, ещё до
+       того, как файл попадёт к вопросу. */
+    const big = chosen.filter((i) => (i.size || 0) > ATT_MAX);
+    const ok = chosen.filter((i) => (i.size || 0) <= ATT_MAX);
+    if (ok.length) addAtt(ok.map(toAtt));
+    if (big.length) {
+      const b0 = big[0];
+      attNote = { kind: 'big', file: b0, name: b0.server_filename, busy: false,
+        text: 'Файл «' + b0.server_filename + '» — ' + sizeText(b0.size) + ': к вопросу служба принимает файлы примерно до ' + sizeText(ATT_MAX) + ', на большем отвечает отказом («convert file err»). ' + (big.length > 1 ? 'Ещё таких файлов: ' + (big.length - 1) + '. ' : '') + 'К вопросу он не приложен.' };
+    }
     pickOpen = false; pickSel = [];
   }
 
@@ -4118,6 +4129,32 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      собираем всё в один архив: он уходит как единственное вложение, и
      служба его принимает. */
   const UP_MANY = 10;
+
+  /* Сколько служба принимает в один вопрос. Она читает вложение-файл и на
+     слишком большом отвечает отказом («convert file err»). По видео видно:
+     файл в 377 МБ отклонён и архив в 122 МБ тоже, а файлы до ~100 МБ проходят.
+     Поэтому предупреждаем заранее — ещё до загрузки, чтобы не гонять сеть впустую. */
+  const ATT_MAX = 100 * 1024 * 1024;
+
+  /* Скорость считаем по байтам, что ушли за пределы счёта отпечатков (отпечатки —
+     ещё не передача). Значение сглаживаем, иначе оно скачет на каждом шаге. */
+  let spdPrev = { t: 0, b: 0, v: 0 };
+  function speedReset() { spdPrev = { t: 0, b: 0, v: 0 }; upSpeed = 0; }
+  function speedBytes(bytes) {
+    const t = performance.now();
+    if (!spdPrev.t) { spdPrev = { t: t, b: bytes, v: 0 }; return; }
+    const dt = (t - spdPrev.t) / 1000, db = bytes - spdPrev.b;
+    if (dt < 0.35) return;
+    if (db >= 0) { const v = db / dt; spdPrev.v = spdPrev.v ? (spdPrev.v * 0.65 + v * 0.35) : v; upSpeed = spdPrev.v; }
+    spdPrev.t = t; spdPrev.b = bytes;
+  }
+  function spdText(v) {
+    if (!v || v < 1024) return '';
+    const kb = v / 1024;
+    if (kb < 1024) return Math.round(kb) + ' КБ/с';
+    const mb = kb / 1024;
+    return (mb >= 10 ? Math.round(mb) : (Math.round(mb * 10) / 10)) + ' МБ/с';
+  }
 
   /* Собрать несколько файлов в один архив. Одинаковые имена разводим, иначе
      часть повторов внутри архива затрёт друг друга. */
@@ -4161,10 +4198,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      Ведём её «пультом»: пока файл идёт, можно поставить передачу на паузу,
      продолжить или отменить — и здесь, в беседе, и на странице облака. */
   async function runUpload(f, restore) {
-    upStage = restore ? 'upload' : 'hash'; upPaused = false; upParts = null; upPct = 0;
+    upStage = restore ? 'upload' : 'hash'; upPaused = false; upParts = null; upPct = 0; speedReset();
     /* Полоса не должна идти назад: если часть придётся послать заново, покажем
        прежний рубеж, а не откат к нулю. */
-    const job = api.uploadFileJob(f, (p) => { if (p > upPct) upPct = Math.round(p); }, undefined, restore ? f : undefined);
+    const job = api.uploadFileJob(f, (p) => { if (p > upPct) upPct = Math.round(p); speedBytes((f.size || 0) * Math.max(0, Math.min(1, (p - 8) / 90))); }, undefined, restore ? f : undefined);
     job.onStage((st, info) => { upStage = st; upParts = info || null; });
     upJob = job;
     try {
@@ -4229,13 +4266,20 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (upBusy) return;
     let list = (files || []).filter((f) => f && f.name);
     if (!list.length) return;
-    upErr = ''; upBusy = true; upPct = 0; upVerify = false; upStage = 'hash'; upParts = null; upFiles = null;
+    upErr = ''; upBusy = true; upPct = 0; upVerify = false; upStage = 'hash'; upParts = null; upFiles = null; speedReset();
     try {
       if (list.length > UP_MANY) {
         upName = 'сборка архива';
         say('Файлов было ' + list.length + ' — служба принимает к вопросу до ' + UP_MANY + ' файлов, собираю всё в один архив…', true);
+        const many0 = list.length;
         const zip = await zipFiles(list);
         say('Файлов было ' + list.length + ' — свернул в один архив (' + sizeText(zip.size) + '), отправляю как один файл.');
+        if ((zip.size || 0) > ATT_MAX) {
+          attNote = { kind: 'big', file: zip, name: zip.name, busy: false,
+            text: 'Подборка из ' + many0 + ' файлов вышла на ' + sizeText(zip.size) + ' — к вопросу служба такой архив не примет (на большом вложении отвечает отказом). Приложите файлы по отдельности или меньшими частями.' };
+          upErr = ''; upBusy = false; upPct = 0; upName = ''; upVerify = false;
+          return;
+        }
         list = [zip];
       } else {
         list = list.slice(0, UP_MANY);
@@ -4247,6 +4291,14 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         /* Архивы tar агент не читает: служба отвечает отказом, и вопрос не
            уходит. Не тащим такой файл по сети впустую — спрашиваем заранее
            и предлагаем перепаковать в zip. */
+        /* Слишком большой файл служба всё равно не примет — она читает вложение
+           и на большом отвечает отказом. Не тащим его по сети впустую. */
+        if ((f.size || 0) > ATT_MAX) {
+          attNote = { kind: 'big', file: f, name: f.name, busy: false,
+            text: 'Файл «' + f.name + '» — ' + sizeText(f.size) + '. К вопросу служба принимает файлы примерно до ' + sizeText(ATT_MAX) + ': на большем отвечает отказом («convert file err»). Разделите файл на части — или положите его в облако и дайте ссылку в вопросе.' };
+          upErr = ''; upBusy = false; upPct = 0; upName = ''; upVerify = false;
+          return;
+        }
         const packed = await looksPacked(f);
         if (packed) {
           attNote = packed === 'tar'
@@ -4255,8 +4307,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             : (packed === 'gz'
               ? { kind: 'gz', file: f, name: f.name, busy: false,
                   text: 'Файл «' + f.name + '» агенту не отправить: сжатые файлы служба не принимает (проверено и на обычном .gz, не только на архиве). Могу распаковать его и приложить в .zip.' }
-              : { kind: 'other', file: f, name: f.name, busy: false,
-                  text: 'Файл «' + f.name + '» агенту не отправить: сжатые файлы этого вида (.bz2, .xz, .zst) служба не принимает. Распакуйте его в .zip и приложите снова.' });
+              : (packed === 'rar'
+                ? { kind: 'rar', file: f, name: f.name, busy: false,
+                    text: 'Файл «' + f.name + '» — архив rar: служба такие не принимает (отвечает отказом). Распаковать rar прямо в браузере нечем, поэтому распакуйте его и приложите содержимое одним архивом .zip — zip служба принимает.' }
+                : { kind: 'other', file: f, name: f.name, busy: false,
+                  text: 'Файл «' + f.name + '» агенту не отправить: сжатые файлы этого вида (.bz2, .xz, .zst) служба не принимает. Распакуйте его в .zip и приложите снова.' }));
           upErr = ''; upBusy = false; upPct = 0; upName = ''; upVerify = false;
           return;
         }
@@ -4290,6 +4345,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       const pct = ready.map(() => 0);
       let doneN = 0;
       const calc = () => { upPct = ready.length ? Math.round(pct.reduce((a, b) => a + b, 0) / ready.length) : 0; };
+      const updBytes = () => { let s = 0; for (let q = 0; q < ready.length; q++) s += (ready[q].size || 0) * Math.max(0, Math.min(1, (pct[q] - 8) / 90)); return s; };
       if (ready.length > 1) { upName = ready.length + ' ' + fileWord(ready.length); upFiles = { done: 0, total: ready.length }; }
       const jobs = [];
       const group = {
@@ -4310,7 +4366,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           const k = next; next += 1; if (k >= ready.length) return;
           const f = ready[k];
           if (ready.length === 1) upName = f.name;
-          const job = api.uploadFileJob(f, (p) => { if (p > pct[k]) pct[k] = Math.round(p); calc(); });
+          const job = api.uploadFileJob(f, (p) => { if (p > pct[k]) pct[k] = Math.round(p); calc(); speedBytes(updBytes()); });
           job.onStage((st, info) => { upStage = st; upParts = info || null; });
           jobs.push(job);
           try { res[k] = { ok: await job.promise }; doneN += 1; if (upFiles) upFiles = { done: doneN, total: ready.length }; pct[k] = 100; calc(); }
@@ -7372,7 +7428,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <span class="mini up-line">
               {#if upStage === 'hash'}{#if upFiles}Готовим {upFiles.total} {fileWord(upFiles.total)} к отправке — {upPct}% · считаем отпечатки{:else}Готовим «{upName}» к отправке — {upPct}% · считаем отпечатки{/if}
               {:else if upStage === 'finish'}{#if upFiles}Закрепляем {upFiles.total} {fileWord(upFiles.total)} в облаке…{:else}Закрепляем «{upName}» в облаке…{/if}
-              {:else}{#if upFiles}Отправляем в облако {upFiles.total} {fileWord(upFiles.total)} — {upPct}% · готово {upFiles.done} из {upFiles.total}{:else}Отправляем в облако «{upName}» — {upPct}%{#if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{/if}{/if}
+              {:else}{#if upFiles}Отправляем в облако {upFiles.total} {fileWord(upFiles.total)} — {upPct}% · готово {upFiles.done} из {upFiles.total}{#if upSpeed} · {spdText(upSpeed)}{/if}{:else}Отправляем в облако «{upName}» — {upPct}%{#if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{#if upSpeed} · {spdText(upSpeed)}{/if}{/if}{/if}
               {#if upPaused} · пауза{/if}
             </span>
             {#if upJob && upStage !== 'finish'}
