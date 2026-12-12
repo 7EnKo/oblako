@@ -231,10 +231,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let upJob = $state(null);
   let upPaused = $state(false);
   let upStage = $state('');
+  let upParts = $state(null);
   let upErr = $state('');
   /* Файл, который агент не принимает как есть (архив tar, снимок страницы
      mhtml): держим его на виду и объясняем, что делать, вместо отправки наугад. */
   let attNote = $state(null);
+  /* Незаконченная передача, которую нашла перезагрузка страницы. */
+  let pendUp = $state(null);
   /* Короткая строка-подсказка внизу беседы: что происходит сейчас. */
   let sayLine = $state('');
   let sayBusy = $state(false);
@@ -474,6 +477,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     else if (!pendingChat) startChat();
     refreshHistory();
     if (pendingChat) tryOpenPending();
+    /* Перезагрузили страницу посреди передачи — предложим продолжить её. */
+    api.pendingUploads().then((list) => { if (list && list.length && !upBusy) pendUp = list[0]; }).catch(() => null);
   });
 
   /* Какую беседу открыть при возврате на страницу: ту, которую читали
@@ -3990,7 +3995,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
              что делать, — иначе тот же файл отправят снова и снова. */
           const badAtt = /convert file|file err|convert/i.test(em);
           fail(badAtt ? 'Вложение не принято: служба сообщила «' + em + '». Уберите файл из вопроса и отправьте снова'
-                      : (em || 'Связь прервалась'));
+                      : (em || 'Связь прервалась'), badAtt);
           return;
         }
         /* Привязка не удалась — не пугаем ошибкой: то, что успело прийти до
@@ -4024,7 +4029,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     };
   }
 
-  function fail(msg) {
+  function fail(msg, quiet) {
     dbg('вопрос:сбой', msg || '');
     closeStream();
     disarmRestoreGuard();
@@ -4035,6 +4040,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        посреди ответа (а соединение при этом рушится), по ней тот же ответ
        можно добрать из беседы — вместе с вопросом и вложениями. */
     syncCurrent();
+    /* Отказ по вложению — случай ясный и окончательный: сверяться с беседой и
+       повторять вопрос незачем. Лишние сверки только перекладывали строки беседы,
+       и надпись об отказе прыгала вверх-вниз. */
+    if (quiet) return;
     /* Поток оборвался, но в беседе ответ может быть: сверимся с ней. */
     const d = liveDlg();
     if (d && d.chatId) refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
@@ -4150,20 +4159,43 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* ---------- передача файла в облако ----------
      Ведём её «пультом»: пока файл идёт, можно поставить передачу на паузу,
      продолжить или отменить — и здесь, в беседе, и на странице облака. */
-  async function runUpload(f) {
-    upStage = 'hash'; upPaused = false;
-    const job = api.uploadFileJob(f, (p) => { upPct = p; });
-    job.onStage((st) => { upStage = st; });
+  async function runUpload(f, restore) {
+    upStage = restore ? 'upload' : 'hash'; upPaused = false; upParts = null; upPct = 0;
+    /* Полоса не должна идти назад: если часть придётся послать заново, покажем
+       прежний рубеж, а не откат к нулю. */
+    const job = api.uploadFileJob(f, (p) => { if (p > upPct) upPct = Math.round(p); }, undefined, restore);
+    job.onStage((st, info) => { upStage = st; upParts = info || null; });
     upJob = job;
     try {
       return await job.promise;
     } finally {
-      upJob = null; upPaused = false; upStage = '';
+      upJob = null; upPaused = false; upStage = ''; upParts = null;
     }
   }
   function upPause() { if (upJob) { upJob.pause(); upPaused = true; } }
   function upResume() { if (upJob) { upJob.resume(); upPaused = false; } }
-  function upCancel() { if (upJob) { upJob.cancel(); upPaused = false; upStage = ''; } }
+  function upCancel() { if (upJob) { upJob.cancel(); upPaused = false; upStage = ''; upParts = null; } }
+
+  /* Перезагрузка страницы оборвала передачу — по записи из хранилища браузера
+     её можно дослать с того же места. */
+  async function resumePending() {
+    const rec = pendUp;
+    if (!rec || rec.size <= 0 || upBusy) return;
+    upErr = ''; upBusy = true; upName = rec.name; upPct = 0; upVerify = false;
+    try {
+      const r = await runUpload(rec, true);
+      addAtt([upToAtt(r, rec.name)]);
+      pendUp = null;
+    } catch (e) {
+      if (e && (e.stopped || e.cancelled)) { pendUp = null; upErr = 'Загрузка отменена — файл не приложен.'; }
+      else { pendUp = rec; upErr = (e && e.message) ? e.message : 'Файл не дошёл — попробуйте ещё раз'; }
+    }
+    upBusy = false; upPct = 0; upName = '';
+  }
+  function dropPending() {
+    const rec = pendUp; pendUp = null;
+    if (rec && rec.id) { try { api.dropPendingUpload(rec.id); } catch (e) { /* необязательно */ } }
+  }
 
   async function attachRepacked() {
     const n = attNote;
@@ -4194,7 +4226,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (upBusy) return;
     let list = (files || []).filter((f) => f && f.name);
     if (!list.length) return;
-    upErr = ''; upBusy = true; upPct = 0; upVerify = false;
+    upErr = ''; upBusy = true; upPct = 0; upVerify = false; upStage = 'hash'; upParts = null;
     try {
       if (list.length > UP_MANY) {
         upName = 'сборка архива';
@@ -4205,6 +4237,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       } else {
         list = list.slice(0, UP_MANY);
       }
+      /* Сперва оглядываем файлы: часть из них агент не принимает как есть —
+         такой файл не тащим по сети впустую, а сразу объясняем, что делать. */
+      const ready = [];
       for (let f of list) {
         /* Архивы tar агент не читает: служба отвечает отказом, и вопрос не
            уходит. Не тащим такой файл по сети впустую — спрашиваем заранее
@@ -4242,10 +4277,57 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
               text: 'Снимок «' + f.name + '» не разобрался — прикладываю файл как есть, но агент может его не принять.' };
           }
         }
-        upName = f.name;
-        const r = await runUpload(f);
-        addAtt([upToAtt(r, f.name)]);
+        ready.push(f);
       }
+
+      /* Файлы отправляем разом, а не по одному: несколько передач идут
+         одновременно, и ждать каждую до конца не приходится. Держим не больше
+         нескольких сразу, чтобы связь не захлебнулась. */
+      const res = [];
+      const pct = ready.map(() => 0);
+      let doneN = 0;
+      const calc = () => { upPct = ready.length ? Math.round(pct.reduce((a, b) => a + b, 0) / ready.length) : 0; };
+      if (ready.length > 1) upName = ready.length + ' файлов';
+      const jobs = [];
+      const group = {
+        pause() { jobs.forEach((j) => j.pause()); },
+        resume() { jobs.forEach((j) => j.resume()); },
+        cancel() { jobs.forEach((j) => j.cancel()); },
+        isPaused() { return jobs.some((j) => j.isPaused()); },
+        isStopped() { return jobs.some((j) => j.isStopped()); },
+        promise: null
+      };
+      upJob = group;
+      const AT_ONCE_FILES = 3;
+      let next = 0;
+      let jobsStop = false;
+      const pump = async () => {
+        for (;;) {
+          if (jobsStop) return;
+          const k = next; next += 1; if (k >= ready.length) return;
+          const f = ready[k];
+          if (ready.length === 1) upName = f.name;
+          const job = api.uploadFileJob(f, (p) => { if (p > pct[k]) pct[k] = Math.round(p); calc(); });
+          job.onStage((st, info) => { upStage = st; upParts = info || null; });
+          jobs.push(job);
+          try { res[k] = { ok: await job.promise }; doneN += 1; pct[k] = 100; calc(); }
+          catch (e) { res[k] = { err: e }; if (e && (e.stopped || e.cancelled)) jobsStop = true; }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(AT_ONCE_FILES, ready.length) }, () => pump()));
+      let stopped = false;
+      const failed = [];
+      for (let k = 0; k < ready.length; k++) {
+        const r = res[k];
+        if (!r || r.err) {
+          if (r && r.err && (r.err.stopped || r.err.cancelled)) stopped = true;
+          else failed.push((ready[k].name || 'файл') + ': ' + ((r && r.err && r.err.message) || 'не принят'));
+        } else {
+          addAtt([upToAtt(r.ok, ready[k].name)]);
+        }
+      }
+      if (stopped) upErr = 'Загрузка отменена — файл не приложен.';
+      else if (failed.length) upErr = 'Не всё принялось. ' + failed.slice(0, 3).join('; ');
     } catch (err) {
       if (err && (err.stopped || err.cancelled)) {
         upErr = 'Загрузка отменена — файл не приложен.';
@@ -4254,7 +4336,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         upVerify = !!(err && err.needVerify);
       }
     }
-    upBusy = false; upPct = 0; upName = '';
+    upBusy = false; upPct = 0; upName = ''; upParts = null; upJob = null; upPaused = false;
   }
 
   /* ---------- файл перетащили в окно беседы ---------- */
@@ -4743,14 +4825,15 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      вместе с вашими куки. Файл приходит целиком, с расширением и сразу
      в загрузки — без новой вкладки. */
   async function grab(f, m) {
-    if (!f || !f.doc_id) { say('У этого файла нет ссылки для скачивания'); return; }
     say('Готовим ссылку…');
     const name = saveName(f);
-    /* Если служба отдаёт прямую ссылку — сразу готовим файл. */
-    const direct = f.raw || f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src || '';
-    if (direct) { say('Готовим файл…'); startDownload(api.blobUrl(direct, name, '', true), name, 0, dlHook); return; }
+    /* Ссылку берём тем же путём, что и показ справа: у файлов из беседы она
+       часто выдаётся, только если спросить её вместе с беседой и её вопросом.
+       Поэтому не ждём перезагрузки страницы — просим ссылку сразу и с теми же
+       номерами. */
+    const ctx = { chatId: chatId, queryId: (m && m.queryId) || '', toType: toTypeOf(f), filename: f.filename || f.title || '' };
     try {
-      const dlink = await api.fileDownload({ docId: f.doc_id, toType: toTypeOf(f), filename: f.filename || f.title || '' });
+      const dlink = await api.rawUrlOf(f, ctx);
       if (!dlink) { say('У этого файла нет ссылки для скачивания'); return; }
       const helper = api.blobUrl(dlink, f.filename || f.title || '', '', true);
       startDownload(helper, name, f.size, dlHook);
@@ -7284,9 +7367,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           {/if}
           {#if upBusy}
             <span class="mini up-line">
-              {#if upStage === 'hash'}Проверяем «{upName}» перед отправкой — {upPct}%
+              {#if upStage === 'hash'}Готовим «{upName}» к отправке — {upPct}% · считаем отпечатки
               {:else if upStage === 'finish'}Закрепляем «{upName}» в облаке…
-              {:else}Загружаем в облако «{upName}» — {upPct}%{/if}
+              {:else}Отправляем в облако «{upName}» — {upPct}%{#if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{/if}
               {#if upPaused} · пауза{/if}
             </span>
             {#if upJob && upStage !== 'finish'}
@@ -7297,7 +7380,12 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
               {/if}
               <button class="up-act" onclick={upCancel} title="Прервать передачу файла">Отменить</button>
             {/if}
-            {#if upStage !== 'finish'}<span class="mini">файл уходит в облако — в папку Upload</span>{/if}
+            {#if upStage === 'upload'}<span class="mini">файл уходит в облако — в папку Upload</span>{/if}
+          {:else if pendUp}
+            <span class="mini up-line">Перезагрузка страницы оборвала передачу «{pendUp.name}».
+              <button class="up-act" onclick={resumePending} title="Дошлём только недостающие части">Продолжить</button>
+              <button class="up-act" onclick={dropPending} title="Забыть эту передачу">Не продолжать</button>
+            </span>
           {:else if upErr}
             <span class="mini up-line bad">{upErr}</span>
           {:else if sayLine}

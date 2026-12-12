@@ -322,8 +322,10 @@
   let upJob = $state(null);
   let upPaused = $state(false);
   let upStage = $state('');
+  let upParts = $state(null);
   let upDone = $state(0);
   let upAll = $state(0);
+  let pendUp = $state(null);
 
   function pickFiles() {
     if (demo) { notice = 'В предпросмотре загрузка отключена — здесь только вид интерфейса.'; return; }
@@ -386,32 +388,72 @@
 
   function upPause() { if (upJob) { upJob.pause(); upPaused = true; } }
   function upResume() { if (upJob) { upJob.resume(); upPaused = false; } }
-  function upCancel() { if (upJob) { upJob.cancel(); upPaused = false; upStage = ''; } }
+  function upCancel() { if (upJob) { upJob.cancel(); upPaused = false; upStage = ''; upParts = null; } }
+
+  /* Перезагрузка страницы оборвала передачу — по записи из хранилища браузера
+     её можно дослать с того же места. */
+  async function resumePending() {
+    const rec = pendUp;
+    if (!rec || rec.size <= 0 || upBusy) return;
+    notice = ''; pendUp = null; upBusy = true; upAll = 1; upDone = 0; upPct = 0; upName = rec.name; upStage = 'hash'; upPaused = false; upParts = null;
+    const job = api.resumeUploadJob(rec, (p) => { if (p > upPct) upPct = Math.round(p); });
+    job.onStage((st, info) => { upStage = st; upParts = info || null; });
+    upJob = job;
+    try { await job.promise; upDone = 1; notice = 'Файл догружен в облако.'; }
+    catch (e) {
+      if (e && (e.stopped || e.cancelled)) { pendUp = null; notice = 'Загрузка отменена — файл не догружен.'; }
+      else { pendUp = rec; notice = (e && e.message) || 'Продолжить загрузку не вышло.'; }
+    }
+    upBusy = false; upPct = 0; upName = ''; upStage = ''; upParts = null; upJob = null; upAll = 0; upDone = 0;
+    await load();
+  }
+  function dropPending() {
+    const rec = pendUp; pendUp = null;
+    if (rec && rec.id) { try { api.dropPendingUpload(rec.id); } catch (e) { /* необязательно */ } }
+  }
 
   async function uploadList(files) {
     const list = Array.prototype.slice.call(files || []).filter((f) => f && (f.size || f.name));
     if (!list.length) return;
     if (demo) { notice = 'В предпросмотре загрузка отключена — здесь только вид интерфейса.'; return; }
     notice = '';
-    upBusy = true; upAll = list.length; upDone = 0; upPct = 0;
+    upBusy = true; upAll = list.length; upDone = 0; upPct = 0; upStage = 'hash'; upPaused = false; upParts = null;
     const failed = [];
     let stopped = false;
-    for (let i = 0; i < list.length; i += 1) {
-      const f = list[i];
-      upName = f.name || ('файл ' + (i + 1));
-      upPct = 0; upStage = 'hash'; upPaused = false;
-      const job = api.uploadFileJob(f, (p) => { upPct = p; }, dir);
-      job.onStage((st) => { upStage = st; });
-      upJob = job;
-      try {
-        await job.promise;
-        upDone += 1;
-      } catch (e) {
-        if (e && (e.stopped || e.cancelled)) { stopped = true; break; }
-        failed.push((f.name || 'файл') + ': ' + ((e && e.message) || 'не принят'));
-      } finally { upJob = null; upPaused = false; upStage = ''; }
-    }
-    upBusy = false; upPct = 0; upName = '';
+    /* Файлы отправляем разом, а не по одному: несколько передач идут
+       одновременно. Держим не больше нескольких сразу, чтобы связь не
+       захлебнулась. */
+    const pct = list.map(() => 0);
+    const jobs = [];
+    const calc = () => { upPct = list.length ? Math.round(pct.reduce((a, b) => a + b, 0) / list.length) : 0; };
+    upName = list.length > 1 ? (list.length + ' файлов') : (list[0].name || 'файл');
+    const group = {
+      pause() { jobs.forEach((j) => j.pause()); },
+      resume() { jobs.forEach((j) => j.resume()); },
+      cancel() { jobs.forEach((j) => j.cancel()); },
+      isPaused() { return jobs.some((j) => j.isPaused()); },
+      isStopped() { return jobs.some((j) => j.isStopped()); },
+      promise: null
+    };
+    upJob = group;
+    const AT_ONCE = 3;
+    let next = 0;
+    let jobsStop = false;
+    const pump = async () => {
+      for (;;) {
+        if (jobsStop) return;
+        const k = next; next += 1; if (k >= list.length) return;
+        const f = list[k];
+        if (list.length === 1) upName = f.name || 'файл';
+        const job = api.uploadFileJob(f, (p) => { if (p > pct[k]) pct[k] = Math.round(p); calc(); }, dir);
+        job.onStage((st, info) => { upStage = st; upParts = info || null; });
+        jobs.push(job);
+        try { await job.promise; upDone += 1; pct[k] = 100; calc(); }
+        catch (e) { if (e && (e.stopped || e.cancelled)) { stopped = true; jobsStop = true; } else failed.push((f.name || 'файл') + ': ' + ((e && e.message) || 'не принят')); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(AT_ONCE, list.length) }, () => pump()));
+    upBusy = false; upPct = 0; upName = ''; upStage = ''; upParts = null; upJob = null; upPaused = false;
     await load();
     const many = list.length > 1;
     if (stopped) notice = upDone
@@ -423,6 +465,8 @@
   }
 
   onMount(() => {
+    /* Перезагрузили страницу посреди передачи — предложим продолжить её. */
+    api.pendingUploads().then((list) => { if (list && list.length && !upBusy) pendUp = list[0]; }).catch(() => null);
     window.addEventListener('paste', onPaste);
     /* Тянуть рамку и отпускать кнопку мыши удобнее ловить на всём окне: курсор
        легко уходит за пределы списка. */
@@ -774,10 +818,10 @@
   {#if upBusy}
     <div class="up-flag">
       <span class="up-txt">
-        {#if upStage === 'hash'}Проверяем «{upName}» перед отправкой
+        {#if upStage === 'hash'}Готовим «{upName}» к отправке — считаем отпечатки
         {:else if upStage === 'finish'}Закрепляем «{upName}» в облаке…
-        {:else}Загружаем в облако («{title}»): {upName}{/if}
-        {upAll > 1 ? (' — ' + (upDone + 1) + ' из ' + upAll) : ''}{upPaused ? ' · пауза' : ''}
+        {:else}Отправляем в облако («{title}»): {upName}{#if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{/if}
+        {upAll > 1 ? (' — готово ' + upDone + ' из ' + upAll) : ''}{upPaused ? ' · пауза' : ''}
       </span>
       <span class="up-bar"><i style="width:{Math.max(2, Math.min(100, Math.round(upPct)))}%"></i></span>
       <span class="up-pct">{Math.round(upPct)}%</span>
@@ -789,6 +833,13 @@
         {/if}
         <button class="up-act" onclick={upCancel} title="Прервать передачу файла">Отменить</button>
       {/if}
+    </div>
+  {/if}
+
+  {#if pendUp && !upBusy}
+    <div class="demo-flag">Перезагрузка страницы оборвала передачу «{pendUp.name}».
+      <button class="up-act" onclick={resumePending} title="Дошлём только недостающие части">Продолжить</button>
+      <button class="up-act" onclick={dropPending} title="Забыть эту передачу">Не продолжать</button>
     </div>
   {/if}
 
