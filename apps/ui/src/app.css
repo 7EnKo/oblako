@@ -649,6 +649,11 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .up-line.bad{color:#ff9a9a}
 .up-link{font-size:12px;color:#9fc2ff;text-decoration:none;border-bottom:1px dashed rgba(159,194,255,.5)}
 .up-link:hover{color:#cfe0ff}
+/* Кнопки-действия в строке подсказки под полем ввода (перепаковка архива,
+   отказ от вложения): выглядят как ссылки, но это кнопки. */
+.up-act{font:inherit;font-size:12px;color:#9fc2ff;background:none;border:0;border-bottom:1px dashed rgba(159,194,255,.5);padding:0;margin-left:10px;cursor:pointer}
+.up-act:hover{color:#cfe0ff}
+.up-act:disabled{opacity:.65;cursor:default;color:#9fc2ff}
 .drop-mask{position:absolute;inset:0;z-index:70;display:grid;place-items:center;pointer-events:none;
   background:rgba(6,10,18,.72);backdrop-filter:blur(1px)}
 .drop-box{border:1.5px dashed rgba(77,132,255,.75);border-radius:16px;padding:22px 26px;font-size:14px;

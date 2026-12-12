@@ -18,6 +18,7 @@
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
     previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
     isMhtmlText, mhtmlToHtml, mhtmlNote, entryTextNow } from '../lib/preview.js';
+import { looksTar, tarToZip } from '../lib/repack.js';
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
   import mammoth from 'mammoth/mammoth.browser.js';
@@ -226,6 +227,9 @@
   let upName = $state('');
   let upPct = $state(0);
   let upErr = $state('');
+  /* Файл, который агент не принимает как есть (архив tar, снимок страницы
+     mhtml): держим его на виду и объясняем, что делать, вместо отправки наугад. */
+  let attNote = $state(null);
   /* Короткая строка-подсказка внизу беседы: что происходит сейчас. */
   let sayLine = $state('');
   let sayBusy = $state(false);
@@ -4134,6 +4138,30 @@
     return new File([blob], 'подборка ' + stamp + '.zip', { type: 'application/zip' });
   }
 
+  /* Уведомление о файле, который агент не принимает: объясняем причину и
+     предлагаем выход. Для архива tar выход один — перепаковать в zip. */
+  function dropAttNote() { attNote = null; }
+
+  async function attachAsZip() {
+    const n = attNote;
+    if (!n || n.busy || !n.file) return;
+    attNote = { ...n, busy: true, text: 'Перепаковываю «' + n.name + '» в zip…' };
+    try {
+      const zip = await tarToZip(n.file, (s) => {
+        if (attNote) attNote.text = 'Перепаковываю «' + n.name + '» в zip (' + s + ')…';
+      });
+      attNote = null;
+      upErr = ''; upBusy = true; upPct = 0; upName = zip.name;
+      say('Архив «' + n.name + '» перепаковал в «' + zip.name + '» (' + sizeText(zip.size) + ') — прикладываю его: zip агент принимает.', true);
+      const r = await api.uploadFile(zip, (p) => { upPct = p; });
+      addAtt([upToAtt(r, zip.name)]);
+    } catch (e) {
+      attNote = { kind: 'tar', file: n.file, name: n.name, busy: false,
+        text: 'Этот архив перепаковать не удалось (' + ((e && e.message) || 'ошибка') + '). Приложите, пожалуйста, zip из него вручную — такой формат агент принимает.' };
+    }
+    upBusy = false; upPct = 0; upName = '';
+  }
+
   async function upLocal(files) {
     if (upBusy) return;
     let list = (files || []).filter((f) => f && f.name);
@@ -4150,17 +4178,33 @@
         list = list.slice(0, UP_MANY);
       }
       for (let f of list) {
+        /* Архивы tar агент не читает: служба отвечает отказом, и вопрос не
+           уходит. Не тащим такой файл по сети впустую — спрашиваем заранее
+           и предлагаем перепаковать в zip. */
+        if (await looksTar(f)) {
+          attNote = { kind: 'tar', file: f, name: f.name, busy: false,
+            text: 'Файл «' + f.name + '» агенту не отправить: архивы tar (и .tgz) служба не принимает — отвечает отказом. Могу перепаковать его в .zip: такой формат проходит.' };
+          upErr = ''; upBusy = false; upPct = 0; upName = ''; upVerify = false;
+          return;
+        }
         if (/\.(mhtml|mht)$/i.test(String(f.name || ''))) {
+          /* Снимок страницы mhtml агент тоже не принимает, но его можно
+             превратить в обычный html, вшив ресурсы внутрь. Об этом и говорим. */
+          attNote = { kind: 'mhtml', file: f, name: f.name, busy: false,
+            text: 'Файл «' + f.name + '» как есть агенту не отправить: снимок страницы mhtml служба не принимает. Преобразую его в обычный html, вшив внутрь картинки и стили.' };
           try {
             const asHtml = await mhtmlToHtmlFile(f);
             if (asHtml) {
-              say('Страницу mhtml превратил в обычный html' + (mhtmlLastInline ? ' — вшил внутрь ' + mhtmlLastInline + ' файлов' : '') + ' — отправляю как ' + asHtml.name);
+              attNote = { kind: 'mhtml', file: asHtml, name: asHtml.name, busy: false,
+                text: 'Снимок «' + f.name + '» превратил в «' + asHtml.name + '»' + (mhtmlLastInline ? ' и вшил внутрь ' + mhtmlLastInline + ' файлов' : '') + ' — прикладываю html: его агент принимает.' };
               f = asHtml;
             } else {
-              say('В mhtml не нашёл саму страницу — отправляю файл как есть');
+              attNote = { kind: 'mhtml', file: f, name: f.name, busy: false,
+                text: 'В снимке «' + f.name + '» не нашлось самой страницы — прикладываю файл как есть, но агент может его не принять.' };
             }
           } catch (e) {
-            say('Mhtml не разобрался — отправляю файл как есть');
+            attNote = { kind: 'mhtml', file: f, name: f.name, busy: false,
+              text: 'Снимок «' + f.name + '» не разобрался — прикладываю файл как есть, но агент может его не принять.' };
           }
         }
         upName = f.name;
@@ -7189,6 +7233,16 @@
           ></textarea>
         </div>
         <div class="composer-foot">
+          {#if attNote}
+            <span class="mini up-line bad">{attNote.text}
+              {#if attNote.kind === 'tar'}
+                <button class="up-act" onclick={attachAsZip} disabled={attNote.busy}>{attNote.busy ? 'Перепаковываю…' : 'Перепаковать в .zip и приложить'}</button>
+                <button class="up-act" onclick={dropAttNote} disabled={attNote.busy}>Не прикладывать</button>
+              {:else}
+                <button class="up-act" onclick={dropAttNote}>Понятно</button>
+              {/if}
+            </span>
+          {/if}
           {#if upBusy}
             <span class="mini up-line">Загружаем «{upName}» — {upPct}%</span>
           {:else if upErr}
