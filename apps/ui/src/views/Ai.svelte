@@ -232,6 +232,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let upPaused = $state(false);
   let upStage = $state('');
   let upParts = $state(null);
+  let upFiles = $state(null);            /* сколько файлов уже ушло, когда отправляем сразу несколько */
   let upErr = $state('');
   /* Файл, который агент не принимает как есть (архив tar, снимок страницы
      mhtml): держим его на виду и объясняем, что делать, вместо отправки наугад. */
@@ -4226,7 +4227,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (upBusy) return;
     let list = (files || []).filter((f) => f && f.name);
     if (!list.length) return;
-    upErr = ''; upBusy = true; upPct = 0; upVerify = false; upStage = 'hash'; upParts = null;
+    upErr = ''; upBusy = true; upPct = 0; upVerify = false; upStage = 'hash'; upParts = null; upFiles = null;
     try {
       if (list.length > UP_MANY) {
         upName = 'сборка архива';
@@ -4287,7 +4288,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       const pct = ready.map(() => 0);
       let doneN = 0;
       const calc = () => { upPct = ready.length ? Math.round(pct.reduce((a, b) => a + b, 0) / ready.length) : 0; };
-      if (ready.length > 1) upName = ready.length + ' файлов';
+      if (ready.length > 1) { upName = ready.length + ' файлов'; upFiles = { done: 0, total: ready.length }; }
       const jobs = [];
       const group = {
         pause() { jobs.forEach((j) => j.pause()); },
@@ -4310,7 +4311,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           const job = api.uploadFileJob(f, (p) => { if (p > pct[k]) pct[k] = Math.round(p); calc(); });
           job.onStage((st, info) => { upStage = st; upParts = info || null; });
           jobs.push(job);
-          try { res[k] = { ok: await job.promise }; doneN += 1; pct[k] = 100; calc(); }
+          try { res[k] = { ok: await job.promise }; doneN += 1; if (upFiles) upFiles = { done: doneN, total: ready.length }; pct[k] = 100; calc(); }
           catch (e) { res[k] = { err: e }; if (e && (e.stopped || e.cancelled)) jobsStop = true; }
         }
       };
@@ -4336,7 +4337,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         upVerify = !!(err && err.needVerify);
       }
     }
-    upBusy = false; upPct = 0; upName = ''; upParts = null; upJob = null; upPaused = false;
+    upBusy = false; upPct = 0; upName = ''; upParts = null; upFiles = null; upJob = null; upPaused = false;
   }
 
   /* ---------- файл перетащили в окно беседы ---------- */
@@ -7369,7 +7370,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <span class="mini up-line">
               {#if upStage === 'hash'}Готовим «{upName}» к отправке — {upPct}% · считаем отпечатки
               {:else if upStage === 'finish'}Закрепляем «{upName}» в облаке…
-              {:else}Отправляем в облако «{upName}» — {upPct}%{#if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{/if}
+              {:else}Отправляем в облако «{upName}» — {upPct}%{#if upFiles}{' · '}готово {upFiles.done} из {upFiles.total} файлов{:else if upParts}{' · '}частей {upParts.done} из {upParts.total} готово{#if upParts.busy}, ещё {upParts.busy} идут{/if}{/if}{/if}
               {#if upPaused} · пауза{/if}
             </span>
             {#if upJob && upStage !== 'finish'}
