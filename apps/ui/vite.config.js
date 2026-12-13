@@ -1,0 +1,19 @@
+import { sveltekit } from '@sveltejs/kit/vite';
+import { defineConfig } from 'vite';
+
+/* Отметка сборки идёт в заголовок окна: иначе по вкладке не видно, что на сайте
+   уже новая версия. По умолчанию отметку ставит сама сборка (номер меняется
+   каждый раз). Если нужно повторить уже выложенную сборку байт в байт, отметку
+   можно задать снаружи: BUILD_STAMP="02.12 08:27" npm run build. */
+const d = new Date();
+const pad = (n) => String(n).padStart(2, '0');
+const ver = process.env.APP_VER || '161';
+const build = process.env.BUILD_STAMP ||
+  ([pad(d.getDate()), pad(d.getMonth() + 1)].join('.') +
+  ' ' + [pad(d.getHours()), pad(d.getMinutes())].join(':'));
+
+export default defineConfig({
+  plugins: [sveltekit()],
+  define: { __BUILD__: JSON.stringify(build), __VER__: JSON.stringify(ver) },
+  build: { sourcemap: true }
+});
