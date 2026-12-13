@@ -1,0 +1,11 @@
+[Unit]
+Description=Публичные ссылки на файлы облака (короткий адрес на сам файл)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/tb-share.py
+Restart=always
+User=root
+
+[Install]
+WantedBy=multi-user.target

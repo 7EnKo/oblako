@@ -1,0 +1,15 @@
+[Unit]
+Description=Учёт аккаунтов зеркала (показ списка и переключение)
+After=network.target nginx.service
+Wants=nginx.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/tb-accounts.py serve
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
