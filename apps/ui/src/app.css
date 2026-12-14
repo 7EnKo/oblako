@@ -953,3 +953,52 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .share-qr.tight .share-qr-pic{width:140px;height:140px}
 .share-qr.tight .share-qr-btns{justify-content:center}
 @media (max-width:640px){.share-qr{flex-direction:column}.share-qr-pic{width:130px;height:130px}}
+
+/* Что показываем всегда: значок «⋯» появляется только там, где нет наведения. */
+.t-more{display:none;align-items:center;justify-content:center;width:30px;height:30px;border-radius:9px;
+  border:1px solid var(--line-2);background:rgba(8,12,20,.72);color:var(--text-2);font-size:16px;line-height:1;cursor:pointer}
+
+/* --- вид на телефоне: то же устройство, но пригодное для пальца --------- */
+@media (max-width: 700px) {
+  /* Значок поиска задаём числом: иначе он раздувается вместе со шрифтами. */
+  .search > span { font-size: 18px; line-height: 1; }
+  .search { padding: 8px 12px; min-width: 0; }
+  /* Плитки — две в ряд, как в оригинальном клиенте на телефоне. Когда плитка
+     одна в строке, страница растягивается на десятки экранов. */
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; --tile-thumb: 104px; }
+  /* Поля не мельче 16: иначе телефон при нажатии сам увеличивает вид. */
+  input, textarea, select { font-size: 16px; }
+  .mini { font-size: 13px; }
+  /* Действия объекта — по нажатию значка «⋯», а не ворохом поверх превью. */
+  .t-more { display: inline-flex; width: 34px; height: 34px; }
+  .tile .t-act.on { position: static; margin-top: 6px; opacity: 1; }
+  .tile .t-btn { width: 34px; height: 34px; }
+  /* Переключатели беседы — одной прокручиваемой полосой, чтобы не лежать
+     поверх текста и не занимать пол экрана. */
+  .head-btns { position: static; flex-wrap: nowrap; overflow-x: auto; padding: 6px 10px; gap: 6px; }
+  .head-btns .chip { flex: 0 0 auto; }
+}
+/* На телефоне панель «Мои вопросы» больше не двигает беседу: убранная с глаз
+   панель шириной 2 пикселя занимала 292 точки в высоту и столбла беседу вниз,
+   а сверху оставалось пустое поле на пол-экрана. Теперь она лежит поверх
+   беседы и открывается по нажатию, как в мобильных приложениях. */
+@media (max-width: 900px) {
+  .ai-wrap { position: relative; }
+  .msg-side { position: absolute; top: 0; left: 0; z-index: 6; height: 100%; width: 0; overflow: hidden; }
+  .msg-side.open { width: min(88vw, 320px); box-shadow: 0 12px 40px rgba(0,0,0,.55); background: var(--panel); }
+
+  /* Шапка беседы: на телефоне заголовок и кнопки больше не делят одну строку,
+     иначе «ИИ-агент» перекрывалось плашками «Показ: … строк» и «Сообщения».
+     Кнопки уезжают в отдельную прокручиваемую полосу. */
+  .chat-head { flex-direction: column; align-items: stretch; gap: 8px; }
+  .who { min-width: 0; flex: 1 1 auto; }
+  .head-btns { width: 100%; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+  .head-btns > * { flex: 0 0 auto; }
+}
+
+/* На устройствах с касанием подсказки про клавиши не нужны. */
+@media (pointer: coarse) {
+  .kbd-hint { display: none; }
+  .tile .t-act { opacity: 0; }
+  .tile .t-act.on { opacity: 1; }
+}

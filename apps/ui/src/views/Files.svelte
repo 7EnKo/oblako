@@ -54,6 +54,8 @@
   /* Отметка для тех значков, что не отдались напрямую с узла раздачи: для
      них повторяем показ через наш путь. */
   let thumbVia = $state({});
+  /* Какой объект сейчас показывает свои действия (на телефоне — по значку «⋯»). */
+  let actOpen = $state(null);
 
   async function load() {
     loading = true;
@@ -969,7 +971,10 @@
                  отметка объектов, они убраны: работа идёт сразу с набором, а
                  отметка ставится флажком в углу. -->
             {#if !selection}
-              <div class="t-act">
+              <button class="t-more" aria-label="Действия с объектом"
+                      title="Открыть, переименовать, копировать, переместить, удалить, скачать, поделиться"
+                      onclick={() => (actOpen = actOpen === item.fs_id ? null : item.fs_id)}>⋯</button>
+              <div class="t-act" class:on={actOpen === item.fs_id}>
                 {#if trash}
                   <button class="t-btn" title="Вернуть из корзины на прежнее место" onclick={() => doRestore([item])}>↩</button>
                   <button class="t-btn danger" title="Убрать из корзины окончательно — вернуть будет нельзя" onclick={() => openGone([item], false)}>🗑</button>

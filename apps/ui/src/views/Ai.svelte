@@ -7485,7 +7485,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <span class="mini up-line">{#if sayBusy}<span class="spin"></span>{/if}{sayLine}</span>
             {#if upVerify}<a class="up-link" href="#/files" target="_blank" rel="noopener">Открыть облако и загрузить там</a>{/if}
           {:else}
-            <span class="mini">Enter — отправить · Shift+Enter — новая строка · Esc — остановить</span>
+            <span class="mini kbd-hint">Enter — отправить · Shift+Enter — новая строка · Esc — остановить</span>
           {/if}
           {#if leftChars < 200 && !upBusy && !upErr}<span class="mini">осталось {leftChars}</span>{/if}
           <span class="att-wrap">
