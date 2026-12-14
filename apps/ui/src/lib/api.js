@@ -1177,19 +1177,29 @@ function hardFail(status) {
 
 /* ---------- ИИ-агент ---------- */
 
-/* Общие параметры списка бесед — те же, что использует сам сайт. */
+/* Общие параметры списка бесед — те же, что использует сам сайт.
+   Размер порции — 100: служба отдаёт за раз до ста записей, а всё, что
+   больше (проверено на 200 и выше), она молча срезает до тридцати — то есть
+   чем больше просишь, тем меньше получаешь. Раньше здесь стояло 20, поэтому
+   в панели всегда было видно только 20 самых свежих бесед. */
 const REC_Q = {
   app_id: 250528, web: 1, channel: 'dubox', clienttype: 0, lang: 'ru',
-  client: 'web', pass_version: '2.8', clientfrom: 'h5', page_size: 20, cursor: ''
+  client: 'web', pass_version: '2.8', clientfrom: 'h5', page_size: 100, cursor: ''
 };
 
-/* Прошлые беседы из аккаунта. */
-export async function recordList() {
-  if (demoToggle) return [];
-  const data = await call('/ai/proxy/record/list', REC_Q);
+/* Прошлые беседы из аккаунта. Служба отдаёт их страницами: вместе с
+   записями приходит метка следующей страницы (next_cursor) и признак,
+   что за ней есть ещё (has_more). Раньше мы брали одну первую страницу,
+   поэтому в панели всегда стояли только 20 самых свежих бесед.
+   Теперь метка возвращается вызывающему: по ней читается следующая страница. */
+export async function recordList(cursor) {
+  if (demoToggle) return { list: [], nextCursor: '', hasMore: false };
+  const q = cursor ? Object.assign({}, REC_Q, { cursor: String(cursor) }) : REC_Q;
+  const data = await call('/ai/proxy/record/list', q);
   if (data && data.errno && data.errno !== 0) { const e = new Error(aiFriendly(data)); e.errno = data.errno; throw e; }
-  const arr = (data && data.data && data.data.record_list) || [];
-  return arr
+  const box = (data && data.data) || {};
+  const arr = box.record_list || [];
+  const list = arr
     .map((x) => x.record || x)
     .filter((r) => r && (r.feature_type === undefined || r.feature_type === 15))
     .map((r) => ({
@@ -1198,6 +1208,14 @@ export async function recordList() {
       at: (r.time || 0) * 1000
     }))
     .filter((r) => r.chatId);
+  const next = box.next_cursor ? String(box.next_cursor) : '';
+  return {
+    list: list,
+    nextCursor: next,
+    /* Метка без записей — признак конца списка: просить следующую страницу
+       уже бессмысленно. */
+    hasMore: !!box.has_more && !!next && list.length > 0
+  };
 }
 
 /* Переписка одной беседы. Сайт отдаёт её страницами по 20 сообщений,
@@ -2876,7 +2894,10 @@ export async function findChatByQuestion(question, tries) {
   const want = clean(question);
   if (!want) return null;
   let list = [];
-  try { list = await recordList(); } catch (e) { return null; }
+  try {
+    const res = await recordList();
+    list = Array.isArray(res) ? res : ((res && res.list) || []);
+  } catch (e) { return null; }
   const picks = list.slice(0, Math.max(1, tries || 4));
   for (const c of picks) {
     try {

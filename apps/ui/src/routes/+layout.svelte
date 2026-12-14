@@ -28,6 +28,18 @@
 
   let me = $state(null);
   let navOpen = $state(false);
+  /* Панель слева — это ещё и прокручиваемый список бесед. Когда прокрутка
+     доходит до низа, сразу просим следующую страницу: на телефоне палец
+     упирается в низ раньше, чем человек успевает найти кнопку. */
+  let sideEl = $state(null);
+  function onSideScroll() {
+    const el = sideEl;
+    const nav = $chatNav;
+    if (!el || !nav || !nav.more || nav.busy) return;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
+      try { nav.loadMore(); } catch (e) { /* сторона панели сама повторит попытку */ }
+    }
+  }
   /* Беседа ИИ-агента, которую держим открытой при переходах по разделам. */
   let aiChat = $state('');
   /* Заходили ли уже на ИИ-агента: собираем его только после первого захода,
@@ -371,7 +383,7 @@
 </svelte:head>
 
 <div class="shell" class:ai-route={route.name === 'ai'}>
-  <aside class="side" class:open={navOpen}>
+  <aside class="side" class:open={navOpen} bind:this={sideEl} onscroll={onSideScroll}>
     <div class="brand">
       <!-- Иконка выбора аккаунта: переехала сюда из шапки, на место облачка —
            рядом со словами «Моё облако». Список раскрывается под ней. -->
@@ -500,6 +512,15 @@
             {/if}
           </div>
         {/each}
+        {#if $chatNav.more}
+          <button class="mini-btn wide" disabled={$chatNav.busy} onclick={$chatNav.loadMore}
+                  title="Показать следующие беседы из аккаунта">
+            {$chatNav.busy ? 'Показываю ещё…' : 'Показать ещё беседы'}
+          </button>
+        {/if}
+        {#if $chatNav.limit}
+          <div class="chats-limit">Показаны последние {$chatNav.total} бесед — глубже служба историю не отдаёт</div>
+        {/if}
         {#if !$chatNav.items.length}
           <div class="ai-empty">Пока пусто. Нажмите «+», чтобы начать беседу.</div>
         {/if}

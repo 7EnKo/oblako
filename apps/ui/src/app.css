@@ -341,6 +341,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .mini-btn:hover{border-color:var(--line-2)}
 .mini-btn.tiny{padding:2px 7px;font-size:12px;border-radius:8px}
 .mini-btn.wide{width:calc(100% - 16px);margin:8px;text-align:center}
+.mini-btn:disabled{opacity:.55;cursor:default}
+.chats-limit{margin:6px 8px 10px;font-size:12px;line-height:1.35;color:var(--muted);text-align:center}
 .bubble-wrap{display:flex;flex-direction:column;max-width:min(720px,80%)}
 .bubble-wrap .bubble{max-width:none}
 .msg.user .bubble-wrap{align-items:flex-end}

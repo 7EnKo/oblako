@@ -116,6 +116,20 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let busy = $state(false);
   let gate = $state('');
   let loadingHistory = false;
+  /* Список бесед для левой панели: служба отдаёт его порцией до ста
+     записей и вместе с ней сообщает, что за ней есть ещё. */
+  let listCursor = $state('');
+  let listHasMore = $state(false);
+  let listBusy = $state(false);
+  /* Служба отдаёт список бесед до сотни записей за раз и сообщает, что за
+     ними есть ещё (has_more), но курсор продолжения не принимает: на все
+     попытки — и по курсору, и по отсечке по времени, и запросом большего
+     размера — приходит пустой список. Признак «дальше служба не отдаёт»
+     ставим после такой пустой попытки, чтобы человек видел предел, а не
+     молча упирался в него. */
+  let listDead = $state(false);
+  /* Номера бесед, уже подтверждённые службой (со всех догруженных страниц). */
+  let listLive = [];
   let histPage = 1;
   let histHasMore = $state(false);
   let histBusy = $state(false);
@@ -667,11 +681,19 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           }
         }
       }
-      const records = await api.recordList();
+      const page = await api.recordList('');
+      const records = (page && page.list) || [];
       gate = '';
+      listCursor = (page && page.nextCursor) || '';
+      listHasMore = !!(page && page.hasMore);
+      listDead = false;
+      /* Список читаем заново с самого начала: подтверждения по беседам
+         собираем только по показанным страницам. */
+      listLive = [];
       const live = [];
       records.forEach((r) => {
         live.push(r.chatId);
+        listLive.push(r.chatId);
         const same = dialogs.filter((d) => d.chatId && d.chatId === r.chatId)[0];
         if (same) {
           if (!same.msgs || !same.msgs.length) same.title = r.title || same.title;
@@ -694,8 +716,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         fromCopyChats = [];
       }
       /* Обновляем свою копию оглавления — на следующий вход панель
-         наполнится из неё. */
-      api.writeChatList(records);
+         наполнится из неё. Пишем весь известный список, а не только первую
+         страницу: иначе догруженные беседы пропадали бы после перезагрузки. */
+      api.writeChatList(dialogs.filter((d) => d.chatId).map((d) => ({ chatId: d.chatId, title: d.title, at: d.at })));
       dialogs = dialogs.slice();
     } catch (e) {
       if (!demo) gate = (e && e.message) ? e.message : 'Не получилось загрузить прошлые беседы';
@@ -703,6 +726,45 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       loadingHistory = false;
       /* Список пришёл — теперь можно открыть беседу из адреса. */
       tryOpenPending();
+    }
+  }
+
+  /* Догрузка следующей страницы списка бесед. Служба отдаёт список
+     страницами по 20 записей; вместе с каждой страницей приходит метка
+     следующей. Просим её, когда человек дошёл до низа панели или нажал
+     «Показать ещё беседы». */
+  async function loadMoreChats() {
+    if (demo || listBusy || !listCursor) return;
+    listBusy = true;
+    try {
+      const page = await api.recordList(listCursor);
+      const records = (page && page.list) || [];
+      listCursor = (page && page.nextCursor) || '';
+      listHasMore = !!(page && page.hasMore);
+      const fresh = [];
+      records.forEach((r) => {
+        listLive.push(r.chatId);
+        const same = dialogs.filter((d) => d.chatId && d.chatId === r.chatId)[0];
+        if (same) {
+          if (!same.msgs || !same.msgs.length) same.title = r.title || same.title;
+          same.at = same.at || r.at;
+          same.remote = true;
+          delete same.fromCopy;
+          return;
+        }
+        fresh.push({ id: 's' + r.chatId, chatId: r.chatId, title: r.title, at: r.at, remote: true, loaded: false, msgs: [] });
+      });
+      /* Пустая порция при признаке «есть ещё»: служба дальше беседы не отдаёт.
+         Не прячем это молча — ставим отметку, по ней панель говорит своё. */
+      if (!fresh.length) listDead = true; else listDead = false;
+      if (fresh.length) dialogs = dialogs.concat(fresh);
+      /* Оглавление на устройстве держим в согласии с показанным списком. */
+      api.writeChatList(dialogs.filter((d) => d.chatId).map((d) => ({ chatId: d.chatId, title: d.title, at: d.at })));
+      dialogs = dialogs.slice();
+    } catch (e) {
+      gate = (e && e.message) ? e.message : 'Не получилось показать ещё беседы';
+    } finally {
+      listBusy = false;
     }
   }
 
@@ -6358,7 +6420,15 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       currentId: currentId,
       pick: openDialog,
       create: newChat,
-      remove: removeDialog
+      remove: removeDialog,
+      /* Догрузка списка: «есть ещё» показывает панель, «идёт догрузка»
+         гасит повторные нажатия. Когда служба уже уперлась в свой предел,
+         вместо кнопки панель показывает одну спокойную строку. */
+      more: listHasMore && !listDead,
+      limit: listDead,
+      total: ordered.length,
+      busy: listBusy,
+      loadMore: loadMoreChats
     });
     msgNav.set({
       open: msgOpen,
