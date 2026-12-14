@@ -6933,31 +6933,31 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       </div>
       <div class="head-btns">
         {#if staleBuild}
-          <button class="chip on" title="На сайте уже новый выпуск: нажмите, чтобы открыть его" onclick={() => location.reload()}>
-            Обновить до {staleBuild}
+          <button class="chip icon-only on" title="На сайте уже новый выпуск: нажмите, чтобы открыть его" aria-label="Обновить выпуск" onclick={() => location.reload()}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 12a8.5 8.5 0 1 1-2.4-5.9"/><path d="M20.5 3.8v4.7h-4.7"/></svg>
           </button>
         {:else if buildTag}
-          <button class="chip" title="Какая сборка сейчас открыта в браузере. Если номер не меняется после обновления страницы — браузер показывает прежний выпуск" onclick={() => location.reload()}>
-            Сборка {buildTag}
+          <button class="chip icon-only" title="Какая сборка сейчас открыта в браузере. Если номер не меняется после обновления страницы — браузер показывает прежний выпуск" aria-label="Текущий выпуск" onclick={() => location.reload()}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5V5.6A1.6 1.6 0 0 1 5.6 4h6.9L20 11.5 12.5 19 4 12.5Z"/><circle cx="8.6" cy="8.6" r="1.3"/></svg><span class="num">{buildTag}</span>
           </button>
         {/if}
-        <button class="chip" title="Сколько строк беседы показывать сразу после перезагрузки: 5 вопросов и 5 ответов (по умолчанию), больше или меньше. Больше — сразу видно больше, но и памяти под ответы занимает больше; остальное ждёт в запасе под кнопкой «Загрузить ещё»" onclick={toggleShowRows}>
-          Показ: {showRows} строк
+        <button class="chip icon-only" title="Сколько строк беседы показывать сразу после перезагрузки: 5 вопросов и 5 ответов (по умолчанию), больше или меньше. Больше — сразу видно больше, но и памяти под ответы занимает больше; остальное ждёт в запасе под кнопкой «Загрузить ещё»" aria-label="Показ строк беседы" onclick={toggleShowRows}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span class="num">{showRows}</span>
         </button>
-        <button class="chip" class:on={!partialLoad} title="Как показывать загружаемые сообщения. Сразу: строки видны, как только служба отдала порцию, а ответы и файлы догружаются в фоне. Целиком: порция дочитывается полностью и только потом показывается одним куском" onclick={togglePartial}>
-          Сообщения: {partialLoad ? 'сразу' : 'целиком'}
+        <button class="chip icon-only" class:on={!partialLoad} title="Как показывать загружаемые сообщения. Сразу: строки видны, как только служба отдала порцию, а ответы и файлы догружаются в фоне. Целиком: порция дочитывается полностью и только потом показывается одним куском" aria-label="Вид загрузки сообщений" onclick={togglePartial}>
+          {#if partialLoad}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" fill="currentColor" stroke="none"><path d="M13 2.5 4.5 14H11l-1 7.5L18.5 10H12l1-7.5Z"/></svg>{:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3.5 8 12 13l8.5-5L12 3Z"/><path d="M3.5 13.5 12 18.5l8.5-5"/></svg>{/if}
         </button>
-        <button class="chip" class:on={devOpen} title="Панель разработчика: откуда взят каждый ответ беседы и сколько это заняло" onclick={toggleDev}>
-          Источники
+        <button class="chip icon-only" class:on={devOpen} title="Панель разработчика: откуда взят каждый ответ беседы и сколько это заняло" aria-label="Источники ответов" onclick={toggleDev}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.6v.6"/></svg>
         </button>
-        <button class="chip" title="Язык названий шагов: русский или как присылает служба" onclick={toggleStepLang}>
-          Шаги: {stepLang === 'ru' ? 'Рус' : 'Ориг'}
+        <button class="chip icon-only" title="Язык названий шагов: русский или как присылает служба" aria-label="Язык названий шагов" onclick={toggleStepLang}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c3 3.6 3 13.4 0 17-3-3.6-3-13.4 0-17Z"/></svg>
         </button>
-        <button class="chip" title="Раскрыть или сжать все блоки размышлений сразу" onclick={toggleThinkAll}>
-          {anyThinkClosed() ? 'Развернуть всё' : 'Свернуть всё'}
+        <button class="chip icon-only" title="Раскрыть или сжать все блоки размышлений сразу" aria-label="Развернуть или свернуть размышления" onclick={toggleThinkAll}>
+          {#if anyThinkClosed()}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5 12 6.5l4 4M8 13.5l4 4 4-4"/></svg>{:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6.5 12 10.5l4-4M8 17.5l4-4 4 4"/></svg>{/if}
         </button>
-        <button class="chip" title="Как показывать файлы ответа: без повторов или ровно как перечисляет служба" onclick={toggleFileView}>
-          Файлы: {origFiles ? 'как в оригинале' : 'без повторов'}
+        <button class="chip icon-only" title="Как показывать файлы ответа: без повторов или ровно как перечисляет служба" aria-label="Вид списка файлов" onclick={toggleFileView}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.8h7L18 8.6v11.6H6V3.8Z"/><path d="M13 3.8v4.8h5"/></svg>
         </button>
         {#if pv && !pvOpen}
           <button class="icon-btn" title="Показать просмотр" onclick={showPreview}>
@@ -7415,13 +7415,6 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         {/each}
         {#if vOn && vBot > 0}<div class="virt-pad" style="height:{vBot}px"></div>{/if}
 
-        {#if messages.length <= 1 && !demo}
-          <div class="suggest">
-            {#each SUGGEST as s}
-              <button class="chip" onclick={() => send(s)}>{s}</button>
-            {/each}
-          </div>
-        {/if}
       </div>
 
       <div class="composer">

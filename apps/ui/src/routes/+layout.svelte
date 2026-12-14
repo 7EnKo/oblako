@@ -370,7 +370,7 @@
   <meta name="color-scheme" content="dark" />
 </svelte:head>
 
-<div class="shell">
+<div class="shell" class:ai-route={route.name === 'ai'}>
   <aside class="side" class:open={navOpen}>
     <div class="brand">
       <!-- Иконка выбора аккаунта: переехала сюда из шапки, на место облачка —

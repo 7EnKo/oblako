@@ -1051,3 +1051,23 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
                       background: rgba(10,13,18,.72); border: 1px solid var(--line); backdrop-filter: blur(6px); }
   .top.slim + .body .chat-head { padding-left: 60px; }
 }
+
+
+/* Кнопки шапки беседы: значки вместо слов, состояние видно по подсветке. */
+.chip.icon-only{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:7px 10px}
+.chip svg{display:block;width:15px;height:15px;flex:0 0 auto}
+.chip .num{font-size:11.5px;line-height:1;opacity:.85}
+
+/* Телефон: у беседы своя прокрутка — шапка на месте, едут сообщения;
+   боковое меню прокручивается; окно ужимается под экранную клавиатуру. */
+@media (max-width: 900px) {
+  .shell.ai-route{height:100dvh;overflow:hidden}
+  .shell.ai-route .main{height:100%;min-height:0}
+  .shell.ai-route .body.ai-body{flex:1;min-height:0;overflow:hidden;padding:0}
+  .shell.ai-route .ai-pane,.shell.ai-route .ai-wrap{height:100%;min-height:0}
+  .shell.ai-route .chat{height:100%;min-height:0}
+  .shell.ai-route .chat-log{flex:1;max-height:none;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+  .shell.ai-route .chat-head{position:relative;z-index:4}
+  .shell.ai-route .composer{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+  .side{height:100dvh;max-height:100dvh;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+}
