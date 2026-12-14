@@ -1040,3 +1040,14 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   .ai-name, .ai-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .head-btns { flex: 1 1 auto; min-width: 0; }
 }
+
+/* На разделе беседы верхняя панель держала только кнопку меню и отнимала
+   целую полосу сверху. Теперь это небольшая плавающая кнопка: полоса исчезла,
+   а меню по-прежнему под рукой при прокрутке. */
+@media (max-width: 900px) {
+  .top.slim { position: fixed; top: 10px; left: 10px; z-index: 8; display: block; width: auto;
+              padding: 0; gap: 0; background: none; backdrop-filter: none; border: 0; }
+  .top.slim .burger { width: 44px; height: 44px; border-radius: 12px;
+                      background: rgba(10,13,18,.72); border: 1px solid var(--line); backdrop-filter: blur(6px); }
+  .top.slim + .body .chat-head { padding-left: 60px; }
+}
