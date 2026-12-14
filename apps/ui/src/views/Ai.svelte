@@ -6926,9 +6926,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         <div class="ai-mark">AI</div>
         <div>
           <div class="ai-name">ИИ-агент</div>
-          <div class="ai-sub">
-            {#if busy}печатает ответ…{:else if gate}нужен вход в аккаунт{:else}готов помочь{/if}
-          </div>
+          {#if busy || gate}
+            <div class="ai-sub">{#if busy}печатает ответ…{:else}нужен вход в аккаунт{/if}</div>
+          {/if}
         </div>
       </div>
       <div class="head-btns">
@@ -7443,7 +7443,6 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             oninput={grow}
             placeholder={busy ? 'Дождитесь ответа или нажмите «Остановить» (или Esc)…' : 'Напишите вопрос или задачу…'}
             rows="3"
-            maxlength="2000"
             use:growAction
           ></textarea>
         </div>

@@ -835,37 +835,58 @@
   {#if !error}
     <div class="tools">
       <div class="tools-l">
-        <span class="lbl">Порядок</span>
         <div class="seg">
-          <button class:on={sort === 'time'} onclick={() => setSort('time')} title="Сначала новые; щёлкните ещё раз — перевернётся">по дате {sort === 'time' ? (asc ? '↑' : '↓') : ''}</button>
-          <button class:on={sort === 'name'} onclick={() => setSort('name')} title="По названию; щёлкните ещё раз — перевернётся">по имени {sort === 'name' ? (asc ? '↑' : '↓') : ''}</button>
-          <button class:on={sort === 'size'} onclick={() => setSort('size')} title="По размеру; щёлкните ещё раз — перевернётся">по размеру {sort === 'size' ? (asc ? '↑' : '↓') : ''}</button>
+          <button class="icon-only" class:on={sort === 'time'} onclick={() => setSort('time')} title="Сначала новые; щёлкните ещё раз — перевернётся" aria-label="Порядок по дате">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5l3.2 2"/></svg>
+            {#if sort === 'time'}<span class="dir">{asc ? '↑' : '↓'}</span>{/if}
+          </button>
+          <button class="icon-only" class:on={sort === 'name'} onclick={() => setSort('name')} title="По названию; щёлкните ещё раз — перевернётся" aria-label="Порядок по имени">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h11M4 18h6"/></svg>
+            {#if sort === 'name'}<span class="dir">{asc ? '↑' : '↓'}</span>{/if}
+          </button>
+          <button class="icon-only" class:on={sort === 'size'} onclick={() => setSort('size')} title="По размеру; щёлкните ещё раз — перевернётся" aria-label="Порядок по размеру">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5.5 20V10M12 20V4M18.5 20v-7"/></svg>
+            {#if sort === 'size'}<span class="dir">{asc ? '↑' : '↓'}</span>{/if}
+          </button>
         </div>
-        <span class="lbl">Вид</span>
         <div class="seg">
-          <button class:on={view === 'tiles'} onclick={() => (view = 'tiles')} title="Карточками, с превью">плитки</button>
-          <button class:on={view === 'list'} onclick={() => (view = 'list')} title="Списком, в одну строку на объект">список</button>
+          <button class="icon-only" class:on={view === 'tiles'} onclick={() => (view = 'tiles')} title="Карточками, с превью" aria-label="Показать плитками">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></svg>
+          </button>
+          <button class="icon-only" class:on={view === 'list'} onclick={() => (view = 'list')} title="Списком, в одну строку на объект" aria-label="Показать списком">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="4.5" width="4" height="4" rx="1.2"/><rect x="3.5" y="10" width="4" height="4" rx="1.2"/><rect x="3.5" y="15.5" width="4" height="4" rx="1.2"/><path d="M10.5 6.5h10M10.5 12h10M10.5 17.5h10"/></svg>
+          </button>
         </div>
         {#if view === 'tiles'}
-          <span class="lbl">Размер</span>
           <div class="seg">
-            <button class:on={tileSize === 's'} onclick={() => setTile('s')} title="Больше карточек в ряду — каждая мельче">мелкие</button>
-            <button class:on={tileSize === 'm'} onclick={() => setTile('m')} title="Обычный размер карточек">обычные</button>
-            <button class:on={tileSize === 'l'} onclick={() => setTile('l')} title="Меньше карточек в ряду — каждая крупнее">крупные</button>
+          <button class="icon-only" class:on={tileSize === 's'} onclick={() => setTile('s')} title="Больше карточек в ряду — каждая мельче" aria-label="Мелкие карточки">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="4" width="5.5" height="5.5" rx="1.3"/><rect x="4" y="11.5" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.3"/><rect x="19" y="11.5" width="1.5" height="5.5" rx=".6"/><rect x="19" y="4" width="1.5" height="5.5" rx=".6"/></svg>
+          </button>
+          <button class="icon-only" class:on={tileSize === 'm'} onclick={() => setTile('m')} title="Обычный размер карточек" aria-label="Обычные карточки">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="7.5" height="7.5" rx="1.6"/><rect x="12.5" y="4" width="7.5" height="7.5" rx="1.6"/><rect x="4" y="12.5" width="7.5" height="7.5" rx="1.6"/><rect x="12.5" y="12.5" width="7.5" height="7.5" rx="1.6"/></svg>
+          </button>
+          <button class="icon-only" class:on={tileSize === 'l'} onclick={() => setTile('l')} title="Меньше карточек в ряду — каждая крупнее" aria-label="Крупные карточки">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2.4"/></svg>
+          </button>
           </div>
         {/if}
       </div>
       <div class="tools-r">
         {#if items.length}
           <div class="seg">
-            <button class:on={allPicked} onclick={toggleAll}
-                    title={allPicked ? 'Снять все отметки на этой странице' : 'Отметить все объекты на этой странице'}>{allPicked ? 'Снять отметки' : 'Выбрать все'}</button>
+            <button class="icon-only" class:on={allPicked} onclick={toggleAll}
+                    title={allPicked ? 'Снять все отметки на этой странице' : 'Отметить все объекты на этой странице'}
+                    aria-label={allPicked ? 'Снять отметки' : 'Выбрать все'}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="4.5"/><path d="M8 12.4l3 3 5.5-6.4"/></svg>
+            </button>
           </div>
         {/if}
         {#if trash && items.length}
           <div class="seg">
-            <button class="danger" onclick={() => openGone(items, true)}
-                    title="Убрать из корзины все объекты окончательно — вернуть их после этого будет нельзя">Очистить корзину</button>
+            <button class="danger icon-only" onclick={() => openGone(items, true)}
+                    title="Убрать из корзины все объекты окончательно — вернуть их после этого будет нельзя" aria-label="Очистить корзину">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M9.5 7V5h5v2M6.5 7l1 12.5h9L17.5 7M10.5 10.5v6M13.5 10.5v6"/></svg>
+            </button>
           </div>
         {/if}
       </div>

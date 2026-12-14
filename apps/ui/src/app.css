@@ -1002,3 +1002,28 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   .tile .t-act { opacity: 0; }
   .tile .t-act.on { opacity: 1; }
 }
+
+/* Значки в строке фильтров: слова заменены рисунками, подсказка при наведении. */
+.seg button.icon-only{padding:7px 9px;display:inline-flex;align-items:center;justify-content:center;gap:3px}
+.seg button svg{display:block;width:16px;height:16px}
+.seg button.icon-only .dir{font-size:11px;line-height:1;opacity:.85}
+
+/* Телефон: беседа во всю ширину, сообщения крупнее и шире, служебные поля уже. */
+@media (max-width: 700px) {
+  .shell,.main,.body,.ai-body,.ai-pane,.ai-wrap,.chat{padding-left:0;padding-right:0;margin-left:0;margin-right:0}
+  .chat{width:100%;border-left:0;border-right:0;border-radius:0}
+  .chat-log{padding:10px 8px 6px}
+  .msg{gap:7px;margin-bottom:11px}
+  .bubble,.bubble-wrap,.bubble-wrap .bubble{max-width:100%}
+  .bubble{padding:10px 12px;font-size:15px;line-height:1.55}
+  .ai-mark{width:26px;height:26px;font-size:10.5px;border-radius:8px}
+  .chat-head{padding:9px 12px;gap:8px}
+  .chat-head .ai-name{font-size:14.5px}
+  .ai-sub{font-size:12px}
+  /* Верхняя панель больше не висит над экраном: уезжает вместе с прокруткой. */
+  .top.slim{position:static;padding:9px 12px;gap:10px}
+  /* Строка фильтров — одной прокручиваемой полосой. */
+  .tools{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:2px}
+  .tools-l,.tools-r{flex-wrap:nowrap;flex:0 0 auto}
+  .tools-r{margin-left:8px}
+}
