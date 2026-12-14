@@ -3,6 +3,7 @@
 """Локальный помощник просмотра: скачивает файл беседы по внутренней ссылке службы,
    разбирает архив или отдаёт текст. Слушает только 127.0.0.1."""
 import base64, hashlib, io, json, os, re, subprocess, threading, time, zipfile, zlib
+import hmac
 import ipaddress
 import urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -448,7 +449,7 @@ def _purge_allowed(srv):
     except Exception:
         return False
     got = (srv.headers.get('X-Tb-Purge') or '').strip()
-    return bool(want) and got == want
+    return bool(want) and hmac.compare_digest(got, want)
 
 
 CHUNK = 1024 * 1024          # обычный размер куска при чтении по частям
@@ -1593,8 +1594,8 @@ def _session_save(srv):
     # Раньше строка печенек вписывалась прямо в настройку nginx. Теперь учёт
     # аккаунтов ведёт отдельная служба: обновляем набор у заведённого аккаунта,
     # поэтому выбор в списке аккаунтов продолжает работать.
-    t = subprocess.run(['/usr/local/bin/tb-accounts.py', 'set-cookie', 'active', sess],
-                       capture_output=True, text=True)
+    t = subprocess.run(['/usr/local/bin/tb-accounts.py', 'set-cookie', 'active'],
+                       input=sess, capture_output=True, text=True)
     if t.returncode != 0:
         return _session_reply(srv, 'Новая строка не принята — оставил прежнюю.')
     subprocess.run(['systemctl', 'reload', 'nginx'])
