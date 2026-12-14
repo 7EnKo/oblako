@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Локальный помощник просмотра: скачивает файл беседы по внутренней ссылке службы,
    разбирает архив или отдаёт текст. Слушает только 127.0.0.1."""
-import base64, hashlib, io, json, os, re, subprocess, threading, time, zipfile, zlib
+import base64, hashlib, io, json, os, re, subprocess, sys, threading, time, zipfile, zlib
 import hmac
 import ipaddress
 import urllib.parse, urllib.request
@@ -37,6 +37,53 @@ JOB_POLL_MIN = 2              # пауза опроса без роста
 JOB_POLL_MAX = 15             # предел замедления
 JOB_SILENT = 180              # столько молчания файла — «ответ не придёт»
 JOB_KEEP = 6 * 3600           # сколько держим оконченное задание
+
+# QR-код публичной ссылки. Страница просит картинку у нас, а не у чужой службы:
+# сама ссылка никуда не уходит и приходит изнутри. Рисуем встроенным набором
+# (папка vendor) — на сервере ничего доустанавливать не нужно.
+QR_HOSTS = ('ai.konstant.tech', 'files.konstant.tech')   # где живут наши публичные ссылки
+QR_MAX = 512                  # длиннее ссылка — уже не ссылка
+QR_BORDER = 4                 # белое поле вокруг кода: без него сканеры спотыкаются
+QR_VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor')
+
+
+def qr_host_ok(url, req_host=''):
+    """Наша ли это публичная ссылка. Чужой адрес в картинку не пускаем — иначе
+       страница стала бы открытым сборщиком QR-кодов для кого угодно."""
+    try:
+        sp = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+    if sp.scheme not in ('http', 'https'):
+        return False
+    host = (sp.hostname or '').lower()
+    if not host:
+        return False
+    if host in QR_HOSTS:
+        return True
+    own = (req_host or '').split(':')[0].strip().lower()
+    return bool(own) and host == own
+
+
+def make_qr_svg(url, req_host=''):
+    """Картинка QR для публичной ссылки. None — ссылка не наша, слишком длинная
+       или сборка не удалась."""
+    text = (url or '').strip()
+    if not text or len(text) > QR_MAX:
+        return None
+    if not qr_host_ok(text, req_host):
+        return None
+    try:
+        if QR_VENDOR not in sys.path:
+            sys.path.insert(0, QR_VENDOR)
+        import qrcode
+        from qrcode.image.svg import SvgPathImage
+        img = qrcode.make(text, image_factory=SvgPathImage, border=QR_BORDER)
+        return img.to_string().decode('utf-8')
+    except Exception as e:
+        _log('QR не собрался:', str(e)[:140])
+        return None
+
 
 MAXTEXT = 400000
 TEXT_STEP = 4 * 1024 * 1024     # порция догрузки большого текста: крупнее — значит меньше остановок
@@ -1730,6 +1777,15 @@ class H(BaseHTTPRequestHandler):
         if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/job/state", "/tbjob/state"):
             _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self._job_state({'chat': (_q.get('chat') or [''])[0]})
+        # Картинка QR для публичной ссылки: отдаём как картинку, а не как данные.
+        if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/qr", "/tbview/qr"):
+            _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            _svg = make_qr_svg((_q.get('u') or [''])[0], self.headers.get('Host', '') or '')
+            if not _svg:
+                return self.js({'error': 'QR собираем только для нашей публичной ссылки'}, 400)
+            return self.send(200, _svg, 'image/svg+xml; charset=utf-8',
+                             extra={'X-Content-Type-Options': 'nosniff'},
+                             cache='private, max-age=86400')
         sp = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(sp.query)
         if sp.path.rstrip('/') in ('', '/tbview'):

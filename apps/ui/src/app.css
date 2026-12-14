@@ -939,3 +939,16 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .pk-item:last-child{border-bottom:none}
 .pk-item:hover{background:var(--panel-2);color:var(--text)}
 .pk-empty{padding:14px;font-size:13px;color:var(--muted)}
+
+/* Картинка QR публичной ссылки: показывается рядом с уведомлением о том, что
+   ссылка готова. .tight — узкая панель просмотра, там картинка сверху. */
+.share-qr{display:flex;gap:14px;align-items:flex-start;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r-sm);padding:12px;margin-bottom:16px}
+.share-qr-pic{width:150px;height:150px;flex:0 0 auto;background:#fff;border-radius:8px;padding:6px}
+.share-qr-text{min-width:0;display:flex;flex-direction:column;gap:6px}
+.share-qr-name{font-size:13px;color:var(--text);word-break:break-all}
+.share-qr-hint{font-size:13px;color:var(--text-2)}
+.share-qr-btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
+.share-qr.tight{flex-direction:column;align-items:center;text-align:center;margin:8px 10px;gap:10px}
+.share-qr.tight .share-qr-pic{width:140px;height:140px}
+.share-qr.tight .share-qr-btns{justify-content:center}
+@media (max-width:640px){.share-qr{flex-direction:column}.share-qr-pic{width:130px;height:130px}}

@@ -93,6 +93,23 @@ export function toLocal(u) {
   return via;
 }
 
+/* Адрес для ПОКАЗА картинки, видео или звука. Такие байты браузер берёт сам,
+   поэтому снимки прямоходят с узлов раздачи — наш сервер их не
+   перекладывает. Для чтения через запрос этот путь не годится: там нужен
+   один и тот же источник, иначе браузер упрётся в запрет на чужие ответы. */
+export function toLocalMedia(u) {
+  const s = String(u || '');
+  if (s.indexOf('/tbfiles/') === 0) return realUrl(s);   // уже наш служебный путь — берём истинный адрес узла
+  if (!/^https?:\/\//i.test(s)) return s;
+  let h = '';
+  try { h = new URL(s, location.href).host; } catch (e) { /* необязательно */ }
+  if (/^storage\.googleapis\.com$/i.test(h)) return s;   // снимок идёт напрямую
+  /* Узлы раздачи снимков: по журналу службы именно они дают почти весь поток.
+     Значок, который не отдался, страница повторит через наш путь. */
+  if (/(^|\.)terabox\.(best|com)$/i.test(h)) return s;
+  return toLocal(s);
+}
+
 /* Вложение беседы: если служба уже отдала свой внешний адрес хранилища —
    показываем его напрямую, иначе ведём обычным относительным путём. */
 export function directUrl(u) {
@@ -2341,6 +2358,13 @@ export async function shareLink(f, hours) {
   try { d = await res.json(); } catch (e) { d = {}; }
   if (!res.ok || !d || !d.url) throw new Error((d && d.msg) || 'Ссылку не выдало');
   return { url: d.url, dl: d.dl, exp: d.exp };
+}
+
+/* Картинка QR для публичной ссылки. Рисует её наш сервер: сама ссылка чужой
+   службе не уходит, а страница получает готовую картинку с нашего же адреса. */
+export function qrPic(link) {
+  const u = String(link || '').trim();
+  return u ? viewBase + '/qr?u=' + encodeURIComponent(u) : '';
 }
 
 /* ---------- просмотр содержимого через местного помощника ---------- */

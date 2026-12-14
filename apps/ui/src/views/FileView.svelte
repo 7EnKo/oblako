@@ -68,6 +68,8 @@
 
   let busy = $state(true);
   let note = $state('');
+  /* Ссылка, для которой сейчас показываем картинку QR: { url, name }. */
+  let shot = $state(null);
   let html = $state('');
   let text = $state('');
   let link = $state('');
@@ -318,7 +320,7 @@
            мгновенно — так же, как это делается в беседе. Полный снимок
            подставляем следом, когда он придёт. */
         const th = mode === 'pic' ? ((item.thumbs && (item.thumbs.url1 || item.thumbs.url2)) || '') : '';
-        if (th) { link = api.toLocal(th); small = true; busy = false; }
+        if (th) { link = api.toLocalMedia(th); small = true; busy = false; }
         const full = await linkOf();
         if (full) { link = full; small = false; note = ''; }
         else if (small) note = 'Показана уменьшенная копия: сам файл служба пока не отдаёт.';
@@ -497,16 +499,26 @@
   async function shareIt() {
     if (!item || !item.fs_id) { note = 'У этого файла нет ссылки, которой можно поделиться.'; return; }
     note = 'Готовим ссылку…';
+    shot = null;
     try {
       const s = await api.shareLink({ doc_id: item.fs_id, filename: name, size });
       if (!s || !s.url) { note = 'Ссылку собрать не вышло.'; return; }
       let on = false;
       try { await navigator.clipboard.writeText(s.url); on = true; } catch (e) { on = false; }
       note = (on ? 'Ссылка скопирована: ' : 'Ссылка: ') + s.url;
+      shot = { url: s.url, name: String(name || 'ссылка') };
       try { window.open(s.url, '_blank', 'noopener'); } catch (e) { /* вкладку мог заслонить запрет всплывающих окон — ссылка уже скопирована */ }
     } catch (e) {
       note = (e && e.message) ? e.message : 'Поделиться не получилось.';
     }
+  }
+
+  /* Копируем ссылку из панели с картинкой — на случай, если при выдаче
+     ссылки буфер обмена был занят. */
+  async function copyShot() {
+    if (!shot || !shot.url) return;
+    try { await navigator.clipboard.writeText(shot.url); note = 'Ссылка скопирована: ' + shot.url; }
+    catch (e) { note = 'Ссылка: ' + shot.url; }
   }
 </script>
 
@@ -590,6 +602,20 @@
     <div class="conv-note">
       <span>{convNote}</span>
       {#if convLink}<button class="chip small" onclick={convSave}>Скачать результат</button>{/if}
+    </div>
+  {/if}
+
+  {#if shot}
+    <div class="share-qr tight">
+      <img class="share-qr-pic" src={api.qrPic(shot.url)} alt="QR-код ссылки" />
+      <div class="share-qr-text">
+        <div class="share-qr-name" title={shot.name}>{shot.name}</div>
+        <div class="share-qr-hint">Код ведёт на эту же ссылку — наведите камеру телефона.</div>
+        <div class="share-qr-btns">
+          <button class="chip small" onclick={copyShot}>Копировать ссылку</button>
+          <button class="chip small" onclick={() => (shot = null)}>Закрыть</button>
+        </div>
+      </div>
     </div>
   {/if}
 

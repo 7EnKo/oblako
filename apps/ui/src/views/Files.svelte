@@ -29,6 +29,8 @@
   let loading = $state(true);
   let error = $state('');
   let notice = $state('');
+  /* Ссылка, для которой сейчас показываем картинку QR: { url, name }. */
+  let qrShot = $state(null);
   let view = $state('tiles');
   let sort = $state('time');
   let asc = $state(false);
@@ -46,6 +48,9 @@
      тексты, часть картинок). Такую плитку показываем значком, а не пустым
      серым прямоугольником. */
   let noThumb = $state({});
+  /* Отметка для тех значков, что не отдались напрямую с узла раздачи: для
+     них повторяем показ через наш путь. */
+  let thumbVia = $state({});
 
   async function load() {
     loading = true;
@@ -109,7 +114,7 @@
      где рамку можно тянуть и от самого значка, и от кнопок на карточке: если
      тяга выйдет за порог, кнопка не сработает (см. bandEnd), а простой щелчок
      по ней работает как раньше. */
-  const BAND_SKIP = 'a, input, label, .tick, .dlg, .dock, .bar, .tools, .crumbs, .up-flag, .put-mask, .rows-head';
+  const BAND_SKIP = 'a, input, label, .tick, .dlg, .dock, .bar, .tools, .crumbs, .up-flag, .put-mask, .rows-head, .share-qr';
 
   /* Ближайший предок, который прокручивается: список тянется за курсором,
      когда тот уходит за верхний или нижний край видимой части. */
@@ -291,6 +296,7 @@
      с которой тоже можно скопировать прямой адрес файла. */
   async function share(item) {
     notice = '';
+    qrShot = null;
     if (demo) { notice = 'В предпросмотре «Поделиться» отключено — здесь только вид интерфейса.'; return; }
     if (!item || !item.fs_id) { notice = 'У этого файла нет ссылки, которой можно поделиться.'; return; }
     notice = 'Готовим ссылку…';
@@ -300,13 +306,36 @@
       let on = false;
       try { await navigator.clipboard.writeText(s.url); on = true; } catch (e) { on = false; }
       notice = (on ? 'Ссылка скопирована: ' : 'Ссылка: ') + s.url;
+      qrShot = { url: s.url, name: String(item.server_filename || item.title || 'ссылка') };
       try { window.open(s.url, '_blank', 'noopener'); } catch (e) { /* вкладку мог заслонить запрет всплывающих окон — ссылка уже скопирована */ }
     } catch (e) {
       notice = (e && e.message) ? e.message : 'Поделиться не получилось.';
     }
   }
 
+  /* Копируем ссылку из панели с картинкой: ссылка уже собрана, осталось
+     положить её в буфер обмена на случай, если первое копирование не прошло. */
+  async function copyShot() {
+    if (!qrShot || !qrShot.url) return;
+    try { await navigator.clipboard.writeText(qrShot.url); notice = 'Ссылка скопирована: ' + qrShot.url; }
+    catch (e) { notice = 'Ссылка: ' + qrShot.url; }
+  }
+
   function setSort(by) { if (sort === by) asc = !asc; else { sort = by; asc = false; } }
+
+  /* Значок показываем прямо с узла раздачи: наш сервер его больше не
+     перекладывает. Не отдался — один раз повторяем через наш путь; и только
+     если и там пусто, ставим вместо него знак вида файла. */
+  function thumbSrc(item) {
+    const raw = item.thumbs && item.thumbs.url1;
+    return thumbVia[item.fs_id] ? api.toLocal(raw) : api.toLocalMedia(raw);
+  }
+
+  function thumbErr(item) {
+    const id = item.fs_id;
+    if (!thumbVia[id]) { thumbVia = { ...thumbVia, [id]: true }; return; }
+    noThumb = { ...noThumb, [id]: true };
+  }
 
   function sizeOf(item) { return item.isdir ? '' : humanSize(item.size); }
 
@@ -873,6 +902,20 @@
     <div class="demo-flag">{notice}</div>
   {/if}
 
+  {#if qrShot}
+    <div class="share-qr">
+      <img class="share-qr-pic" src={api.qrPic(qrShot.url)} alt="QR-код ссылки" />
+      <div class="share-qr-text">
+        <div class="share-qr-name" title={qrShot.name}>{qrShot.name}</div>
+        <div class="share-qr-hint">Код ведёт на эту же ссылку. Наведите камеру телефона — откроется без пароля сайта.</div>
+        <div class="share-qr-btns">
+          <button class="chip" onclick={copyShot}>Копировать ссылку</button>
+          <button class="chip" onclick={() => (qrShot = null)}>Закрыть</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
   {#if dragging}
     <div class="put-mask"><div class="put-box">Отпустите — сложим в «{title}»</div></div>
   {/if}
@@ -907,8 +950,8 @@
             </label>
             <button class="thumb" onclick={() => act(item)} title={item.server_filename}>
             {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
-              <img src={api.toLocal(item.thumbs.url1)} alt={item.server_filename} loading="lazy" draggable="false"
-                   onerror={() => (noThumb = { ...noThumb, [item.fs_id]: true })} />
+              <img src={thumbSrc(item)} alt={item.server_filename} loading="lazy" draggable="false"
+                   onerror={() => thumbErr(item)} />
             {:else}
               <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
                 {item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 4).toUpperCase() : 'ФАЙЛ')}
