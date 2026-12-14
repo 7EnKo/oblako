@@ -16,6 +16,11 @@ const config = {
       strict: false
     }),
     paths: { base, relative: false },
+    /* Служебный идентификатор сборки. По умолчанию — метка времени, поэтому
+       каждая сборка уникальна. Задав его снаружи (BUILD_VER=... npm run build),
+       сборку можно повторить «байт в байт» — удобно для сверки выложенной
+       сборки с исходниками. */
+    version: { name: process.env.BUILD_VER || Date.now().toString() },
     prerender: { entries: [] }
   }
 };
