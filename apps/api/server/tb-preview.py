@@ -185,11 +185,11 @@ def allowed(url):
     host = (sp.hostname or '').lower()
     if _internal_host(host):
         return False
-    signed = 'X-Goog-Signature' in sp.query
-    if signed or host.endswith('.googleapis.com') or host.endswith('.terabox.best'):
-        return True
     # Адреса самого хранилища: по ним служба отдаёт файлы, в том числе те,
-    # что присылают в беседу вложением.
+    # что присылают в беседу вложением. Подпись X-Goog-Signature сама по себе
+    # больше не служит пропуском — она допустима лишь вместе с узлом хранилища.
+    if host.endswith('.googleapis.com') or host.endswith('.terabox.best'):
+        return True
     for d in ('.terabox.com', '.terabox.app', '.teraboxapp.com', '.1024terabox.com',
               '.dubox.com', '.terabox.net', '.tv.terabox.com'):
         if host == d[1:] or host.endswith(d):
