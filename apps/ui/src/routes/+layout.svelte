@@ -362,6 +362,15 @@
     api.setDemo(demo);
   });
   let initial = $derived((me && me.name ? me.name.trim().charAt(0) : '?').toUpperCase());
+  /* Число бесед с верным словом: «последние 101 беседа», «последние 22 беседы», «последние 100 бесед». */
+  function besedWord(n) {
+    const a = Math.abs(Number(n) || 0) % 100;
+    const b = a % 10;
+    if (a > 10 && a < 20) return 'бесед';
+    if (b === 1) return 'беседа';
+    if (b >= 2 && b <= 4) return 'беседы';
+    return 'бесед';
+  }
   let isFiles = $derived(route.name === 'files');
   /* Разделы с файлами: только тут есть поиск и окно показа файла. */
   let fileCtx = $derived(route.name === 'files' || route.name === 'favorites' || route.name === 'search');
@@ -382,7 +391,8 @@
   <meta name="color-scheme" content="dark" />
 </svelte:head>
 
-<div class="shell" class:ai-route={route.name === 'ai'}>
+<div class="shell" class:ai-route={route.name === 'ai'} class:bare={route.name === 'share'}>
+  {#if route.name !== 'share'}
   <aside class="side" class:open={navOpen} bind:this={sideEl} onscroll={onSideScroll}>
     <div class="brand">
       <!-- Иконка выбора аккаунта: переехала сюда из шапки, на место облачка —
@@ -519,7 +529,7 @@
           </button>
         {/if}
         {#if $chatNav.limit}
-          <div class="chats-limit">Показаны последние {$chatNav.total} бесед — глубже служба историю не отдаёт</div>
+          <div class="chats-limit">Показаны последние {$chatNav.total} {besedWord($chatNav.total)} — глубже служба историю не отдаёт</div>
         {/if}
         {#if !$chatNav.items.length}
           <div class="ai-empty">Пока пусто. Нажмите «+», чтобы начать беседу.</div>
@@ -544,9 +554,13 @@
       {/if}
     </div>
   </aside>
+  {/if}
 
   <div class="main">
-    {#if fileCtx}
+    {#if route.name === 'share'}
+      <!-- Общую ссылку открывают посторонние: ни бокового меню, ни строки
+           поиска, ни кнопки меню на ней быть не должно. -->
+    {:else if fileCtx}
       <header class="top">
         <button class="burger" onclick={() => (navOpen = !navOpen)} aria-label="Меню">☰</button>
         <form class="search" onsubmit={preventDefault(submitSearch)}>
@@ -574,7 +588,7 @@
       <!-- ИИ-агент остаётся на странице, когда уходим в другой раздел: уезжает
            за край экрана, но не пересобирается. Поэтому беседа, открытые панели
            «Мои сообщения» и положение прокрутки сохраняются при возврате. -->
-      {#if aiSeen}
+      {#if aiSeen && route.name !== 'share'}
         <div class="ai-pane" class:off={route.name !== 'ai'} aria-hidden={route.name !== 'ai'}>
           {#if AiComp}
             <AiComp {demo} chat={aiChat} />

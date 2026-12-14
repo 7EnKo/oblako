@@ -1109,3 +1109,27 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   .dock .count { flex: 1 0 100%; text-align: center; padding: 0; }
   .dock .btn { flex: 0 1 auto; }
 }
+
+/* ---------- Общая ссылка ----------
+   Единственная страница, которую открывают посторонние: бокового меню,
+   строки поиска и кнопки меню на ней нет, поэтому карточка файла занимает
+   весь экран, а не узкую полосу справа. */
+.shell.bare { grid-template-columns: 1fr; height: 100dvh; }
+.shell.bare .main { height: 100dvh; min-height: 0; }
+.shell.bare .body { padding: 0; overflow: auto; }
+.shell.bare .share-page { height: 100dvh; min-height: 0; align-items: stretch; }
+.shell.bare .share-card { border-radius: 0; border-left: 0; border-right: 0; border-top: 0; }
+
+@media (max-width: 900px) {
+  .shell.bare { height: 100dvh; overflow: hidden; }
+  .shell.bare .main { height: 100dvh; }
+}
+
+/* На телефоне имя файла в общей ссылке не режется одной строкой, а кнопки
+   уезжают на отдельную строку — так всё влезает. */
+@media (max-width: 700px) {
+  .share-head { flex-wrap: wrap; gap: 8px; }
+  .share-title .sh-name { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .share-actions { width: 100%; justify-content: flex-start; }
+  .share-body .pv-media { max-height: 60vh; }
+}
