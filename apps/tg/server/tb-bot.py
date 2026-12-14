@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import http.client
 import io
+import ipaddress
 import json
 import os
 import re
@@ -561,6 +562,56 @@ def _error_text(frame):
     return words[0] if words else ''
 
 
+# Узлы хранилища, с которых разрешено забирать готовые файлы агента.
+# Список согласован с apps/api/server/tb-preview.py (allowed).
+STORAGE_HOSTS = (
+    'terabox.best', 'terabox.com', 'terabox.app', 'teraboxapp.com',
+    '1024terabox.com', 'dubox.com', 'terabox.net', 'tv.terabox.com',
+    'googleapis.com',
+)
+
+_LOCAL_NAMES = ('localhost', 'localhost.localdomain', 'ip6-localhost',
+                'ip6-loopback', 'broadcasthost')
+
+
+def _host_matches_storage(host):
+    for base in STORAGE_HOSTS:
+        if host == base or host.endswith('.' + base):
+            return True
+    return False
+
+
+def _storage_host(url):
+    """Строгая проверка адреса готового файла: только https, только известные
+    узлы хранилища, без внутренних адресов и имён. Возвращает имя узла или
+    бросает TgError. Сетевого обмена здесь нет."""
+    if not isinstance(url, str) or '://' not in url:
+        raise TgError('у файла нет адреса')
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != 'https':
+        raise TgError('адрес файла должен быть https')
+    try:
+        port = u.port
+    except ValueError:
+        raise TgError('адрес файла не может задавать произвольный порт')
+    if port not in (None, 443):
+        raise TgError('адрес файла не может задавать произвольный порт')
+    host = (u.hostname or '').strip().lower()
+    if not host:
+        raise TgError('у файла нет адреса')
+    if host in _LOCAL_NAMES:
+        raise TgError('адрес файла ведёт на внутренний узел')
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        raise TgError('адрес файла ведёт не на узел хранилища')
+    if not _host_matches_storage(host):
+        raise TgError('адрес файла ведёт не на узел хранилища')
+    return host
+
+
 class Agent:
     """Наш сервер: тот же путь, которым пользуется клиент в браузере."""
 
@@ -748,21 +799,25 @@ class Agent:
         return ''
 
     def fetch(self, url, limit=50 * 1024 * 1024):
-        """Забираем готовый файл агента. Адрес хранилища берём как есть:
-        машина до него доходит, а если нет — идём через наш запасной путь."""
-        if url.startswith('http'):
-            u = urllib.parse.urlsplit(url)
-            conn = TlsTo(u.hostname, u.hostname, u.port or (443 if u.scheme == 'https' else 80),
-                         120, CTX) if u.scheme == 'https' else http.client.HTTPConnection(u.hostname, u.port or 80, timeout=120)
-            conn.request('GET', u.path + ('?' + u.query if u.query else ''))
-            resp = conn.getresponse()
-            if resp.status != 200:
-                raise TgError('файл ответа не отдался (код %s)' % resp.status)
-            data = resp.read(limit + 1)
-            if len(data) > limit:
-                raise TgError('файл больше %d МБ' % (limit // (1024 * 1024)))
-            return data
-        raise TgError('у файла нет адреса')
+        """Забираем готовый файл агента строго с узла хранилища.
+
+        Адрес сначала проходит проверку: только https, только известные узлы
+        хранилища, никаких внутренних адресов и имён. Если адрес не прошёл —
+        ничего не скачиваем: отдаём понятную ошибку."""
+        host = _storage_host(url)
+        u = urllib.parse.urlsplit(url)
+        path = u.path or '/'
+        if u.query:
+            path += '?' + u.query
+        conn = TlsTo(host, host, 443, 120, CTX)
+        conn.request('GET', path)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise TgError('файл ответа не отдался (код %s)' % resp.status)
+        data = resp.read(limit + 1)
+        if len(data) > limit:
+            raise TgError('файл больше %d МБ' % (limit // (1024 * 1024)))
+        return data
 
 
 def _default_media_name(m):
