@@ -41,6 +41,13 @@ from html import escape as esc_html
 # серверу — заголовок с паролем, и при перехвате трафика утекает и то и другое.
 CTX = ssl.create_default_context()
 
+# Общие правила общения со службой Telegram: короткий таймаут и немного
+# повторных попыток с небольшой паузой. Одиночный сетевой сбой больше не
+# теряет сообщение, но и вызов не зависает надолго.
+TG_TIMEOUT = 30        # таймаут одного вызова метода Telegram, с
+TG_TRIES = 3           # сколько всего раз пробуем один метод
+TG_PAUSE = 1.5         # пауза между попытками, с
+
 CONFIG_PATH = os.environ.get('TB_BOT_CONFIG', '/etc/tb-bot/config.json')
 
 
@@ -321,6 +328,28 @@ class Telegram:
                         log('адрес Telegram %s не отвечает: %s' % (ip or self.host, str(e)[:90]))
         raise TgError('служба Telegram недоступна: ' + str(last))
 
+    def call_retry(self, method, params=None, files=None, timeout=None, tries=None):
+        """Вызов метода Telegram по общему правилу: короткий таймаут и несколько
+        повторных попыток с небольшой паузой. Повторяем только то, что имеет
+        смысл повторять: сетевые осечки и занятость службы. Отказы по существу
+        (неверный запрос, нет прав) не повторяем — со второй попытки они не
+        пройдут, а только задержат работу."""
+        timeout = int(timeout or TG_TIMEOUT)
+        tries = max(1, int(tries or TG_TRIES))
+        last = None
+        for attempt in range(1, tries + 1):
+            try:
+                return self.call(method, params, files=files, timeout=timeout, tries=1)
+            except TgError as e:
+                if e.code in (400, 401, 403, 404):
+                    raise
+                last = e
+            except Exception as e:
+                last = e
+            if attempt < tries:
+                time.sleep(TG_PAUSE * attempt)
+        raise TgError('служба Telegram недоступна: ' + str(last))
+
     def _host_header(self):
         """Имя службы, которое видит Telegram: по нему он выбирает нужный
         раздел. Без него в ответ приходит просто перенаправление страницы."""
@@ -338,29 +367,29 @@ class Telegram:
             p['parse_mode'] = parse_mode
         if reply_to:
             p['reply_to_message_id'] = reply_to
-        return self.call('sendMessage', p, timeout=30, tries=2)
+        return self.call_retry('sendMessage', p)
 
     def edit(self, chat_id, message_id, text, parse_mode=None):
         p = {'chat_id': chat_id, 'message_id': message_id, 'text': text,
              'disable_web_page_preview': True}
         if parse_mode:
             p['parse_mode'] = parse_mode
-        return self.call('editMessageText', p, timeout=30, tries=2)
+        return self.call_retry('editMessageText', p)
 
     def delete(self, chat_id, message_id):
         try:
-            return self.call('deleteMessage', {'chat_id': chat_id, 'message_id': message_id}, timeout=30)
+            return self.call_retry('deleteMessage', {'chat_id': chat_id, 'message_id': message_id})
         except Exception:
             return None
 
     def get_file(self, file_id):
-        return self.call('getFile', {'file_id': file_id}, timeout=45, tries=2)
+        return self.call_retry('getFile', {'file_id': file_id})
 
     def send_document(self, chat_id, name, data, caption=None):
         fields = {'chat_id': chat_id}
         if caption:
             fields['caption'] = caption[:1000]
-        return self.call('sendDocument', fields, files={'document': (name, data)}, timeout=240, tries=2)
+        return self.call_retry('sendDocument', fields, files={'document': (name, data)}, timeout=240, tries=2)
 
     def download(self, file_path, limit=20 * 1024 * 1024):
         token = self.cfg.get('bot_token') or 'test'
@@ -798,26 +827,42 @@ class Agent:
                 continue
         return ''
 
-    def fetch(self, url, limit=50 * 1024 * 1024):
+    def fetch(self, url, limit=50 * 1024 * 1024, tries=TG_TRIES):
         """Забираем готовый файл агента строго с узла хранилища.
 
         Адрес сначала проходит проверку: только https, только известные узлы
         хранилища, никаких внутренних адресов и имён. Если адрес не прошёл —
-        ничего не скачиваем: отдаём понятную ошибку."""
+        ничего не скачиваем: отдаём понятную ошибку. Проверка узла делается
+        один раз, до повторных попыток.
+
+        Сетевые осечки повторяем ограниченное число раз с небольшой паузой,
+        без бесконечного цикла. На отказе по существу (код ответа, слишком
+        большой файл) не повторяем."""
         host = _storage_host(url)
         u = urllib.parse.urlsplit(url)
         path = u.path or '/'
         if u.query:
             path += '?' + u.query
-        conn = TlsTo(host, host, 443, 120, CTX)
-        conn.request('GET', path)
-        resp = conn.getresponse()
-        if resp.status != 200:
-            raise TgError('файл ответа не отдался (код %s)' % resp.status)
-        data = resp.read(limit + 1)
-        if len(data) > limit:
-            raise TgError('файл больше %d МБ' % (limit // (1024 * 1024)))
-        return data
+        tries = max(1, int(tries))
+        last = None
+        for attempt in range(1, tries + 1):
+            try:
+                conn = TlsTo(host, host, 443, 120, CTX)
+                conn.request('GET', path)
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raise TgError('файл ответа не отдался (код %s)' % resp.status)
+                data = resp.read(limit + 1)
+                if len(data) > limit:
+                    raise TgError('файл больше %d МБ' % (limit // (1024 * 1024)))
+                return data
+            except TgError:
+                raise
+            except Exception as e:
+                last = e
+                if attempt < tries:
+                    time.sleep(TG_PAUSE * attempt)
+        raise last
 
 
 def _default_media_name(m):
@@ -1363,24 +1408,22 @@ class Bot:
         return True
 
     def _sender_loop(self):
+        """Разбирает очередь отправки. Повторные попытки и паузы теперь внутри
+        обёртки call_retry, поэтому здесь достаточно одной попытки: не копим
+        вложенные повторы."""
         while not self.stop_all.is_set():
             with self.outq_lock:
                 if not self.outq:
                     self.outq_cv.wait(1.0)
                     continue
                 fn, args, kw = self.outq.pop(0)
-            for attempt in range(3):
-                try:
-                    fn(*args, **kw)
-                    break
-                except TgError as e:
-                    if 'not modified' in str(e).lower():
-                        break
-                    log('отправка не прошла (попытка %d): %s' % (attempt + 1, str(e)[:120]))
-                    time.sleep(min(8, 2 * (attempt + 1)))
-                except Exception as e:
-                    log('отправка не прошла (попытка %d): %s' % (attempt + 1, str(e)[:120]))
-                    time.sleep(min(8, 2 * (attempt + 1)))
+            try:
+                fn(*args, **kw)
+            except TgError as e:
+                if 'not modified' not in str(e).lower():
+                    log('отправка не прошла: %s' % str(e)[:120])
+            except Exception as e:
+                log('отправка не прошла: %s' % str(e)[:120])
 
     def flush(self, seconds=6):
         """Дать очереди отправки договорить — нужно на один проход опроса."""
@@ -1522,10 +1565,10 @@ class Bot:
             sep = '&' if '?' in url else '?'
             full = url + sep + 'c=' + urllib.parse.quote(tok)
             kb = {'inline_keyboard': [[{'text': '⚙️ Настройки бота', 'web_app': {'url': full}}]]}
-            self.post(self.tg.call, 'sendMessage',
+            self.post(self.tg.call_retry, 'sendMessage',
                       {'chat_id': chat_id, 'text': 'Откройте настройки кнопкой ниже. '
                        'Если открыть отсюда, изменения можно применить прямо к этой беседе.',
-                       'reply_markup': kb}, tries=2)
+                       'reply_markup': kb})
             return
         if cmd == 'status':
             if s.running:
