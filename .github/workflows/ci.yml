@@ -15,6 +15,10 @@ jobs:
       - name: Синтаксическая проверка Python
         run: |
           python -m compileall -q apps/api/server apps/tg/server
+      - name: Установка pytest
+        run: python -m pip install --quiet pytest
+      - name: Сторожевые тесты
+        run: python -m pytest tests -q
 
   ui:
     runs-on: ubuntu-latest

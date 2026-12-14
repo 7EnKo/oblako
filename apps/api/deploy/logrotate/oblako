@@ -1,0 +1,38 @@
+# Журналы проекта «Облако» (ai.konstant.tech / files.konstant.tech)
+# Место: /etc/logrotate.d/oblako
+# Проверка без вращения: logrotate -d /etc/logrotate.d/oblako
+
+# --- Журналы nginx: чат/предпросмотр и файловая приёмка ---
+/var/log/nginx/teraai.access.log
+/var/log/nginx/teraai.error.log
+/var/log/nginx/tbdrop.access.log
+/var/log/nginx/tbdrop.error.log
+/var/log/nginx/tbdrop.detail.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 www-data adm
+    sharedscripts
+    postrotate
+        if [ -s /run/nginx.pid ]; then
+            kill -USR1 $(cat /run/nginx.pid) 2>/dev/null || true
+        fi
+    endscript
+}
+
+# --- Журналы служб «Облако» ---
+# Службы пишут в journald (StandardOutput=journal), отдельное вращение им
+# не нужно. Блок ниже — на случай, если служба пишет в свой файл.
+/var/log/oblako/*.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    create 0640 root adm
+}
