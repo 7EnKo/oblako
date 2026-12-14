@@ -376,10 +376,25 @@ def open_upstream(url, cookie='', headers=None, depth=0):
     return conn, r
 
 
+def _safe_ext(url):
+    """Расширение для копии: только буквы/цифры, до 8 знаков. Всё прочее
+    (слэши, точки, пустота) заменяем безопасным .bin — иначе из пути адреса
+    можно вылезти за каталог копий."""
+    ext = os.path.splitext(urllib.parse.urlsplit(url).path)[1].lower().lstrip('.')
+    return ('.' + ext) if ext.isalnum() and len(ext) <= 8 else '.bin'
+
+
 def cache_path(url, cookie):
+    """Путь копии строго внутри каталога копий: имя — только хэш плюс
+    проверенное расширение; итог сверяем через realpath и, если он оказался
+    вне каталога, возвращаем безопасный путь внутри него."""
     key = hashlib.sha1((url + '|' + cookie).encode('utf-8')).hexdigest()
-    ext = os.path.splitext(urllib.parse.urlsplit(url).path)[1].lower()
-    return os.path.join(CACHE, key + ext)
+    name = key + _safe_ext(url)
+    base = os.path.realpath(CACHE)
+    full = os.path.realpath(os.path.join(base, name))
+    if os.path.dirname(full) != base:   # вылезли за каталог копий — возвращаем внутрь
+        full = os.path.realpath(os.path.join(base, key + '.bin'))
+    return full
 
 
 def _save_cache(path, data):
