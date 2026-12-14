@@ -163,7 +163,10 @@ export async function search(key, opt = {}) {
 
 export async function favorites(opt = {}) {
   if (demoToggle) return DEMO_FILES['/избранное'] || [];
-  const q = Object.assign({ page: 1, num: 200, order: 'time', desc: 1 }, opt);
+  /* У избранного своя сортировка: на просьбу «сначала новые» служба отвечает
+     «ошибка 2» и список выглядит сломанным. Спрашиваем без неё — порядок
+     служба задаёт сама. */
+  const q = Object.assign({ page: 1, num: 200, web: 1 }, opt);
   const data = await call('/api/favor/list', q);
   if (data && Array.isArray(data.list)) return data.list;
   if (data && data.errno === 0) return [];

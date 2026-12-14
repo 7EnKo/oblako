@@ -1079,3 +1079,33 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 @media (max-width: 900px) {
   .top.slim + .body:not(.ai-body){padding-top:60px}
 }
+
+/* ---------- Телефон: разделы «Обзора» ----------
+   Разбор телефонной версии показал три места, где содержимое не влезало в
+   экран: в строке списка имя файла сжималось до считанных точек (скрытая
+   колонка даты шириной 200 оставляла свой столбец в сетке), панель вложения
+   ужималась до 187 точек и теряла имя файла, а нижняя панель действий
+   разъезжалась на 609 точек при видимых 348. Правила собраны здесь, чтобы
+   не трогать настольную раскладку. */
+@media (max-width: 700px) {
+  /* Строка списка: имя файла получает всё свободное место, служебные
+     колонки (размер, дата) убираются целиком — иначе их ширина остаётся
+     в сетке и давит имя. */
+  .row, .rows-head { grid-template-columns: 24px minmax(0, 1fr) auto; gap: 8px; padding: 10px 12px; }
+  .rows-head { display: none; }
+  .row .r-date, .row .r-size { display: none; }
+  .row .r-name, .row .r-name span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Панель вложения: на телефоне во всю ширину, имя файла переносится,
+     кнопки не уезжают за край. */
+  .pv { width: 100%; }
+  .pv-name { flex: 1 1 auto; min-width: 0; white-space: normal; }
+  .pv-tools { flex-wrap: wrap; justify-content: flex-end; }
+  .pv-grip { display: none; }
+
+  /* Нижняя панель действий: сначала строка со счётчиком, под ней кнопки
+     переносятся — всё влезает в экран. */
+  .dock { flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 24px); padding: 8px 10px; gap: 6px; }
+  .dock .count { flex: 1 0 100%; text-align: center; padding: 0; }
+  .dock .btn { flex: 0 1 auto; }
+}

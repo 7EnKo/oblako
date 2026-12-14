@@ -824,7 +824,7 @@
   <div class="bar">
     <h1>{title}</h1>
     <span class="chip">{folders} {plural(folders, 'папка', 'папки', 'папок')} · {filesN} {plural(filesN, 'файл', 'файла', 'файлов')}</span>
-    {#if !error && !trash}
+    {#if !error && !trash && !favorites}
       <button class="chip act-add" onclick={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
       {#if !favorites}
         <button class="chip act-add" onclick={openFolder} title="Создать папку внутри этой папки">＋ Папка</button>
@@ -958,6 +958,11 @@
       <div class="note">
         <h3>Корзина пуста</h3>
         <p>Здесь появляются удалённые объекты. Они лежат в корзине десять дней — всё это время их можно вернуть на прежнее место.</p>
+      </div>
+    {:else if favorites}
+      <div class="note">
+        <h3>В избранном пока пусто</h3>
+        <p>Сюда попадают файлы, которые вы отметили звёздочкой в своём аккаунте TeraBox. Загляните позже — список читается прямо из аккаунта.</p>
       </div>
     {:else}
       <div class="note">
