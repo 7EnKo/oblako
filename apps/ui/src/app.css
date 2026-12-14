@@ -1032,3 +1032,11 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   .msg .av { display: none; }   /* сообщения занимают всю ширину — текст стал крупнее */
   .tools { margin: 0 0 10px; }
 }
+
+@media (max-width: 900px) {
+  /* Заголовок беседы больше не заезжает под плашки: он не сжимается, а плашки
+     прокручиваются в своей полосе. */
+  .who { flex: 0 0 auto; min-width: 0; max-width: 46%; overflow: hidden; }
+  .ai-name, .ai-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .head-btns { flex: 1 1 auto; min-width: 0; }
+}
