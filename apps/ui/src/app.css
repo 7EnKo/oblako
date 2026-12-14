@@ -990,9 +990,9 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   /* Шапка беседы: на телефоне заголовок и кнопки больше не делят одну строку,
      иначе «ИИ-агент» перекрывалось плашками «Показ: … строк» и «Сообщения».
      Кнопки уезжают в отдельную прокручиваемую полосу. */
-  .chat-head { flex-direction: column; align-items: stretch; gap: 8px; }
-  .who { min-width: 0; flex: 1 1 auto; }
-  .head-btns { width: 100%; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+  .chat-head { flex-direction: row; align-items: center; gap: 8px; }
+  .who { min-width: 0; flex: 0 1 auto; }
+  .head-btns { flex: 1 1 auto; min-width: 0; width: auto; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
   .head-btns > * { flex: 0 0 auto; }
 }
 
