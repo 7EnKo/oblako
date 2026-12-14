@@ -25,6 +25,7 @@ import base64
 import hashlib
 import hmac
 import html as _h
+import ipaddress
 import json
 import os
 import re
@@ -212,6 +213,27 @@ def _code(u):
     return base64.urlsafe_b64encode(str(u).encode('utf-8')).decode('ascii').rstrip('=')
 
 
+_INTERNAL_NAMES = ('localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback')
+
+
+def _internal_host(host):
+    """True для внутренних/частных/зарезервированных адресов (IPv4 и IPv6) и
+    известных внутренних имён. Разбор через ipaddress, без строковых шаблонов."""
+    h = str(host or '').strip().lower()
+    if h.startswith('[') and h.endswith(']'):
+        h = h[1:-1]
+    if len(h) > 1 and h.endswith('.'):
+        h = h[:-1]
+    if not h or h in _INTERNAL_NAMES:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return (ip.is_loopback or ip.is_private or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+
+
 def _allowed(u):
     """Служба показа принимает только адреса самого хранилища — здесь та же
     проверка, чтобы выдать ссылку на то, что действительно откроется."""
@@ -222,11 +244,8 @@ def _allowed(u):
     if sp.scheme not in ('http', 'https'):
         return False
     host = (sp.hostname or '').lower()
-    if not host or host == 'localhost' or re.match(
-            r'^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)', host):
+    if not host or _internal_host(host):
         return False
-    if 'X-Goog-Signature' in sp.query:
-        return True
     if host.endswith('.googleapis.com'):
         return True
     for d in SERVICE_HOSTS:
