@@ -2360,12 +2360,7 @@ export async function shareLink(f, hours) {
   return { url: d.url, dl: d.dl, exp: d.exp };
 }
 
-/* Картинка QR для публичной ссылки. Рисует её наш сервер: сама ссылка чужой
-   службе не уходит, а страница получает готовую картинку с нашего же адреса. */
-export function qrPic(link) {
-  const u = String(link || '').trim();
-  return u ? viewBase + '/qr?u=' + encodeURIComponent(u) : '';
-}
+
 
 /* ---------- просмотр содержимого через местного помощника ---------- */
 

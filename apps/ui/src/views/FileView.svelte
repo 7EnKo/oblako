@@ -8,6 +8,7 @@
      предложит скачать файл. */
   import { onMount, onDestroy, tick, createEventDispatcher } from 'svelte';
   import * as api from '../lib/api.js';
+  import { qrSvg, qrSave } from '../lib/qr.js';
   import { extOfName, docKind, isCodeName, codeLang, renderMarkdown, renderCodeFile,
     renderDocx, DOCX_STYLE_MAP, tidy,
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
@@ -70,6 +71,8 @@
   let note = $state('');
   /* Ссылка, для которой сейчас показываем картинку QR: { url, name }. */
   let shot = $state(null);
+  /* Картинку собираем прямо здесь: ссылка никуда не уходит. */
+  let shotMark = $derived(shot ? qrSvg(shot.url) : '');
   let html = $state('');
   let text = $state('');
   let link = $state('');
@@ -607,12 +610,13 @@
 
   {#if shot}
     <div class="share-qr tight">
-      <img class="share-qr-pic" src={api.qrPic(shot.url)} alt="QR-код ссылки" />
+      <div class="share-qr-pic">{@html shotMark}</div>
       <div class="share-qr-text">
         <div class="share-qr-name" title={shot.name}>{shot.name}</div>
         <div class="share-qr-hint">Код ведёт на эту же ссылку — наведите камеру телефона.</div>
         <div class="share-qr-btns">
           <button class="chip small" onclick={copyShot}>Копировать ссылку</button>
+          <button class="chip small" onclick={() => qrSave(shot.url, name)}>Скачать картинку</button>
           <button class="chip small" onclick={() => (shot = null)}>Закрыть</button>
         </div>
       </div>

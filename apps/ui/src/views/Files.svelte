@@ -6,6 +6,7 @@
   import * as api from '../lib/api.js';
   import { downloadOwn } from '../lib/savefile.js';
   import { humanSize, humanDate, kindOf, chain, plural } from '../lib/format.js';
+  import { qrSvg, qrSave } from '../lib/qr.js';
 
   /**
    * @typedef {Object} Props
@@ -31,6 +32,8 @@
   let notice = $state('');
   /* Ссылка, для которой сейчас показываем картинку QR: { url, name }. */
   let qrShot = $state(null);
+  /* Картинку собираем прямо здесь: ссылка никуда не уходит. */
+  let qrMark = $derived(qrShot ? qrSvg(qrShot.url) : '');
   let view = $state('tiles');
   let sort = $state('time');
   let asc = $state(false);
@@ -904,12 +907,13 @@
 
   {#if qrShot}
     <div class="share-qr">
-      <img class="share-qr-pic" src={api.qrPic(qrShot.url)} alt="QR-код ссылки" />
+      <div class="share-qr-pic">{@html qrMark}</div>
       <div class="share-qr-text">
         <div class="share-qr-name" title={qrShot.name}>{qrShot.name}</div>
         <div class="share-qr-hint">Код ведёт на эту же ссылку. Наведите камеру телефона — откроется без пароля сайта.</div>
         <div class="share-qr-btns">
           <button class="chip" onclick={copyShot}>Копировать ссылку</button>
+          <button class="chip" onclick={() => qrSave(qrShot.url, qrShot.name)}>Скачать картинку</button>
           <button class="chip" onclick={() => (qrShot = null)}>Закрыть</button>
         </div>
       </div>
