@@ -362,6 +362,26 @@ def public_host(srv):
     return SITE_HOST
 
 
+def _same_origin(srv):
+    """Пришёл ли запрос с той же страницы, что и наш сервер. Host берём из
+    заголовка Host; разрешающим считаем Origin/Referer, чей узел совпадает.
+    Нет обоих заголовков или чужой узел — запрос со стороны отклоняем."""
+    host = (srv.headers.get('Host') or '').split(':')[0].strip().lower()
+    if not host:
+        return False
+    for name in ('Origin', 'Referer'):
+        val = srv.headers.get(name) or ''
+        if not val:
+            continue
+        try:
+            sp = urllib.parse.urlsplit(val)
+        except Exception:
+            return False
+        if (sp.hostname or '').lower() == host:
+            return True
+    return False
+
+
 class H(BaseHTTPRequestHandler):
     server_version = 'tb-share'
     protocol_version = 'HTTP/1.0'
@@ -397,6 +417,9 @@ class H(BaseHTTPRequestHandler):
         sp = urllib.parse.urlsplit(self.path)
         path = sp.path
         if path.startswith('/mint'):
+            if not _same_origin(self):
+                return self._out(403, 'Запрос отклонён: не удалось подтвердить источник.\n',
+                                 'text/plain; charset=utf-8')
             return self._mint(sp.query, None)
         if path in ('', '/'):
             # корень домена: ?p=<код> — страница файла, ?t=<код> — простой текст
@@ -427,6 +450,9 @@ class H(BaseHTTPRequestHandler):
         sp = urllib.parse.urlsplit(self.path)
         if not sp.path.startswith('/mint'):
             return self._out(404, 'Нет такой страницы.\n', 'text/plain; charset=utf-8')
+        if not _same_origin(self):
+            return self._out(403, 'Запрос отклонён: не удалось подтвердить источник.\n',
+                             'text/plain; charset=utf-8')
         n = int(self.headers.get('Content-Length') or 0)
         raw = self.rfile.read(n) if n else b''
         body = None
