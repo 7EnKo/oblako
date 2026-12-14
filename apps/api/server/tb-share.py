@@ -62,6 +62,11 @@ LABEL = {'image': 'изображение', 'video': 'видео', 'audio': 'з�
 SERVICE_HOSTS = ('.terabox.best', '.terabox.com', '.terabox.app', '.teraboxapp.com',
                  '.1024terabox.com', '.dubox.com', '.terabox.net', '.googleapis.com')
 
+# Наш настоящий домен для публичных ссылок и список «своих» имён. Заголовок
+# Host подделывается, поэтому по нему публичные адреса не строим.
+SITE_HOST = 'ai.konstant.tech'
+HOST_ALLOW = ('ai.konstant.tech', 'files.konstant.tech')
+
 
 # ---------- подпись ----------
 
@@ -347,6 +352,16 @@ def _view_json(path, u, name, extra):
 
 # ---------- служба ----------
 
+def public_host(srv):
+    """Домен для публичных ссылок берём из настроек, а не из заголовка запроса:
+    заголовок Host подделывается, по нему строить ссылки нельзя. Свой Host
+    принимаем только если он в согласованном списке; иначе — настроенный домен."""
+    h = (srv.headers.get('Host') or '').split(':')[0].strip().lower()
+    if h in HOST_ALLOW:
+        return h
+    return SITE_HOST
+
+
 class H(BaseHTTPRequestHandler):
     server_version = 'tb-share'
     protocol_version = 'HTTP/1.0'
@@ -492,7 +507,7 @@ class H(BaseHTTPRequestHandler):
         payload = {'u': u, 'name': name, 'size': size, 'exp': exp}
         tok = sign(payload)
         code = _store_make(payload)
-        host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
+        host = public_host(self)
         base = 'https://' + host
         tail = '/' + _slug(name) if _slug(name) else ''
         return self._out(200, json.dumps({'errno': 0,
@@ -596,7 +611,7 @@ class H(BaseHTTPRequestHandler):
 
     def _plain(self, ref, p, query, want_html=False):
         nm = str(p.get('name') or 'file')
-        host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
+        host = public_host(self)
         _du = str(p.get('u') or '')
         dl = _dl_name(_du, p.get('name')) if _named(_du) \
             else 'https://' + host + '/f/' + ref
@@ -743,7 +758,7 @@ class H(BaseHTTPRequestHandler):
             body = '<p class="note">%s</p>' % _h.escape(
                 note or 'Для таких файлов предпросмотра нет — скачайте файл кнопкой «Скачать».')
 
-        host = (self.headers.get('Host') or 'ai.konstant.tech').split(':')[0]
+        host = public_host(self)
         _du = str(p.get('u') or '')
         direct = _du if _is_storage(_du) else 'https://' + host + '/f/' + ref
         dlhref = _dl_name(_du, p.get('name')) if _named(_du) else 'https://' + host + '/f/' + ref
