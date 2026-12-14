@@ -23,6 +23,21 @@ AI_BUSY = {}              # ключ «аккаунт:беседа» -> {нач�
 AI_BUSY_TTL = 180         # сколько секунд молчания — и отметка считается брошенной
 AI_BUSY_STALE = 25        # раньше этого срока чужую отметку не забираем
 AI_BUSY_LOCK = threading.Lock()
+
+# Журнал заданий приёма ответа (шаг 2): пара «аккаунт:беседа» -> запись.
+# Переживает перезапуск службы и закрытую вкладку: страница лишь спрашивает
+# «что нового», а ответ ведёт наш сервер.
+JOBS_FILE = '/var/lib/tb-preview/jobs.json'
+JOBS_LOCK = threading.Lock()
+JOBS_RUNNING = set()          # какие задания сейчас ведёт работник
+JOB_IO = {}                   # key -> {'tail': неполная строка, 'want': размер чтения}
+JOB_STEP = 64 * 1024          # сколько новых байт читаем за раз
+JOB_MAX = 1024 * 1024
+JOB_POLL_MIN = 2              # пауза опроса без роста
+JOB_POLL_MAX = 15             # предел замедления
+JOB_SILENT = 180              # столько молчания файла — «ответ не придёт»
+JOB_KEEP = 6 * 3600           # сколько держим оконченное задание
+
 MAXTEXT = 400000
 TEXT_STEP = 4 * 1024 * 1024     # порция догрузки большого текста: крупнее — значит меньше остановок
 HEAD_BYTES = 400000          # сколько байт читаем от начала: и вид файла, и начало текста
@@ -1131,6 +1146,292 @@ def _ai_busy(acc, chat, who, act):
     return {'ok': False, 'error': 'непонятное действие'}
 
 
+# ---------------------------------------------------------------------------
+# Приём ответа ИИ-агента на сервере (шаг 2 плана).
+# Ответ ведёт фоновая задача: читает растущий файл ответа ТОЛЬКО новыми
+# байтами, копит текст, файлы и признаки окончания, переживает перезапуск
+# службы и закрытую вкладку. Страница лишь спрашивает «что нового».
+# ---------------------------------------------------------------------------
+
+def _jobs_load():
+    try:
+        with open(JOBS_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _jobs_prune(d):
+    now = time.time()
+    for k in list(d.keys()):
+        j = d.get(k) or {}
+        if j.get('state') != 'идёт' and now - float(j.get('at_end') or j.get('since') or now) > JOB_KEEP:
+            d.pop(k, None)
+    return d
+
+
+def _jobs_save(d):
+    try:
+        os.makedirs(os.path.dirname(JOBS_FILE), exist_ok=True)
+        tmp = JOBS_FILE + '.part'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(_jobs_prune(d), f, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp, JOBS_FILE)
+        os.chmod(JOBS_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _job_public(job):
+    """Что отдаём странице: накопленный ответ, файлы, состояние и размер."""
+    return {'ok': True, 'acc': job.get('acc'), 'chat': job.get('chat'),
+            'answer': job.get('answer'), 'state': job.get('state'),
+            'text': job.get('text') or '', 'think': job.get('think') or '',
+            'files': job.get('files') or [], 'bytes': job.get('off') or 0,
+            'since': int(job.get('since') or 0),
+            'answer_time': int(job.get('answer_time') or 0)}
+
+
+def _loads(line):
+    try:
+        return json.loads(line.decode('utf-8', 'replace'))
+    except Exception:
+        return None
+
+
+def _payload_of(obj):
+    """Разбор обёртки строки -> событие (так же, как читает страница)."""
+    if not isinstance(obj, dict):
+        return obj
+    if obj.get('event_type'):
+        return obj
+    if isinstance(obj.get('result'), str):
+        try:
+            return json.loads(obj['result'])
+        except Exception:
+            return None
+    if isinstance(obj.get('data'), dict) and obj['data'].get('result') is not None:
+        return obj['data']['result']
+    return obj
+
+
+def _is_end_mark(p):
+    """Завершающая отметка: строка или объект со значением object == «response»."""
+    if isinstance(p, str):
+        return p == 'response'
+    if isinstance(p, dict):
+        return p.get('object') == 'response'
+    return False
+
+
+def _job_event(job, line):
+    """Одно событие: текст по id (delta — дописать, иначе взять более длинный),
+       готовые файлы и завершающая отметка «ответ готов»."""
+    p = _payload_of(_loads(line))
+    if p is None:
+        return
+    if _is_end_mark(p):
+        job['ready'] = True
+        return
+    if not isinstance(p, dict):
+        return
+    t = str(p.get('type') or p.get('event_type') or '')
+    if t == 'text':
+        if p.get('object') == 'message':
+            oid = p.get('id') or p.get('msg_id')
+        else:
+            oid = p.get('msg_id') or p.get('id')
+        oid = str(oid or 'text')
+        txt = str(p.get('text') or '')
+        parts = job.setdefault('parts', {})
+        if p.get('delta') is True:
+            parts[oid] = (parts.get(oid) or '') + txt
+        elif len(txt) > len(parts.get(oid) or ''):
+            parts[oid] = txt
+        job['text'] = ''.join(parts.values())[-MAXTEXT:]
+    elif t == 'file' and str(p.get('status') or 'completed') == 'completed':
+        fid = str(p.get('id') or p.get('msg_id') or '')
+        nm = str(p.get('name') or p.get('file_name') or '')
+        uu = str(p.get('url') or '')
+        if fid or nm or uu:
+            job.setdefault('files', []).append({'id': fid, 'name': nm, 'url': uu})
+
+
+def _job_ingest(key, job, body):
+    """Разбор только целых строк; недобранную держим в памяти. Смещение считаем
+       по последней целой строке — недописанное событие не теряется."""
+    io = JOB_IO.setdefault(key, {'tail': b'', 'want': JOB_STEP})
+    buf = io['tail'] + body
+    last = buf.rfind(b'\n')
+    if last < 0:
+        io['tail'] = buf
+        io['want'] = min(JOB_MAX, io['want'] * 2)
+        return 0
+    good, io['tail'] = buf[:last + 1], buf[last + 1:]
+    io['want'] = JOB_STEP
+    for line in good.split(b'\n'):
+        if line.strip():
+            _job_event(job, line)
+    return len(good)
+
+
+def _job_decide(job):
+    """(а) завершающая отметка -> готов; (б) есть время окончания без отметки ->
+       оборван, а при метке отмены, равной 2, — отменён; (в) времени нет -> идёт."""
+    if job.get('ready'):
+        return 'готов'
+    if job.get('answer_time'):
+        return 'отменён' if int(job.get('cancel') or 0) == 2 else 'оборван'
+    return ''
+
+
+def _looks_expired(err):
+    s = str(err)
+    return ('401' in s) or ('403' in s) or ('нужно обновить доступ' in s)
+
+
+def _job_history(key):
+    """Из истории беседы за одно чтение: свежий адрес файла ответа, время
+       окончания и метка отмены. Это внешние данные — смещение файла ответа
+       они не трогают."""
+    with JOBS_LOCK:
+        job = _jobs_load().get(key) or {}
+        hist, acc, want = job.get('hist') or '', job.get('acc') or '', str(job.get('answer') or '')
+    if not hist:
+        return
+    try:
+        head, _t = read_span(hist, _acct_cookie(acc), 0, 512 * 1024)
+    except Exception:
+        return
+    new_url, at, cancel = '', 0, None
+    for line in head.split(b'\n'):
+        if not line.strip():
+            continue
+        p = _payload_of(_loads(line))
+        if not isinstance(p, dict):
+            continue
+        mid = str(p.get('id') or p.get('msg_id') or '')
+        if want and mid and mid != want:
+            continue
+        for m in re.finditer(r'https?://[^\s"\'<>]+', json.dumps(p, ensure_ascii=False)):
+            if allowed(m.group(0)):
+                new_url = m.group(0)
+        if p.get('answer_time'):
+            try:
+                at = int(p['answer_time'])
+            except Exception:
+                at = 1
+        if p.get('is_canceled') is not None:
+            try:
+                cancel = int(p['is_canceled'])
+            except Exception:
+                pass
+    with JOBS_LOCK:
+        d = _jobs_load()
+        j = d.get(key)
+        if not j or j.get('state') != 'идёт':
+            return
+        if new_url and new_url != j.get('url'):
+            j['url'] = new_url
+        if at and int(j.get('answer_time') or 0) != at:
+            j['answer_time'] = at
+        if cancel is not None and int(j.get('cancel') or 0) != cancel:
+            j['cancel'] = cancel
+        _jobs_save(d)
+
+
+def _job_finish(key, state):
+    with JOBS_LOCK:
+        d = _jobs_load()
+        job = d.get(key)
+        if job:
+            job['state'] = state
+            job['at_end'] = time.time()
+            _jobs_save(d)
+    _log('задание', key, 'итог:', state)
+
+
+def _job_worker(key):
+    """Ведёт одно задание: читает файл ответа ТОЛЬКО новыми байтами, копит
+       текст, файлы и признаки окончания; замедляется без роста и честно
+       заканчивает при молчании службы, окончании ответа или истёкшем доступе."""
+    wait = JOB_POLL_MIN
+    while True:
+        with JOBS_LOCK:
+            job = _jobs_load().get(key)
+            if not job or job.get('state') != 'идёт':
+                return
+            acc = job.get('acc') or ''
+        _job_history(key)                    # свежий адрес, время окончания, отмена
+        with JOBS_LOCK:
+            job = _jobs_load().get(key)
+            io = JOB_IO.setdefault(key, {'tail': b'', 'want': JOB_STEP})
+            if not job or job.get('state') != 'идёт':
+                return
+            url = job.get('url') or ''
+            off = int(job.get('off') or 0) + len(io['tail'])
+            want = io['want']
+        body = b''
+        if url:
+            try:
+                body, _total = read_span(url, _acct_cookie(acc), off, want)
+            except Exception as e:
+                if _looks_expired(e):
+                    _job_finish(key, 'нужно обновить доступ')
+                    return
+                body = b''
+        now = time.time()
+        with JOBS_LOCK:
+            store = _jobs_load()
+            job = store.get(key)
+            if not job or job.get('state') != 'идёт':
+                return
+            if body:
+                job['off'] = int(job.get('off') or 0) + _job_ingest(key, job, body)
+                job['seen'] = now
+                wait = JOB_POLL_MIN
+            else:
+                wait = min(JOB_POLL_MAX, wait + 1)
+            st = _job_decide(job)
+            if st:
+                job['state'] = st
+                job['at_end'] = now
+            idle = now - float(job.get('seen') or now)
+            _jobs_save(store)
+            if st:
+                _log('задание', key, 'итог:', st)
+                return
+        if idle > JOB_SILENT:
+            _job_finish(key, 'ответ не пришёл')
+            return
+        time.sleep(wait)
+
+
+def _job_spawn(key):
+    with JOBS_LOCK:
+        if key in JOBS_RUNNING:
+            return
+        JOBS_RUNNING.add(key)
+
+    def run():
+        try:
+            _job_worker(key)
+        finally:
+            with JOBS_LOCK:
+                JOBS_RUNNING.discard(key)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _jobs_resume():
+    """После перезапуска поднимаем незаконченные задания — они пережили и
+       перезапуск службы, и закрытую вкладку."""
+    for key, job in _jobs_load().items():
+        if job.get('state') == 'идёт':
+            _job_spawn(key)
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -1174,6 +1475,82 @@ class H(BaseHTTPRequestHandler):
             _log('отметка беседы:', act, 'занята' if out.get('busy') else 'свободна',
                  'аккаунт', acc, 'беседа', chat[-6:])
         return self.js(out)
+
+    def _local_ok(self):
+        try:
+            return self.client_address[0] in ('127.0.0.1', '::1', 'localhost')
+        except Exception:
+            return False
+
+    def _job_start(self, d):
+        """Завести (или продолжить) задание по паре «аккаунт:беседа». Задание
+           ведёт наш сервер, а не вкладка: файл ответа читается только новыми
+           байтами и переживает перезапуск и закрытую страницу."""
+        if not self._local_ok():
+            return self.js({'ok': False, 'error': 'только с самой машины'}, 403)
+        acc = (self.headers.get('X-Tb-Account') or '').strip()[:32]
+        chat = str(d.get('chat') or '').strip()[:64]
+        if not acc or acc == '-' or not chat:
+            return self.js({'ok': False, 'error': 'нет аккаунта или беседы'}, 400)
+        url = str(d.get('url') or '').strip()
+        if url and not allowed(url):
+            return self.js({'ok': False, 'error': 'адрес ответа не от службы'}, 400)
+        key, now = acc + ':' + chat, time.time()
+        with JOBS_LOCK:
+            store = _jobs_load()
+            job = store.get(key)
+            if job and job.get('state') == 'идёт':
+                if url:
+                    job['url'] = url
+                if d.get('hist'):
+                    job['hist'] = str(d['hist'])
+                if d.get('answer'):
+                    job['answer'] = str(d['answer'])
+                job['seen'] = now
+            else:
+                job = {'acc': acc, 'chat': chat, 'answer': str(d.get('answer') or ''),
+                       'state': 'идёт', 'url': url, 'hist': str(d.get('hist') or ''),
+                       'off': 0, 'parts': {}, 'text': '', 'think': '', 'files': [],
+                       'ready': False, 'answer_time': 0, 'cancel': 0,
+                       'since': now, 'seen': now, 'at_end': 0}
+            store[key] = job
+            _jobs_save(store)
+            pub = _job_public(job)
+        _log('задание заведено:', key, 'адрес', bool(url))
+        _job_spawn(key)
+        return self.js(pub)
+
+    def _job_state(self, d):
+        """Что нового в задании этой беседы: текст, ход, файлы и итог."""
+        if not self._local_ok():
+            return self.js({'ok': False, 'error': 'только с самой машины'}, 403)
+        d = d if isinstance(d, dict) else {}
+        acc = (self.headers.get('X-Tb-Account') or '').strip()[:32]
+        chat = str(d.get('chat') or '').strip()[:64]
+        if not acc or acc == '-' or not chat:
+            return self.js({'ok': False, 'error': 'нет аккаунта или беседы'}, 400)
+        with JOBS_LOCK:
+            job = _jobs_load().get(acc + ':' + chat)
+        if not job:
+            return self.js({'ok': False, 'error': 'задания нет'}, 404)
+        return self.js(_job_public(job))
+
+    def _job_stop(self, d):
+        """Убрать задание: работник увидит пропажу и выйдет сам."""
+        if not self._local_ok():
+            return self.js({'ok': False, 'error': 'только с самой машины'}, 403)
+        d = d if isinstance(d, dict) else {}
+        acc = (self.headers.get('X-Tb-Account') or '').strip()[:32]
+        chat = str(d.get('chat') or '').strip()[:64]
+        if not acc or acc == '-' or not chat:
+            return self.js({'ok': False, 'error': 'нет аккаунта или беседы'}, 400)
+        key = acc + ':' + chat
+        with JOBS_LOCK:
+            store = _jobs_load()
+            had = store.pop(key, None)
+            _jobs_save(store)
+            JOB_IO.pop(key, None)
+        return self.js({'ok': bool(had)})
 
     def stream_file(self, u, name):
         """Файл уходит в браузер сразу, с именем из ответа службы. Небольшие
@@ -1302,6 +1679,10 @@ class H(BaseHTTPRequestHandler):
             return self._ai_chat('free', _ai_body(self))
         if sp.path.rstrip('/') in ("/purge", "/tbview/purge"):
             return self._purge(sp)
+        if sp.path.rstrip('/') in ("/job/start", "/tbjob/start"):
+            return self._job_start(_ai_body(self))
+        if sp.path.rstrip('/') in ("/job/stop", "/tbjob/stop"):
+            return self._job_stop(_ai_body(self))
         self.send_response(405)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -1340,6 +1721,9 @@ class H(BaseHTTPRequestHandler):
             _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self._ai_chat('state', {'chat': (_q.get('chat') or [''])[0],
                                            'who': (_q.get('who') or [''])[0]})
+        if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/job/state", "/tbjob/state"):
+            _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self._job_state({'chat': (_q.get('chat') or [''])[0]})
         sp = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(sp.query)
         if sp.path.rstrip('/') in ('', '/tbview'):
@@ -1607,4 +1991,5 @@ def _session_save(srv):
 
 
 if __name__ == '__main__':
+    _jobs_resume()                                   # поднять незаконченные задания
     ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()
