@@ -1010,7 +1010,7 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 
 /* Телефон: беседа во всю ширину, сообщения крупнее и шире, служебные поля уже. */
 @media (max-width: 700px) {
-  .shell,.main,.body,.ai-body,.ai-pane,.ai-wrap,.chat{padding-left:0;padding-right:0;margin-left:0;margin-right:0}
+  .shell,.main,.ai-body,.ai-pane,.ai-wrap,.chat{padding-left:0;padding-right:0;margin-left:0;margin-right:0}
   .chat{width:100%;border-left:0;border-right:0;border-radius:0}
   .chat-log{padding:10px 8px 6px}
   .msg{gap:7px;margin-bottom:11px}
@@ -1070,4 +1070,10 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   .shell.ai-route .chat-head{position:relative;z-index:4}
   .shell.ai-route .composer{padding-bottom:calc(14px + env(safe-area-inset-bottom))}
   .side{height:100dvh;max-height:100dvh;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+}
+
+/* Плавающая кнопка меню не должна закрывать заголовки на вкладках раздела
+   «Обзор», а беседа — по-прежнему занимать всю ширину. */
+@media (max-width: 900px) {
+  .top.slim + .body:not(.ai-body){padding-top:60px}
 }
