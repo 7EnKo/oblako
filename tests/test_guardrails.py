@@ -97,7 +97,7 @@ ALLOWED_URLS = [
     "https://www.1024terabox.com/x",
     "https://gs.terabox.best/f",
     "https://x.tv.terabox.com/z",
-    "<<url_9>>",
+    "https://storage.googleapis.com/bucket/f",
 ]
 
 BLOCKED_URLS = [
@@ -149,7 +149,7 @@ def test_preview_safe_ext(preview, url, ext):
 
 CACHE_URLS = [
     "https://www.terabox.com/s/1.zip",
-    "<<url_10>>",
+    "https://storage.googleapis.com/bucket/a.tar.gz",
     "https://h/a.tar.gz",
     "https://h/../../../root/secret",
     "https://h/f.gif",
