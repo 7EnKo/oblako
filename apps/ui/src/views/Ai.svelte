@@ -17,7 +17,7 @@
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
     previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
-    isMhtmlText, mhtmlToHtml, mhtmlNote, entryTextNow } from '../lib/preview.js';
+    isMhtmlText, mhtmlToHtml, mhtmlNote, openArcEntry } from '../lib/preview.js';
 import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
@@ -4916,6 +4916,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let pvMhtml = false;  // снимок одним файлом (mhtml), развёрнутый в страницу
   let pvNote = $state('');      // пояснение, если посмотреть нельзя
   let pvArc = null;     // разбор архива: из него дочитываем запись по требованию
+  let pvStack = [];     // раскрытые упаковки: верхняя — открытая сейчас
+  let pvDepth = $state(0);   // сколько упаковок раскрыто — для кнопки «назад»
+  let pvPath = $state('');   // что открыто сейчас: имя файла и путь по упаковкам
 
   /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
      окне — часть самого приложения, и переход по сноске или оглавлению
@@ -5101,6 +5104,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const show = previewKind(cur, kind);
     pvText = ''; pvNote = ''; pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
     pvArc = null;
+    pvStack = []; pvDepth = 0; pvPath = '';
     pvPage = 0;
     pv = null;
     pv = { kind: show, base: kind, items: list, index: i, cur: cur, link: '', busy: true, failed: false, viaHelper: false, stage: 0 };
@@ -5608,6 +5612,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pvBytes = null; pvPageEl = null;
     pvPage = 0;
     pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
+    pvArc = null; pvStack = []; pvDepth = 0; pvPath = '';
     pvNote = 'Смотрим, что внутри…';
     pv = Object.assign({}, pv, { busy: true, cur: f });
     const token = pv;
@@ -5845,19 +5850,37 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const entry = (pvEntries.filter((x) => x.name === name)[0]) || {};
     const token = pv;
     pvTab = name;
-    /* Запись показываем тем же общим правилом, что и в облаке: разметку —
-       разметкой, код — с подсветкой, страницу — страницей, остальное —
-       простым текстом. Мелкие записи прочитаны при разборе архива, а крупные
-       и те, на которые не хватило общего запаса, дочитываем из самого архива
-       (тем же кодом, что и в облаке) — раньше на этом месте был пустой экран. */
-    let text = entry.text || '';
-    if (!text) {
-      pvText = ''; pvHtml = ''; pvMode = '';
-      pvNote = 'Читаем запись…';
+    /* Запись показываем тем же общим правилом, что и в облаке: вид записи
+       решают её собственные байты, а не имя. Мелкие записи прочитаны при
+       разборе архива, остальные дочитываем из самого архива — но только
+       если это и правда текст: крупный двоичный слепок в строку не берём,
+       от этого страница замирает. */
+    pvText = ''; pvHtml = ''; pvMode = '';
+    pvNote = 'Читаем запись…';
+    pv = Object.assign({}, pv);
+    const r = await openArcEntry(pvArc, entry, name).catch(() => ({ kind: 'none' }));
+    if (token !== pv) return;
+    /* Упаковка внутри упаковки открывается своим перечнем записей — с кнопкой
+       возврата к прежнему, — а не разбором её байтов в текст. */
+    if (r.kind === 'archive') {
+      pvStack.push({ arc: pvArc, entries: pvEntries, unpack: pvUnpack, part: pvPart, path: pvPath });
+      pvArc = r.arc; pvEntries = r.arc.entries; pvUnpack = r.arc.unpacked; pvPart = r.arc.partial;
+      pvDepth = pvStack.length;
+      pvPath = (pvPath ? pvPath + ' \u203a ' : '') + name;
+      pvTab = ''; pvText = ''; pvHtml = ''; pvMode = '';
+      pvNote = r.arc.whole ? '' : 'Часть упаковки не дошла — часть записей может не читаться.';
       pv = Object.assign({}, pv);
-      text = await entryTextNow(pvArc, entry, name);
-      if (token !== pv) return;
+      return;
     }
+    if (r.kind === 'binary' || r.kind === 'packed' || r.kind === 'big' || r.kind === 'none') {
+      pvNote = r.kind === 'big'
+        ? 'Запись крупная — показывать её здесь не станем. Скачать её можно кнопкой напротив.'
+        : (r.kind === 'none' ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
+          : 'Внутри записи не текст — её можно скачать кнопкой напротив.');
+      pv = Object.assign({}, pv);
+      return;
+    }
+    const text = r.text || '';
     if (!text || entryMode(name) === 'other') {
       pvText = ''; pvHtml = ''; pvMode = ''; pvNote = '';
       pvNote = text ? 'Внутри записи не текст — её можно скачать кнопкой напротив.'
@@ -5884,6 +5907,17 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pvFull = false;
     pvSnap = false;
     pvHtml = renderEntryHtml(text, name);
+  }
+  /* Вернуться к прежней упаковке. */
+  function pvBack() {
+    const up = pvStack.pop();
+    if (!up) return;
+    pvArc = up.arc; pvEntries = up.entries; pvUnpack = up.unpack; pvPart = up.part;
+    pvDepth = pvStack.length;
+    const cut = pvPath.lastIndexOf(' \u203a ');
+    pvPath = cut > 0 ? pvPath.slice(0, cut) : '';
+    pvTab = ''; pvText = ''; pvHtml = ''; pvMode = ''; pvNote = '';
+    if (pv) pv = Object.assign({}, pv);
   }
   function pvStep(d) {
     if (!pv || pv.items.length < 2) return;
@@ -7583,6 +7617,12 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           {#if pv.busy}
             <div class="pv-note">Открываем…</div>
           {:else if pvEntries.length}
+            {#if pvDepth}
+              <div class="zip-up">
+                <button class="chip small" onclick={pvBack} title="Вернуться к прежней упаковке">← назад</button>
+                <span class="mini zip-up-name" title={pvPath}>{pvPath}</span>
+              </div>
+            {/if}
             <ZipList entries={pvEntries} unpacked={pvUnpack} partial={pvPart} active={pvTab}
                      onOpen={openEntry} onDownload={entryDownload} />
             {#if pvMode === 'docx' && pvBytes}

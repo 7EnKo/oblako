@@ -108,13 +108,17 @@ async function gunzip(u) {
   return new Uint8Array(await new Response(st).arrayBuffer());
 }
 
+/* Поле заголовка tar — байты до нуля. Имя записи в tar принято хранить
+   в UTF-8; раньше каждый байт брался как отдельный знак, и русские имена
+   превращались в «крякозябры». Собираем байты и разбираем их как UTF-8,
+   а если это не вышло (старая упаковка) — как однобайтовую кодировку. */
 const tarStr = (u, from, len) => {
-  let out = '';
-  for (let i = from; i < Math.min(from + len, u.length); i++) {
-    if (u[i] === 0) break;
-    out += String.fromCharCode(u[i]);
-  }
-  return out;
+  const end = Math.min(from + len, u.length);
+  let stop = end;
+  for (let i = from; i < end; i++) if (u[i] === 0) { stop = i; break; }
+  const bytes = u.subarray(from, stop);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch (e) { return new TextDecoder('latin1').decode(bytes); }
 };
 
 /* Простой tar: 512 байт заголовка на запись, размер записан восьмеричным. */
@@ -247,6 +251,10 @@ function zipWhole(u) {
 export async function entryTextNow(handle, entry, nm, limit) {
   if (entry && entry.text) return entry.text;
   if (!handle || !handle.readEntry) return '';
+  /* Крупную запись в память не тянем вовсе: разбор такой записи в строку —
+     это сотни мегабайт, из которых на экран попадёт лишь начало. Браузер
+     на этом месте замирает, поэтому лучше честно сказать «крупная». */
+  if (entrySize(entry) > ENTRY_TEXT_BYTES) return '';
   let body = null;
   try { body = await handle.readEntry(nm); } catch (e) { return ''; }
   if (!body || !body.length) return '';
@@ -257,6 +265,72 @@ export async function entryTextNow(handle, entry, nm, limit) {
   if (t.length > cap) t = t.slice(0, cap);
   if (entry) entry.text = t;
   return t;
+}
+
+/* ---------- запись внутри архива ----------
+
+   Как показывать запись, решают её собственные байты, а не имя: имя врёт
+   часто. Файл с именем «.tar» нередко оказывается сжатой упаковкой (tar.gz),
+   а выгрузка с именем «.txt» — двоичным слепком. Цена ошибки на этом месте
+   высока: разбор записи в текст съедает память браузера, и страница, вместо
+   того чтобы открыть запись, перестаёт отвечать. */
+
+/* Крупнее этого — текстом не показываем и в строку не разбираем. */
+export const ENTRY_TEXT_BYTES = 24 * 1024 * 1024;
+/* Крупнее этого — упаковку внутри упаковки не раскрываем. */
+export const ENTRY_PACK_BYTES = 64 * 1024 * 1024;
+
+function entrySize(entry) {
+  const n = Number((entry && entry.size) || 0);
+  return n > 0 ? n : 0;
+}
+
+/* Что за запись: упаковка, двоичный слепок, текст или пустая. */
+export function entryKind(bytes) {
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (!u.length) return 'empty';
+  if (looksArchive(u)) return 'archive';
+  if (looksBinary(u)) return 'binary';
+  return 'text';
+}
+
+/* Разобрать запись архива для показа. Возвращаем её вид и, если это текст,
+   сам текст; если упаковка — разобранный вложенный архив (его перечень
+   записей и возможность достать запись оттуда).
+
+   Виды: text — показывать текстом; archive — раскрыть упаковку; binary —
+   внутри не текст (показывать нельзя, только скачать); packed — упаковка,
+   которая не разобралась; big — крупная, в память не берём; none — не
+   прочиталась. */
+export async function openArcEntry(handle, entry, nm, opts) {
+  const o = opts || {};
+  const size = entrySize(entry);
+  const textMax = Number(o.textMax) || ENTRY_TEXT_BYTES;
+  const packMax = Number(o.packMax) || ENTRY_PACK_BYTES;
+  if (entry && entry.text) return { kind: 'text', text: entry.text, size: size };
+  if (size && size > packMax) return { kind: 'big', size: size };
+  if (!handle || !handle.readEntry) return { kind: 'none', size: size };
+  let bytes = null;
+  try { bytes = await handle.readEntry(nm); } catch (e) { bytes = null; }
+  if (!bytes || !bytes.length) return { kind: 'none', size: size };
+  /* Вид записи виден по самим байтам — разбирать её в строку для этого не надо. */
+  const k = entryKind(bytes);
+  if (k === 'archive') {
+    /* Упаковку внутри упаковки раскрываем: именно этого и ждёшь, нажав на
+       неё, — а не показа непонятных знаков. */
+    let arc = null;
+    try { arc = await readArchive(bytes, o); } catch (e) { arc = null; }
+    if (arc && arc.entries.length) return { kind: 'archive', arc: arc, size: size };
+    return { kind: 'packed', size: size };
+  }
+  if (k === 'binary') return { kind: 'binary', size: size };
+  /* Остался текст — его и берём, но крупную запись в строку не разбираем:
+     на экран попадёт лишь начало, а память страницы кончится вся. */
+  if (size && size > textMax) return { kind: 'big', size: size };
+  const t = textFromBytes(bytes) || '';
+  if (!t) return { kind: 'binary', size: size };
+  const cap = Number(o.textChars) || 4000000;
+  return { kind: 'text', text: t.length > cap ? t.slice(0, cap) : t, size: size };
 }
 
 /* Запись архива: чем её показывать — разметкой, кодом или простым текстом. */

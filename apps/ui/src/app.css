@@ -457,6 +457,9 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 
 /* Содержимое архива и текстовые файлы. */
 .zip-head{font-size:12px;color:var(--muted);margin:0 0 10px}
+/* Упаковка внутри упаковки: строка возврата к прежнему перечню. */
+.zip-up{display:flex;align-items:center;gap:8px;margin:0 0 10px;flex-wrap:wrap}
+.zip-up-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .zip-row{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;
          margin-bottom:6px;cursor:pointer;background:var(--panel-2)}
 .zip-row:hover{border-color:var(--line-2)}
