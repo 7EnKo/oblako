@@ -18,6 +18,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
+import urllib.parse
 
 STORE = '/etc/nginx/tb-accounts.json'
 MAP = '/etc/nginx/conf.d/tb-accounts.conf'
@@ -360,6 +361,28 @@ def quotas_now(d=None):
     return out
 
 
+def _same_origin(srv):
+    """Пришёл ли запрос с той же страницы, что и наш сервер.
+
+    Host берём из заголовка Host; разрешающим считаем Origin и/или Referer,
+    у которых имя узла совпадает с нашим. Нет обоих заголовков или чужой
+    узел — запрос со стороны отклоняется."""
+    host = (srv.headers.get('Host') or '').split(':')[0].strip().lower()
+    if not host:
+        return False
+    for name in ('Origin', 'Referer'):
+        val = srv.headers.get(name) or ''
+        if not val:
+            continue
+        try:
+            sp = urllib.parse.urlsplit(val)
+        except Exception:
+            return False
+        if (sp.hostname or '').lower() == host:
+            return True
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'tb-accounts/1'
 
@@ -405,6 +428,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split('?')[0].rstrip('/')
         data = self._body()
+        # Любой меняющий состояние запрос принимаем только со своей страницы.
+        if path in ('/add', '/active', '/rename', '/remove') and not _same_origin(self):
+            self._send(403, {'ok': False, 'error': 'запрос отклонён: не удалось подтвердить источник'})
+            return
         with LOCK:
             if path == '/add':
                 ok, err = add(data.get('label'), data.get('cookie'))
