@@ -1,6 +1,23 @@
 <script>
   import { run as run_1, preventDefault, stopPropagation, createBubbler } from 'svelte/legacy';
 
+  /* Панель ввода не должна прятаться за нижней полосой браузера и за экранной
+     клавиатурой: высоту беседы берём из живого замера видимой части окна. */
+  onMount(() => {
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    const set = () => {
+      const h = Math.round((vv && vv.height) || window.innerHeight || 0);
+      if (h > 120) document.documentElement.style.setProperty('--app-h', h + 'px');
+    };
+    set();
+    if (vv) { vv.addEventListener('resize', set); vv.addEventListener('scroll', set); }
+    window.addEventListener('orientationchange', set);
+    return () => {
+      if (vv) { vv.removeEventListener('resize', set); vv.removeEventListener('scroll', set); }
+      window.removeEventListener('orientationchange', set);
+    };
+  });
+
   const bubble_1 = createBubbler();
   import { onMount, onDestroy, tick } from 'svelte';
   import * as api from '../lib/api.js';
@@ -6925,7 +6942,6 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       <div class="who">
         <div class="ai-mark">AI</div>
         <div>
-          <div class="ai-name">ИИ-агент</div>
           {#if busy || gate}
             <div class="ai-sub">{#if busy}печатает ответ…{:else}нужен вход в аккаунт{/if}</div>
           {/if}

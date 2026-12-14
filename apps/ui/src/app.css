@@ -1061,13 +1061,13 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 /* Телефон: у беседы своя прокрутка — шапка на месте, едут сообщения;
    боковое меню прокручивается; окно ужимается под экранную клавиатуру. */
 @media (max-width: 900px) {
-  .shell.ai-route{height:100dvh;overflow:hidden}
+  .shell.ai-route{height:var(--app-h, 100svh);max-height:var(--app-h, 100svh);overflow:hidden}
   .shell.ai-route .main{height:100%;min-height:0}
   .shell.ai-route .body.ai-body{flex:1;min-height:0;overflow:hidden;padding:0}
   .shell.ai-route .ai-pane,.shell.ai-route .ai-wrap{height:100%;min-height:0}
   .shell.ai-route .chat{height:100%;min-height:0}
   .shell.ai-route .chat-log{flex:1;max-height:none;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
   .shell.ai-route .chat-head{position:relative;z-index:4}
-  .shell.ai-route .composer{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+  .shell.ai-route .composer{padding-bottom:calc(14px + env(safe-area-inset-bottom))}
   .side{height:100dvh;max-height:100dvh;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
 }
