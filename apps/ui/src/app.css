@@ -1027,3 +1027,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   .tools-l,.tools-r{flex-wrap:nowrap;flex:0 0 auto}
   .tools-r{margin-left:8px}
 }
+
+@media (max-width: 700px) {
+  .msg .av { display: none; }   /* сообщения занимают всю ширину — текст стал крупнее */
+  .tools { margin: 0 0 10px; }
+}
