@@ -143,7 +143,10 @@ def cd_header(fname, download):
     kind = 'attachment' if download else 'inline'
     return "%s; filename=\"%s\"; filename*=UTF-8''%s" % (kind, ascii_name, quoted)
 
-os.makedirs(CACHE, exist_ok=True)
+try:
+    os.makedirs(CACHE, exist_ok=True)
+except Exception:
+    pass
 
 
 def decode(u):
