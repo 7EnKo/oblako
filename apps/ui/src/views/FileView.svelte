@@ -15,7 +15,7 @@
   import ZipList from '../lib/ZipList.svelte';
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
-    readArchive, renderEntryHtml, entryMode, entryTextNow, textFromBytes, looksBinary, centerBody,
+    readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody,
     isMhtmlText, mhtmlToHtml, mhtmlNote } from '../lib/preview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions, refitDocxTables } from '../lib/docxpage.js';
   /* Ширина и «зажим» боковой панели — те же правила, что и в беседе. */
@@ -73,6 +73,12 @@
   let link = $state('');
   let buf = $state(null);
   let zip = null;           /* разобранный архив: перечень и сами записи */
+  /* Раскрытые упаковки: верхняя — та, что открыта сейчас. Так упаковка внутри
+     упаковки (например, сжатая копия внутри выгрузки) открывается своим
+     перечнем, а не превращается в мусор на экране. */
+  let zstack = [];
+  let zDepth = $state(0);           /* сколько упаковок раскрыто — для кнопки «назад» */
+  let zipPath = $state('');         /* что открыто сейчас: имя файла и путь по упаковкам */
   let entries = $state([]);         /* записи архива — для общего перечня */
   let unpacked = $state(0);         /* сколько в архиве в распакованном виде */
   let part = $state(false);         /* перечень длинный: показаны первые записи */
@@ -218,19 +224,39 @@
      расширение — только потом решаем показывать. */
 
 
-  /* Запись архива: показываем тем же правилом, что и отдельный файл. */
+  /* Запись архива: показываем тем же правилом, что и отдельный файл. Вид
+     записи решают её собственные байты, а не имя: файл с именем «.tar»
+     нередко оказывается сжатой упаковкой, а имя «.txt» — двоичной выгрузкой.
+     Раньше запись разбиралась в текст всегда — и крупный двоичный слепок
+     замирал страницей, вместо того чтобы открыться. */
   async function openEntry(nm) {
     entryName = nm; entryHtml = ''; entryPage = ''; entryNote = '';
     entryText = ''; entrySrc = false; entryFull = false;
     const list = (zip && zip.entries) || [];
     const e = list.filter((x) => x.name === nm)[0] || {};
-    /* Запись дочитываем из архива тем же кодом, что и в беседе: при разборе
-       текст берётся не у всех записей, а показать нужно любую. */
-    let text = e.text || '';
-    if (!text) {
-      entryNote = 'Читаем запись…';
-      text = await entryTextNow(zip, e, nm);
+    entryNote = 'Читаем запись…';
+    const r = await openArcEntry(zip, e, nm).catch(() => ({ kind: 'none' }));
+    /* Упаковка внутри упаковки: открываем её так же, как отдельный архив, —
+       своим перечнем записей и кнопкой «назад» к прежней. */
+    if (r.kind === 'archive') {
+      zstack.push({ handle: zip, entries: entries, unpacked: unpacked, part: part,
+        title: zipPath, name: name });
+      zip = r.arc; entries = r.arc.entries; unpacked = r.arc.unpacked; part = r.arc.partial;
+      zDepth = zstack.length;
+      zipPath = (zipPath ? zipPath + ' \u203a ' : '') + nm;
+      entryName = ''; entryNote = '';
+      if (!r.arc.whole) entryNote = 'Часть упаковки не дошла — часть записей может не читаться.';
+      return;
     }
+    if (r.kind === 'binary' || r.kind === 'packed') {
+      entryNote = 'Внутри записи не текст — её можно скачать кнопкой напротив.';
+      return;
+    }
+    if (r.kind === 'big') {
+      entryNote = 'Запись крупная — показывать её здесь не станем. Скачать её можно кнопкой напротив.';
+      return;
+    }
+    const text = r.text || '';
     if (!text) {
       entryNote = 'Запись не прочиталась — её можно скачать кнопкой напротив.';
       return;
@@ -248,6 +274,17 @@
       return;
     }
     entryHtml = renderEntryHtml(text, nm);
+  }
+
+  /* Вернуться к прежней упаковке. */
+  function zipBack() {
+    const up = zstack.pop();
+    if (!up) return;
+    zip = up.handle; entries = up.entries; unpacked = up.unpacked; part = up.part;
+    zDepth = zstack.length;
+    const cut = zipPath.lastIndexOf(' \u203a ');
+    zipPath = cut > 0 ? zipPath.slice(0, cut) : '';
+    entryName = ''; entryHtml = ''; entryText = ''; entryPage = ''; entryNote = '';
   }
 
   /* Скачать одну запись из архива, не выгружая весь архив. */
@@ -330,6 +367,7 @@
         const z = looksArchive(buf) ? await readArchive(buf) : null;
         if (z && z.entries.length) {
           zip = z; entries = z.entries; unpacked = z.unpacked; part = z.partial;
+          zstack = []; zDepth = 0; zipPath = '';
           text = '';
           if (!z.whole) note = 'Часть архива не дошла — часть записей может не читаться.';
         } else if (sig === 'rar' || sig === '7z') {
@@ -584,6 +622,12 @@
       {#if showPage}<iframe class="doc-frame" sandbox="allow-scripts" srcdoc={pageSnap || text} title={name}></iframe>
       {:else}<pre class="code-view">{text}</pre>{/if}
     {:else if mode === 'archive' && entries.length}
+      {#if zDepth}
+        <div class="zip-up">
+          <button class="chip small" onclick={zipBack} title="Вернуться к прежней упаковке">← назад</button>
+          <span class="mini zip-up-name" title={zipPath}>{zipPath}</span>
+        </div>
+      {/if}
       <ZipList {entries} {unpacked} partial={part} active={entryName} onOpen={openEntry} onDownload={saveEntry} />
       {#if entryNote}<div class="mini" style="margin:10px 2px 0">{entryNote}</div>{/if}
       {#if entryName && (entrySrc || entryFull)}
