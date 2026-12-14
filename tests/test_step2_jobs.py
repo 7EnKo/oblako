@@ -78,7 +78,10 @@ def _mk_job(**kw):
 def test_payload_and_endmark(preview):
     p = preview
     assert p._is_end_mark('response') is True
-    assert p._is_end_mark({'object': 'response'}) is True
+    assert p._is_end_mark({'object': 'response', 'status': 'completed'}) is True
+    assert p._is_end_mark({'data': {'object': 'response', 'status': 'completed'}}) is True
+    assert p._is_end_mark({'object': 'response'}) is False          # без состояния — не отметка
+    assert p._is_end_mark({'object': 'response', 'status': 'running'}) is False
     assert p._is_end_mark({'object': 'message'}) is False
     # строка с event_type отдаётся как есть
     assert p._payload_of({'event_type': 'x'}) == {'event_type': 'x'}
@@ -113,8 +116,12 @@ def test_job_event_files_only_completed(preview):
 
 def test_job_event_end_mark(preview):
     job = {}
-    preview._job_event(job, b'{"object":"response"}')
+    preview._job_event(job, _b('{"object":"response","status":"completed"}'))
     assert job.get('ready') is True
+    # без состояния — ещё не готово (иначе ответ обрывался бы на полуслове)
+    job2 = {}
+    preview._job_event(job2, b'{"object":"response"}')
+    assert job2.get('ready') is None
 
 
 def test_job_event_bad_line_ignored(preview):
@@ -254,7 +261,7 @@ def _run_worker(preview, monkeypatch, job, responses):
 
 def test_worker_ready(preview, monkeypatch):
     data = (_b('{"type":"text","object":"message","id":"m1","delta":true,"text":"прив"}\n')
-            + _b('{"object":"response"}\n'))
+            + _b('{"object":"response","status":"completed"}\n'))
     j = _run_worker(preview, monkeypatch, _mk_job(), {ANSWER: data})
     assert j['state'] == 'готов'
     assert 'прив' in j['text']
@@ -287,7 +294,7 @@ def test_worker_expired_access(preview, monkeypatch):
 
 def test_worker_refreshes_url_from_history(preview, monkeypatch):
     hist = _hist_line(url=ANSWER)                     # адрес без времени/отмены
-    data = b'{"object":"response"}\n'
+    data = _b('{"object":"response","status":"completed"}\n')
     j = _run_worker(preview, monkeypatch, _mk_job(hist=HIST, url=''),
                     {HIST: hist, ANSWER: data})
     assert j['url'] == ANSWER

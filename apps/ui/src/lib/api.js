@@ -2919,6 +2919,40 @@ export const chatSteal = (chatId) => lockAsk('steal', chatId);
 export const chatPing = (chatId) => lockAsk('ping', chatId);
 export const chatFree = (chatId) => lockAsk('free', chatId);
 
+/* Приём ответа на сервере (шаг 2/3): страница заводит задание на нашем сервере
+   и спрашивает «что нового» — к файлу ответа сама не ходит. Ответ переживает
+   перезагрузку и закрытую вкладку.*/
+const JOB_BASE = '/tbaijob/';
+
+async function jobAsk(act, chatId, extra) {
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const tm = ctl ? setTimeout(() => { try { ctl.abort(); } catch (e) { /* уже закрыт */ } }, 4000) : 0;
+  try {
+    const state = act === 'state';
+    const res = await fetch(JOB_BASE + act + (state ? '?' + enc({ chat: chatId }) : ''), {
+      method: state ? 'GET' : 'POST',
+      credentials: 'same-origin',
+      headers: state
+        ? { Accept: 'application/json' }
+        : { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: state ? undefined : JSON.stringify(Object.assign({ chat: chatId }, extra || {})),
+      signal: ctl ? ctl.signal : undefined
+    });
+    if (!res.ok) return { ok: false, off: true };
+    const data = await res.json();
+    return data && typeof data === 'object' ? data : { ok: false, off: true };
+  } catch (e) {
+    return { ok: false, off: true };
+  } finally { if (tm) clearTimeout(tm); }
+}
+
+/* Завести (или продолжить) приём ответа в этой беседе на сервере. */
+export const jobStart = (chatId, opts) => jobAsk('start', chatId, opts);
+/* Что нового в приёме ответа: текст, файлы, состояние. */
+export const jobState = (chatId) => jobAsk('state', chatId);
+/* Убрать задание. */
+export const jobStop = (chatId) => jobAsk('stop', chatId);
+
 /* Внутреннее событие ответа (что именно прислала служба в этом кадре). */
 function stepPayload(frame) {
   if (!frame || typeof frame !== 'object') return null;

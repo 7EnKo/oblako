@@ -1217,12 +1217,18 @@ def _payload_of(obj):
 
 
 def _is_end_mark(p):
-    """Завершающая отметка: строка или объект со значением object == «response»."""
+    """Завершающая отметка ответа — та же примета, что и у страницы:
+       у события стоит object «response» И состояние «completed». Без состояния
+       отметкой не считаем (иначе раннее событие обрывало бы ответ на полуслове).
+       Внутри обёртки отметка может лежать в поле data."""
     if isinstance(p, str):
         return p == 'response'
-    if isinstance(p, dict):
-        return p.get('object') == 'response'
-    return False
+    if not isinstance(p, dict):
+        return False
+    box = p if p.get('object') == 'response' else (p.get('data') if isinstance(p.get('data'), dict) else None)
+    if not box or box.get('object') != 'response':
+        return False
+    return str(box.get('status') or '') == 'completed'
 
 
 def _job_event(job, line):
