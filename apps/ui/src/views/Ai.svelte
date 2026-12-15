@@ -23,6 +23,7 @@
   import * as api from '../lib/api.js';
   import { niceText, plainText, niceUserText } from '../lib/aiText.js';
   import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups, mergeFiles, withoutCopies, originalsOf, splitAttachments } from '../lib/aiAttach.js';
+  import { chatPick, startPickForChat, takePickForChat } from '../lib/chatpick.js';
   import { saveName, saveHidden, startDownload } from '../lib/savefile.js';
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
@@ -494,6 +495,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   onMount(() => {
     api.mark('вход на страницу', performance.now());
     window.addEventListener('resize', fitDocxPages);
+    /* Набор, отмеченный в разделе «Мои файлы», мог быть собран, пока беседа
+       была закрыта; а если она открыта — забираем его сразу по пометке. */
+    takePickedForChat();
+    chatPick.subscribe((p) => { if (p && p.items && p.items.length) takePickedForChat(); });
     if (demo) {
       dialogs = [{ id: 'demo', chatId: 'demo-chat', title: 'Пример беседы', at: Date.now(), msgs: [{ role: 'ai', text: GREET, status: 'done' }] }];
       openDialog('demo');
@@ -4315,7 +4320,24 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     });
   }
   function delAtt(a) { attach = attach.filter((x) => x !== a && x.doc_id !== a.doc_id); }
-  async function openPick() { pickOpen = true; pickSel = []; await loadPick('/'); }
+
+  /* Забираем набор, отмеченный в разделе «Мои файлы». Про слишком большой
+     файл говорим прямо, но закрепить его не запрещаем: пусть решает служба. */
+  function takePickedForChat() {
+    const got = takePickForChat();
+    if (!got || !got.length) return;
+    addAtt(got.map(toAtt));
+    const big = got.filter((i) => (i.size || 0) > ATT_MAX);
+    if (big.length) {
+      const b0 = big[0];
+      attNote = { kind: 'big', file: b0, name: b0.server_filename, busy: false,
+        text: 'Файл «' + b0.server_filename + '» — ' + sizeText(b0.size) + ': к вопросу служба принимает файлы примерно до ' + sizeText(ATT_MAX) + '. Файл закреплён; если служба его не примет, попробуйте меньший.' };
+    }
+  }
+  /* Прикрепляем файлы не своей панелью, а разделом «Мои файлы»: там виден
+     весь список, файл можно открыть и посмотреть до отправки, а отметить —
+     сразу несколько. Раздел передаёт отмеченное общей пометкой. */
+  async function openPick() { startPickForChat(); }
   /* Список для прикрепления — как обычный раздел файлов: папки видны и
      открываются, файлы отмечаются. Раньше папки отсеивались, и в корне
      можно было приложить только файлы, а заглянуть внутрь — никак. */

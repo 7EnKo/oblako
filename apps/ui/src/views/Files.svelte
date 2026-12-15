@@ -7,6 +7,9 @@
   import { downloadOwn } from '../lib/savefile.js';
   import { humanSize, humanDate, kindOf, chain, plural } from '../lib/format.js';
   import { qrSvg, qrSave } from '../lib/qr.js';
+  import { goto } from '$app/navigation';
+  import { base } from '$app/paths';
+  import { chatPick, cancelPickForChat } from '../lib/chatpick.js';
 
   /**
    * @typedef {Object} Props
@@ -278,6 +281,22 @@
     if (trash) { notice = 'Из корзины объект не открыть: сначала верните его — и он снова появится на прежнем месте.'; return; }
     if (item.isdir) dispatch('navigate', dir + (dir.endsWith('/') ? '' : '/') + item.server_filename);
     else dispatch('open', { item, dir });
+  }
+
+  /* Закрепляем отмеченное в беседе. Файл сначала можно открыть и посмотреть
+     (щелчок по названию), отметить можно сразу несколько. Показываем весь
+     список: если какой-то вид служба пока не принимает — это её дело, а не
+     повод его прятать. Папку закрепить нельзя — про это говорим прямо. */
+  function attachPicked() {
+    const items = pickedItems().filter((i) => !i.isdir);
+    if (!items.length) {
+      notice = 'К беседе закрепляют файлы, а не папки: раскройте папку и отметьте файлы внутри.';
+      return;
+    }
+    chatPick.set({ on: false,
+      items: items.map((i) => ({ fs_id: i.fs_id, server_filename: i.server_filename,
+                                 size: i.size, thumbs: i.thumbs || null })) });
+    goto(base + '/ai');
   }
 
   /* Скачивание ведём своей стороной: адрес службы наружу не отдаём. Общий
@@ -803,6 +822,14 @@
 
   <input class="hidden-file" type="file" multiple bind:this={fileEl} onchange={onPick} aria-hidden="true" tabindex="-1" />
 
+  {#if $chatPick.on}
+    <div class="demo-flag">
+      Выбираете файлы для беседы. Отметьте нужные флажками и нажмите «Закрепить в беседе» внизу.
+      Посмотреть файл можно, щёлкнув по его названию.
+      <button class="mini-btn tiny" onclick={cancelPickForChat}>Отмена</button>
+    </div>
+  {/if}
+
   <!-- Рамка выделения: тянется за курсором поверх списка. -->
   {#if band && (Math.abs(band.x1 - band.x0) > 5 || Math.abs(band.y1 - band.y0) > 5)}
     <div class="band" style={'left:' + Math.min(band.x0, band.x1) + 'px;top:' + Math.min(band.y0, band.y1) + 'px;width:' + Math.abs(band.x1 - band.x0) + 'px;height:' + Math.abs(band.y1 - band.y0) + 'px'}></div>
@@ -1078,6 +1105,7 @@
         <button class="btn" onclick={() => pickPicked('copy')}>Копировать в…</button>
         <button class="btn" onclick={() => pickPicked('move')}>Переместить в…</button>
         <button class="btn danger" onclick={() => openDelete(pickedItems())}>Удалить</button>
+        <button class="btn" class:primary={$chatPick.on} onclick={attachPicked}>Закрепить в беседе</button>
       {/if}
       <button class="btn" onclick={() => (picked = [])}>Снять выбор</button>
     </div>

@@ -534,7 +534,7 @@
           <div class="side-chat" class:on={d.id === $chatNav.currentId} class:restored={d.restored} role="button" tabindex="0"
                onclick={() => $chatNav.pick(d.id)} onkeydown={(e) => (e.key === 'Enter' ? $chatNav.pick(d.id) : null)}>
             <span class="sc-text">
-              <span class="sc-title">{d.title}{#if d.restored}<span class="sc-badge" title="Заведена из своей записи, а не из списка службы">восстановлена</span>{/if}</span>
+              <span class="sc-title">{d.title}</span>
               <span class="mini">{d.line}</span>
             </span>
             {#if delShow}
