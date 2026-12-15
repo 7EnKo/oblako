@@ -551,26 +551,28 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
 
   function tryOpenPending() {
     if (!pendingChat) return;
-    const d = byChat(pendingChat);
-    if (d) { pendingChat = ''; openDialog(d.id); return; }
+    const cid = String(pendingChat);
+    const d = byChat(cid);
+    pendingChat = '';
+    if (d) { openDialog(d.id); return; }
     /* Записи в списке службы нет, а переписка по номеру, возможно, цела:
        заводим беседу сами — она встанет в панель как обычная. */
-    adoptLostChat(String(pendingChat));
+    adoptById(cid, false).then((ok) => { const dd = byChat(cid); if (ok && dd) openDialog(dd.id); });
   }
 
   /* Беседа, пропавшая из списка службы, но живая по номеру: держим её у
      себя и показываем наравне с прочими. Пустой номер (ни названия, ни
      строк) в список не тащим. */
-  async function adoptLostChat(cid) {
-    if (!cid || demo) { pendingChat = ''; return; }
-    if (adopting[cid]) return;
+  async function adoptById(cid, quiet) {
+    if (!cid || demo) return false;
+    if (byChat(cid)) return true;
+    if (adopting[cid]) return false;
     adopting[cid] = true;
     let info = { name: '', rows: 0, reachable: false, ok: false };
     try { info = await api.savedChatInfo(cid); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
     adopting[cid] = false;
-    if (!info.ok) { pendingChat = ''; say('Беседу по этому номеру служба не отдаёт'); return; }
-    const have = byChat(cid);
-    let d = have;
+    if (!info.ok) { if (!quiet) say('Беседу по этому номеру служба не отдаёт'); return false; }
+    let d = byChat(cid);
     if (!d) {
       d = { id: 'k' + cid, chatId: cid, title: info.name || 'Беседа', at: Date.now(),
             remote: true, saved: true, loaded: false, msgs: [] };
@@ -579,8 +581,21 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     }
     api.saveChatRecord(cid, info.name || d.title, d.at || Date.now());
     saveChatListCopy();
-    pendingChat = '';
-    openDialog(d.id);
+    return true;
+  }
+
+  /* Беседы, которые держим у себя всегда: их запись из списка службы пропала,
+     а переписка по номеру цела. Заводим их при каждом входе, если служба по
+     этому номеру отвечает, — тогда они в панели наравне с прочими и не
+     пропадают при обновлении страницы. */
+  const HELD_CHATS = ['8a71050c140e85dde5dc5289'];
+
+  async function seedLostChats() {
+    const have = new Set(api.savedChats().map((r) => r.chatId));
+    for (const cid of HELD_CHATS) {
+      if (byChat(cid) || have.has(cid)) continue;
+      await adoptById(cid, true);
+    }
   }
 
   /* Держим адрес страницы в соответствии с открытой беседой. */
@@ -791,15 +806,23 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           dialogs = dialogs.slice();
         }
       }
-      /* Беседы, которых служба больше не называет, но переписка которых цела:
-         держим их сами — в панели они стоят наравне с обычными. */
+      /* Беседы, которых служба больше не называет: держим те, чья переписка
+         по номеру цела. Те, что служба по этому номеру не отдаёт вовсе
+         (например, номер из другого аккаунта), из своего списка убираем —
+         чтобы в панели не стояла пустая беседа. */
       const kept = api.savedChats();
-      kept.forEach((r) => {
-        if (!r.chatId || byChat(r.chatId)) return;
+      for (const r of kept) {
+        if (!r.chatId || byChat(r.chatId)) continue;
+        let info = { name: '', rows: 0, reachable: false, ok: false };
+        try { info = await api.savedChatInfo(r.chatId); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
+        if (!info.ok) { api.dropSavedChat(r.chatId); continue; }
         dialogs = dialogs.concat([{ id: 'k' + r.chatId, chatId: r.chatId,
-          title: r.title || 'Беседа', at: r.at || 0, remote: true, saved: true,
+          title: info.name || r.title || 'Беседа', at: r.at || 0, remote: true, saved: true,
           loaded: false, msgs: [] }]);
-      });
+      }
+      dialogs = dialogs.slice();
+      /* Заводим беседы, которые держим у себя всегда, если их ещё нет. */
+      await seedLostChats();
       dialogs = dialogs.slice();
       /* Обновляем свою копию оглавления — на следующий вход панель
          наполнится из неё. Пишем весь известный список, а не только первую
@@ -5170,6 +5193,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let pvPart = $state(false);
   let pvSize = $state(0);      /* сколько всего в файле — чтобы показать, что уже прогружено */
   let pvPlain = $state(false); /* код без подсветки — переключатель тот же, что и в облаке */
+  /* Упаковка, которую по кускам не разобрать: показать её содержимое можно,
+     только скачав архив целиком. Тогда спрашиваем человека и показываем
+     ход — сколько уже получено. */
+  let pvDl = $state(null);   // {raw, name, size, busy, got, total, err} или null
   let pvBody = $state(null);   /* окно просмотра: помним его прокрутку при догрузке */
   /* Ширина боковой панели просмотра. Ноль — ширина по оформлению; свою ширину
      человек задаёт, потянув за левый край панели, и она запоминается. */
@@ -5811,7 +5838,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     dropWord();
     pvBytes = null; pvPageEl = null;
     pvPage = 0;
-    pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
+    pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false; pvDl = null;
     pvArc = null; pvStack = []; pvDepth = 0; pvPath = '';
     pvNote = 'Смотрим, что внутри…';
     pv = Object.assign({}, pv, { busy: true, cur: f });
@@ -5916,6 +5943,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         pvPart = !!data.partial;
         pvNote = pvEntries.length ? '' : 'Архив пуст.';
       }
+    } else if (data.kind === 'need-download') {
+      /* По кускам перечень не собрался — архив целиком сами не качаем.
+         Предлагаем человеку посмотреть его скачиванием, с ходом. */
+      pvEntries = []; pvUnpack = 0; pvPart = false; pvArc = null;
+      pvDl = { raw: raw, name: fname, size: Number(data.size) || 0,
+               busy: false, got: 0, total: Number(data.size) || 0, err: '' };
+      pvNote = 'Перечень этого архива можно собрать только по всему файлу целиком. Скачать его сейчас или открыть в официальном клиенте.';
     } else if (data.kind === 'image' || data.kind === 'video' || data.kind === 'audio' || data.kind === 'pdf') {
       /* Помощник узнал по содержимому, что это за файл: показываем его целиком —
          картинку, запись или документ, как и положено. */
@@ -6043,6 +6077,56 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       } catch (e) { /* ничего страшного: остаток покажет следующая попытка */ }
     }
     if (pv && pv.cur === f) keepPvView(() => { pv = Object.assign({}, pv, { moreBusy: false }); });
+  }
+
+  /* «Посмотреть со скачиванием»: архив берётся целиком только сейчас и с ходом.
+     Сначала перечень собирает служба (сам файл к нам не едет), а затем мы берём
+     уже готовую копию у службы и разбираем её как обычную — тогда и записи
+     открываются и скачиваются ровно так же, как у любого другого архива. */
+  async function pvUnpackGo() {
+    if (!pvDl || pvDl.busy) return;
+    const raw = pvDl.raw, nm = pvDl.name;
+    pvDl = Object.assign({}, pvDl, { busy: true, got: 0, err: '' });
+    const st = await api.unpackStart(raw, nm);
+    if (!st || !st.ok || !st.id) {
+      pvDl = Object.assign({}, pvDl, { busy: false, err: (st && st.error) || 'не удалось завести скачивание' });
+      return;
+    }
+    const id = st.id;
+    for (let i = 0; i < 900; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const s = await api.unpackState(id);
+      if (!s || !s.ok) { pvDl = Object.assign({}, pvDl, { busy: false, err: 'скачивание потерялось' }); return; }
+      pvDl = Object.assign({}, pvDl, { got: Number(s.got) || 0, total: Number(s.total) || pvDl.total });
+      if (s.state === 'ошибка') { pvDl = Object.assign({}, pvDl, { busy: false, err: s.error || 'скачать не удалось' }); return; }
+      if (s.state === 'готов') {
+        /* Копия у службы уже готова — берём её, разбираем у себя. */
+        pvDl = Object.assign({}, pvDl, { got: pvDl.total || pvDl.got });
+        try {
+          const rr = await fetch(api.blobUrl(raw, nm, '', false), { credentials: 'same-origin' });
+          if (rr.ok) {
+            const got = await rr.arrayBuffer();
+            if (looksArchive(got)) {
+              const z = await readArchive(got);
+              if (z && z.entries.length) {
+                pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial; pvArc = z;
+                pvNote = z.whole ? '' : 'Часть архива не дошла — часть записей может не читаться.';
+                pvDl = null;
+                return;
+              }
+            }
+          }
+        } catch (e) { /* ниже покажем перечень от службы */ }
+        pvEntries = s.entries || [];
+        pvUnpack = s.unpacked || 0;
+        pvPart = false;
+        pvArc = null;
+        pvNote = pvEntries.length ? '' : 'Архив пуст.';
+        pvDl = null;
+        return;
+      }
+    }
+    pvDl = Object.assign({}, pvDl, { busy: false, err: 'скачивание идёт дольше обычного' });
   }
 
   async function openEntry(name) {
@@ -7886,6 +7970,17 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
               </button>
             {:else if pvSize}
               <div class="mini" style="margin:8px 10px 10px">Показан весь файл: {sizeText(pvSize)}{#if pvPageNote}{' · '}{pvPageNote}{/if}{' · '}конец файла</div>
+            {/if}
+          {:else if pvDl}
+            <div class="pv-note">{pvNote}</div>
+            {#if pvDl.busy}
+              <div class="mini" style="margin:10px">Скачиваем архив… {api.bytesText(pvDl.got)}{pvDl.total ? ' из ' + api.bytesText(pvDl.total) : ''}</div>
+              <div style="margin:0 10px 12px;height:8px;border-radius:4px;background:rgba(255,255,255,.12);overflow:hidden">
+                <div style="height:100%;background:#4c9aff;transition:width .3s;width:{pvDl.total ? Math.min(100, Math.round(pvDl.got / pvDl.total * 100)) : 0}%"></div>
+              </div>
+            {:else}
+              <button class="chip" style="margin:8px 10px" onclick={pvUnpackGo}>Посмотреть со скачиванием</button>
+              {#if pvDl.err}<div class="mini" style="margin:0 10px 12px">{pvDl.err}</div>{/if}
             {/if}
           {:else if pvNote}
             <div class="pv-note">{pvNote}</div>

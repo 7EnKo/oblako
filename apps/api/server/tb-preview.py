@@ -2,11 +2,21 @@
 # -*- coding: utf-8 -*-
 """Локальный помощник просмотра: скачивает файл беседы по внутренней ссылке службы,
    разбирает архив или отдаёт текст. Слушает только 127.0.0.1."""
-import base64, hashlib, io, json, os, re, subprocess, threading, time, zipfile, zlib
+import base64, hashlib, io, json, os, re, subprocess, sys, threading, time, zipfile, zlib
 import hmac
 import ipaddress
 import urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# Разбор оглавлений zip (включая zip64), rar4/5 и 7z лежит отдельным модулем
+# tbtail.py рядом с этой службой: он читает только хвост, начало и заголовки
+# записей, а сам архив целиком не тянет. Если модуля нет — лёгкий путь просто
+# не сработает, и ничего другого не сломается.
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import tbtail
+except Exception:
+    tbtail = None
 
 PORT = 8790
 CACHE = '/var/cache/tb-preview'
@@ -805,6 +815,162 @@ def zip_tail_entry(u, cookie, name):
     if it['method'] == 8:
         raw = zlib.decompress(raw, -15)
     return raw
+
+
+# ---------- оглавление любой упаковки по кускам ----------
+# zip, zip64, rar4/5 и 7z разбираем одним общим слоем: он читает куски файла
+# у службы и только по ним собирает перечень записей. Сам архив при этом не
+# качается — за это и держится лёгкий путь показа.
+
+def _tail_reader(u, cookie):
+    """Чтение файла кусками у службы — для общего разбора упаковок."""
+    def fetch(first, last):
+        body, total, _st = _range(u, cookie, first, last)
+        return body, total
+    return tbtail.Reader(fetch, 0)
+
+
+def _bytes_reader(data):
+    """Тот же слой поверх уже приехавших байт (когда архив всё же скачали)."""
+    size = len(data or b'')
+
+    def fetch(first, last):
+        first = max(0, int(first))
+        last = min(int(last), size - 1)
+        if last < first:
+            return b'', size
+        return data[first:last + 1], size
+
+    return tbtail.Reader(fetch, size)
+
+
+def archive_index(u, cookie, name='', data=None):
+    """Что за упаковка и что в ней. Возвращает (вид, размер, записи,
+       распакованный размер). data — уже приехавшие байты; иначе читаем кусками."""
+    rd = _bytes_reader(data) if data is not None else _tail_reader(u, cookie)
+    kind, (total, items, unpacked) = tbtail.idx_archive(rd, name)
+    return kind, total, items, unpacked
+
+
+# ---------- «посмотреть со скачиванием» с настоящим ходом ----------
+# Когда по кускам упаковку разобрать не удалось, архив целиком качается
+# только по явной просьбе человека — и при этом видно, сколько уже
+# получено. Задание живёт в памяти службы: страница заводит его и время
+# от времени спрашивает «как дела».
+UNPACK = {}                   # id -> {состояние, получено, всего, записи, …}
+UNPACK_LOCK = threading.Lock()
+UNPACK_KEEP = 3600            # сколько держим готовое задание
+UNPACK_MAX = 8                # сколько заданий ведём разом
+
+
+def _unpack_prune():
+    now = time.time()
+    for k in list(UNPACK.keys()):
+        if now - float(UNPACK[k].get('at') or now) > UNPACK_KEEP:
+            UNPACK.pop(k, None)
+
+
+def _stream_pull(url, cookie, sink, prog, depth=0):
+    """Скачивание архива целиком с отчётом о ходе: читаем кусками и после
+       каждого куска обновляем «получено». Переходы разбираем сами — как и
+       везде, адрес перехода проверяем, чтобы не уйти на посторонний узел."""
+    import http.client, ssl
+    sp = urllib.parse.urlsplit(url)
+    host = sp.hostname or ''
+    path_q = (sp.path or '/') + (('?' + sp.query) if sp.query else '')
+    conn = http.client.HTTPSConnection(host, timeout=180, context=ssl.create_default_context())
+    try:
+        h = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.terabox.com/', 'Accept': '*/*'}
+        if cookie:
+            h['Cookie'] = cookie
+        conn.request('GET', path_q or '/', headers=h)
+        r = conn.getresponse()
+        if r.status in (301, 302, 303, 307, 308) and depth < 3:
+            loc = r.getheader('Location') or ''
+            try:
+                r.read(65536)
+            except Exception:
+                pass
+            if loc:
+                nxt = urllib.parse.urljoin(url, loc)
+                if not allowed(nxt):
+                    raise ValueError('переход на посторонний адрес')
+                return _stream_pull(nxt, cookie, sink, prog, depth + 1)
+            raise ValueError('переход без адреса')
+        if r.status >= 400:
+            raise ValueError('служба ответила %d' % r.status)
+        try:
+            cl = int(r.getheader('Content-Length') or 0)
+        except Exception:
+            cl = 0
+        if cl:
+            prog['total'] = cl
+        got = 0
+        while True:
+            chunk = r.read(262144)
+            if not chunk:
+                break
+            sink.write(chunk)
+            got += len(chunk)
+            prog['got'] = got
+            if got > MAXBYTES:
+                raise ValueError('файл слишком большой')
+        return got
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _unpack_run(jid, u, cookie, name):
+    """Задание: скачать архив целиком с ходом и собрать его перечень."""
+    def put(**kw):
+        with UNPACK_LOCK:
+            j = UNPACK.get(jid)
+            if j is not None:
+                j.update(kw)
+                j['at'] = time.time()
+    put(state='идёт')
+    tmp = os.path.join(CACHE, 'unpack-' + jid + '.part')
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(tmp, 'wb') as fh:
+            _stream_pull(u, cookie, fh, UNPACK.get(jid) or {})
+        data = open(tmp, 'rb').read()
+        put(got=len(data), total=(UNPACK.get(jid) or {}).get('total') or len(data))
+        items = []
+        packer = ''
+        total = len(data)
+        unpacked = 0
+        if tbtail is not None:
+            try:
+                packer, total, items, unpacked = archive_index(u, cookie, name, data=data)
+            except Exception:
+                items = []
+        if not items:
+            try:
+                if is_zip(data):
+                    e2, t2 = entries_of(data)
+                    items = e2
+                    total = len(data)
+                    unpacked = t2
+                    packer = 'zip'
+            except Exception:
+                items = []
+        if items:
+            _log('архив скачан целиком:', name[:40], 'записей', len(items), 'байт', len(data))
+            put(state='готов', entries=items, size=total, unpacked=unpacked, packer=packer)
+        else:
+            put(state='ошибка', error='перечень архива не собрался')
+    except Exception as e:
+        _log('скачивание архива не вышло:', name[:40], type(e).__name__, str(e)[:80])
+        put(state='ошибка', error=type(e).__name__)
+    finally:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
 
 
 # Какие имена и виды относятся к картинкам, записям и документам.
@@ -1719,6 +1885,43 @@ class H(BaseHTTPRequestHandler):
         _log('очистка кэшей на сервере:', json.dumps(out, ensure_ascii=False))
         return self.js(out)
 
+    def _unpack_start(self, q):
+        """Человек сам попросил скачать архив целиком — заводим задание с ходом."""
+        try:
+            u = decode((q.get('u') or [''])[0])
+        except Exception:
+            return self.js({'ok': False, 'error': 'плохая ссылка'}, 400)
+        if not allowed(u):
+            return self.js({'ok': False, 'error': 'ссылка не из службы'}, 403)
+        name = (q.get('name') or [''])[0]
+        _cookie = _cloud_cookie(self.headers.get('Cookie')) or _host_cookie()
+        with UNPACK_LOCK:
+            _unpack_prune()
+            if len([1 for j in UNPACK.values() if j.get('state') == 'идёт']) >= UNPACK_MAX:
+                return self.js({'ok': False, 'error': 'слишком много заданий разом'}, 429)
+            jid = hashlib.sha1((u + '|' + str(time.time())).encode('utf-8')).hexdigest()[:16]
+            UNPACK[jid] = {'state': 'идёт', 'got': 0, 'total': 0, 'entries': [],
+                           'size': 0, 'unpacked': 0, 'packer': '', 'error': '', 'at': time.time()}
+        th = threading.Thread(target=_unpack_run, args=(jid, u, _cookie, name))
+        th.daemon = True
+        th.start()
+        _log('задание на скачивание архива заведено:', name[:40], jid)
+        return self.js({'ok': True, 'id': jid, 'state': 'идёт', 'got': 0, 'total': 0})
+
+    def _unpack_state(self, q):
+        """Как идёт скачивание архива: сколько получено, готово ли, что внутри."""
+        jid = (q.get('id') or [''])[0]
+        with UNPACK_LOCK:
+            j = UNPACK.get(jid)
+            if not j:
+                return self.js({'ok': False, 'error': 'задание не найдено'}, 404)
+            j['at'] = time.time()
+            return self.js({'ok': True, 'id': jid, 'state': j.get('state'),
+                            'got': int(j.get('got') or 0), 'total': int(j.get('total') or 0),
+                            'entries': j.get('entries') or [], 'size': int(j.get('size') or 0),
+                            'unpacked': int(j.get('unpacked') or 0), 'packer': j.get('packer') or '',
+                            'error': j.get('error') or ''})
+
     def do_GET(self):
         _log("запрос GET", self.path[:200], "от", self.client_address[0])
         if urllib.parse.urlsplit(self.path).path in ("/session", "/tbview/session"):
@@ -1730,6 +1933,12 @@ class H(BaseHTTPRequestHandler):
         if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/job/state", "/tbjob/state"):
             _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self._job_state({'chat': (_q.get('chat') or [''])[0]})
+        if urllib.parse.urlsplit(self.path).path.rstrip('/') == '/unpack/start':
+            _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self._unpack_start(_q)
+        if urllib.parse.urlsplit(self.path).path.rstrip('/') == '/unpack/state':
+            _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self._unpack_state(_q)
         sp = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(sp.query)
         if sp.path.rstrip('/') in ('', '/tbview'):
@@ -1760,14 +1969,29 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 _log('перечень архива не вышел:', type(e).__name__, str(e)[:50])
         if (sp.path.rstrip('/') == '/inspect' and ext not in OFFICE
-                and (ext in ARCHIVE_EXT or not ext)):
+                and (ext in ARCHIVE_EXT or not ext) and tbtail is not None):
             try:
-                _total, _items, _unpacked = zip_tail_index(u, _cookie)
-                if _total > TAIL_MIN:
-                    _log('оглавление по хвосту:', name[:40], 'записей', len(_items), 'размер', _total)
-                    return self.js({'kind': 'zip', 'entries': _items, 'size': _total, 'unpacked': _unpacked})
+                _kind, _total, _items, _unpacked = archive_index(u, _cookie, name)
+                if _items:
+                    _log('оглавление по кускам:', name[:40], _kind, 'записей', len(_items),
+                         'размер', _total)
+                    return self.js({'kind': 'zip', 'packer': _kind, 'entries': _items,
+                                    'size': _total, 'unpacked': _unpacked})
             except Exception as e:
-                _log('лёгкий путь не вышел, беру целиком:', name[:40], type(e).__name__, str(e)[:50])
+                _log('оглавление по кускам не вышло:', name[:40], type(e).__name__, str(e)[:60])
+            # По кускам не разобрали. Архив целиком сами НЕ качаем: говорим об этом
+            # прямо, а человек решает сам («Посмотреть со скачиванием»).
+            if q.get('dl', [''])[0] != '1':
+                try:
+                    _head0, _sz0 = read_span(u, _cookie, 0, HEAD_BYTES)
+                except Exception:
+                    _head0, _sz0 = b'', 0
+                _looks = (_sz0 > TAIL_MIN and (_head0[:2] == b'PK'
+                                              or _head0[:4] == b'Rar!'
+                                              or _head0.startswith(b'7z\xbc\xaf\x27\x1c')))
+                if _looks:
+                    _log('архив целиком не качаю, жду согласия:', name[:40], 'байт', _sz0)
+                    return self.js({'kind': 'need-download', 'size': _sz0})
         if (sp.path.rstrip('/') == '/piece' and q.get('entry', [''])[0]
                 and ext in TAR_EXT.union(GZ_TAR_EXT)):
             try:
@@ -1852,14 +2076,24 @@ class H(BaseHTTPRequestHandler):
                 return self.js({'error': 'файл не скачался: ' + type(e).__name__}, 502)
 
         if sp.path.rstrip('/') == '/inspect':
+            if ext in OFFICE and is_zip(data):
+                return self.js({'kind': 'text', 'text': office_text(data, ext)})
+            # Архив уже скачан целиком — разбираем любым разбором: и ZIP, и RAR, и 7z.
+            if tbtail is not None:
+                try:
+                    _k2, _t2, _i2, _u2 = archive_index(u, _cookie, name, data=data)
+                    if _i2:
+                        return self.js({'kind': 'zip', 'packer': _k2, 'entries': _i2,
+                                        'size': _t2, 'unpacked': _u2})
+                except Exception as e:
+                    _log('разбор скачанного архива не вышел:', name[:40], type(e).__name__, str(e)[:50])
             if is_zip(data):
                 try:
                     items, total = entries_of(data)
                 except Exception:
                     return self.js({'kind': 'other'})
-                if ext in OFFICE:
-                    return self.js({'kind': 'text', 'text': office_text(data, ext)})
-                return self.js({'kind': 'zip', 'entries': items, 'size': len(data), 'unpacked': total})
+                return self.js({'kind': 'zip', 'packer': 'zip', 'entries': items,
+                                'size': len(data), 'unpacked': total})
             t = text_of(data)
             if t:
                 return self.js({'kind': 'text', 'text': t})

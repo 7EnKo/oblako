@@ -1881,16 +1881,18 @@ export async function savedChatInfo(chatId) {
       page_no: 1, page_size: 20,
       create_time: Math.floor(Date.now() / 1000)
     }, { head: true });
-    /* Ответ службы приходит в обёртке {data, …}: в ней лежит целый ответ службы,
-       а внутри него — её собственное поле data с перепиской. Берём именно эти
-       две ступени: раньше здесь читали их напрямую, и признак «служба отвечает»
-       всегда выходил ложным — поэтому пропавшая, но живая беседа не заводилась. */
+    /* Ответ службы приходит в обёртке {data, …}, а иногда — с ешё одной
+       ступенью внутри, и поле «код» при этом не всегда есть. Поэтому
+       «служба отвечает» определяем по самому делу: есть ли у беседы
+       название или строки. — раньше здесь смотрели только на поле кода,
+       и при его отсутствии ответа как бы не было. */
     const body = (got && got.data) || {};
-    const d = (body && body.data) || {};
+    const inner = (body && body.data) || {};
+    const d = (inner && (inner.chat || inner.message_list)) ? inner : body;
     const rows = d.message_list ? d.message_list.length : 0;
     const name = String((d.chat && d.chat.name) || '');
-    const reachable = !!(body && body.errno === 0);
-    return { name: name, rows: rows, reachable: reachable, ok: !!(reachable && (rows || name)) };
+    const has = !!(name || rows);
+    return { name: name, rows: rows, reachable: has, ok: has };
   } catch (e) { return { name: '', rows: 0, reachable: false, ok: false }; }
 }
 
@@ -2516,9 +2518,31 @@ export function realUrl(u) {
   return s;
 }
 
-/* Посмотреть, что внутри: архив, текст или документ. */
-export function inspectUrl(raw, name) {
-  return viewBase + '/inspect?u=' + code(realUrl(raw)) + '&name=' + encodeURIComponent(name || '');
+/* Посмотреть, что внутри: архив, текст или документ. С согласием человека
+   (dl) служба может взять архив целиком — тогда перечень собирается по нему. */
+export function inspectUrl(raw, name, dl) {
+  return viewBase + '/inspect?u=' + code(realUrl(raw)) + '&name=' + encodeURIComponent(name || '') + (dl ? '&dl=1' : '');
+}
+
+/* «Посмотреть со скачиванием»: архив берётся целиком только по явной
+   просьбе человека — и при этом видно, сколько уже получено. */
+export function unpackStart(raw, name) {
+  return fetch(viewBase + '/unpack/start?u=' + code(realUrl(raw)) + '&name=' + encodeURIComponent(name || ''), { credentials: 'same-origin' })
+    .then((r) => r.json()).catch(() => null);
+}
+
+export function unpackState(id) {
+  return fetch(viewBase + '/unpack/state?id=' + encodeURIComponent(id || ''), { credentials: 'same-origin' })
+    .then((r) => r.json()).catch(() => null);
+}
+
+/* Размер числом — человеку понятнее, чем байты. */
+export function bytesText(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return b + ' Б';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' КБ';
+  if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' МБ';
+  return (b / (1024 * 1024 * 1024)).toFixed(2) + ' ГБ';
 }
 
 /* Содержимое одной записи архива или самого файла. */
