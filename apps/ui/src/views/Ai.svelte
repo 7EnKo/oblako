@@ -4156,18 +4156,36 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   }
   function delAtt(a) { attach = attach.filter((x) => x !== a && x.doc_id !== a.doc_id); }
   async function openPick() { pickOpen = true; pickSel = []; await loadPick('/'); }
+  /* Список для прикрепления — как обычный раздел файлов: папки видны и
+     открываются, файлы отмечаются. Раньше папки отсеивались, и в корне
+     можно было приложить только файлы, а заглянуть внутрь — никак. */
+  function pickJoin(dir, name) {
+    const d = String(dir || '/');
+    return (d.endsWith('/') ? d : d + '/') + name;
+  }
+  function pickUpDir() {
+    const d = String(pickDir || '/');
+    if (d === '/' || !d) return '/';
+    const cut = d.replace(/\/+$/, '').split('/');
+    cut.pop();
+    return cut.join('/') || '/';
+  }
   async function loadPick(dir) {
     pickBusy = true; pickErr = '';
-    try { const items = await api.list(dir); pickDir = dir; pickItems = (items || []).filter((i) => !i.isdir); }
+    try { const items = await api.list(dir); pickDir = dir; pickItems = items || []; }
     catch (e) { pickErr = (e && e.message) || 'Не открылось'; pickItems = []; }
     pickBusy = false;
+  }
+  function pickTap(it) {
+    if (it && it.isdir) return loadPick(pickJoin(pickDir, it.server_filename));
+    return pickToggle(it);
   }
   function pickToggle(it) {
     const id = String(it.fs_id);
     pickSel = pickSel.indexOf(id) >= 0 ? pickSel.filter((x) => x !== id) : pickSel.concat(id);
   }
   function pickConfirm() {
-    const chosen = pickItems.filter((i) => pickSel.indexOf(String(i.fs_id)) >= 0);
+    const chosen = pickItems.filter((i) => !i.isdir && pickSel.indexOf(String(i.fs_id)) >= 0);
     /* Слишком большое вложение служба не примет — предупреждаем сразу, ещё до
        того, как файл попадёт к вопросу. */
     const big = chosen.filter((i) => (i.size || 0) > ATT_MAX);
@@ -7619,17 +7637,26 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
           </button>
         </div>
-        <div class="pick-dir" title={pickDir}>{pickDir}</div>
+        <div class="pick-dir" title={pickDir}>
+          {#if pickDir !== '/'}
+            <button class="pick-up" title="На уровень выше" onclick={() => loadPick(pickUpDir())}>↑</button>
+          {/if}
+          <span class="pick-path">{pickDir}</span>
+        </div>
         <div class="pick-list">
           {#if pickBusy}<div class="pick-note">Открываем…</div>
           {:else if pickErr}<div class="pick-note bad">{pickErr}</div>
-          {:else if !pickItems.length}<div class="pick-note">Здесь нет файлов</div>
+          {:else if !pickItems.length}<div class="pick-note">Здесь пусто</div>
           {:else}
             {#each pickItems as it (it.fs_id)}
-              <button class="pick-row" class:on={pickSel.indexOf(String(it.fs_id)) >= 0} onclick={() => pickToggle(it)}>
-                <span class="pick-ext">{extOf({ filename: it.server_filename }).toUpperCase().slice(0, 4) || 'ФАЙЛ'}</span>
+              <button class="pick-row" class:on={!it.isdir && pickSel.indexOf(String(it.fs_id)) >= 0} onclick={() => pickTap(it)}>
+                {#if it.isdir}
+                  <span class="pick-ext dir">ПАПКА</span>
+                {:else}
+                  <span class="pick-ext">{extOf({ filename: it.server_filename }).toUpperCase().slice(0, 4) || 'ФАЙЛ'}</span>
+                {/if}
                 <span class="pick-name" title={it.server_filename}>{it.server_filename}</span>
-                <span class="pick-size">{sizeText(it.size)}</span>
+                <span class="pick-size">{it.isdir ? 'открыть' : sizeText(it.size)}</span>
               </button>
             {/each}
           {/if}

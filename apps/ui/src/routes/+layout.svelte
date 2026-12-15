@@ -336,10 +336,30 @@
     }
     const onDoc = () => { acctOpen = false; };
     window.addEventListener('click', onDoc);
+    /* Нижняя граница окна на телефоне: адресная строка и панель браузера
+       отнимают часть экрана, из-за чего поле ввода уезжало под них. Берём
+       размеры у видимой части окна и отдаём раскладке две величины:
+       --vvh — высота видимой части, --kb — сколько снизу закрыто. */
+    const vv = window.visualViewport;
+    const putVv = () => {
+      const h = (vv && vv.height) ? Math.round(vv.height) : window.innerHeight;
+      const hidden = vv ? Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop))) : 0;
+      document.documentElement.style.setProperty('--vvh', h + 'px');
+      document.documentElement.style.setProperty('--kb', hidden + 'px');
+    };
+    putVv();
+    const vvTimer = setInterval(putVv, 500);
+    window.addEventListener('resize', putVv);
+    window.addEventListener('orientationchange', putVv);
+    if (vv) { vv.addEventListener('resize', putVv); vv.addEventListener('scroll', putVv); }
     return () => {
       window.removeEventListener('error', onCrash);
       window.removeEventListener('unhandledrejection', onCrash);
       window.removeEventListener('click', onDoc);
+      clearInterval(vvTimer);
+      window.removeEventListener('resize', putVv);
+      window.removeEventListener('orientationchange', putVv);
+      if (vv) { vv.removeEventListener('resize', putVv); vv.removeEventListener('scroll', putVv); }
     };
   });
 

@@ -1133,3 +1133,44 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
   .share-actions { width: 100%; justify-content: flex-start; }
   .share-body .pv-media { max-height: 60vh; }
 }
+
+/* ---------- Телефон: нижняя граница окна, кнопки на плитке, панель выделения ----------
+   Здесь собраны три правки, о которых говорил владелец: поле ввода уходило
+   под панель браузера, кнопки управления всплывали на плитке от простого
+   нажатия, а панель выделенных собиралась высоким столбиком. */
+
+/* Нижняя граница окна: сколько снизу закрыто адресной строкой и панелью
+   браузера, столько и отступаем — поле ввода всегда на виду. */
+@media (max-width: 900px) {
+  .shell.ai-route .composer { padding-bottom: calc(14px + env(safe-area-inset-bottom) + var(--kb, 0px)); }
+  .ai-body { padding-bottom: calc(8px + var(--kb, 0px)); }
+}
+
+/* Плитка: кнопки управления поднимает только «⋯» (на телефоне) или наведение
+   (на настольном экране). Простое нажатие по файлу открывает файл. */
+@media (hover: none) {
+  .tile:hover .t-act, .tile:focus-within .t-act { opacity: 0; }
+  .tile .t-act.on { opacity: 1; }
+  .tile:hover .tick, .tile:focus-within .tick { opacity: 0; }
+  .tile.picked .tick, .files-view.sel .tile .tick { opacity: 1; }
+}
+
+/* Панель выделенных: на телефоне лежит у нижнего края во всю ширину, счётчик
+   и кнопки идут одной строкой, лишнее прокручивается — ничего не уезжает
+   за край и не закрывает содержимое столбиком в пол-экрана. */
+@media (max-width: 700px) {
+  .dock { left: 0; right: 0; transform: none; width: 100%; max-width: none; bottom: 0;
+          border-radius: 14px 14px 0 0; flex-wrap: nowrap; overflow-x: auto;
+          justify-content: flex-start; padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+          gap: 8px; -webkit-overflow-scrolling: touch; }
+  .dock .count { flex: 0 0 auto; padding: 0 6px 0 0; }
+  .dock .btn { flex: 0 0 auto; white-space: nowrap; }
+}
+
+/* Список для прикрепления файла: путь, кнопка «вверх», папки отличаются от файлов. */
+.pick-dir { display: flex; align-items: center; gap: 8px; }
+.pick-up { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 8px; background: var(--panel-2);
+           border: 1px solid var(--line); color: var(--text); font-size: 15px; line-height: 1; }
+.pick-up:hover { border-color: var(--line-2); }
+.pick-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-row .pick-ext.dir { background: var(--accent-soft); color: #dce7ff; border-color: rgba(77,132,255,.35); }
