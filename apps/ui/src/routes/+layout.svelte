@@ -428,6 +428,11 @@
               <span class="acct-num">{a.id}</span>
               <span class="acct-txt">
                 <span class="acct-name">{a.name || a.label || ('Аккаунт ' + a.id)}</span>
+                {#if a.email}
+                  <!-- Почта аккаунта: служба хранилища показывает её частично
+                       скрытой, но и так видно, где чей вход. -->
+                  <span class="acct-mail" title="Часть адреса скрыта самим хранилищем — иначе оно её не отдаёт">{a.email}</span>
+                {/if}
                 <span class="acct-sub">{a.name && a.label ? a.label : (String(acctPick) === String(a.id) ? 'выбран' : 'нажмите, чтобы переключиться')}</span>
                 <span class="acct-use">
                   {#if acctQuota[String(a.id)]}

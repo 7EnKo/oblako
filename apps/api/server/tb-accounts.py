@@ -88,47 +88,108 @@ def cookie_names(raw):
     return [n for n in names if n]
 
 
-# ---------- имя аккаунта ----------
+# ---------- обращения к хранилищу ----------
 
-def fetch_name(cookies):
-    """Спрашиваем у хранилища, как называется аккаунт. Необязательно:
-    если не получилось — останется подпись, заданная вручную."""
+def _ask(path, cookies, timeout=12):
+    """Спрашиваем у хранилища от имени аккаунта. Необязательно: не
+    получилось — вернём None, вызывающий сам решает, что показать."""
     if not cookies:
-        return ''
-    q = ('https://www.terabox.best/api/home/info?app_id=250528&web=1&channel=dubox'
-         '&clienttype=0&client=web&lang=ru&clientfrom=h5&client_source=1&need_quota=1')
+        return None
     try:
-        req = Request(q, headers={
+        req = Request('https://www.terabox.best' + path, headers={
             'Cookie': cookies,
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             'Accept': 'application/json, text/plain, */*',
             'Referer': 'https://www.terabox.best/main',
             'Origin': 'https://www.terabox.best',
         })
-        with urlopen(req, timeout=12) as r:
-            data = json.loads(r.read().decode('utf-8', 'ignore'))
+        with urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8', 'ignore'))
     except Exception:
-        return ''
+        return None
 
-    def walk(o):
-        if isinstance(o, dict):
-            for key in ('name', 'username', 'netdisk_name', 'baidu_name'):
-                v = o.get(key)
-                if isinstance(v, str) and v.strip():
-                    return v.strip()
-            for v in o.values():
-                got = walk(v)
-                if got:
-                    return got
-        elif isinstance(o, list):
-            for v in o:
-                got = walk(v)
-                if got:
-                    return got
-        return ''
 
-    name = walk(data)
+def _pick(o, keys):
+    """Первую непустую строку по списку имён, как бы глубоко она ни лежала."""
+    if isinstance(o, dict):
+        for key in keys:
+            v = o.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        for v in o.values():
+            got = _pick(v, keys)
+            if got:
+                return got
+    elif isinstance(o, list):
+        for v in o:
+            got = _pick(v, keys)
+            if got:
+                return got
+    return ''
+
+
+# ---------- имя и почта аккаунта ----------
+
+COMMON_Q = ('app_id=250528&web=1&channel=dubox&clienttype=0&client=web&pass_version=2.8'
+            '&lang=ru&clientfrom=h5')
+
+
+def home_data(cookies):
+    """Что хранилище рассказывает про сам аккаунт: имя и внутренний номер."""
+    data = _ask('/api/home/info?' + COMMON_Q + '&need_quota=1', cookies)
+    inner = data.get('data') if isinstance(data, dict) else None
+    return inner if isinstance(inner, dict) else {}
+
+
+def cookie_value(cookies, name):
+    """Значение печеньки по имени — нужно для служебного пропуска запроса."""
+    m = re.search(r'(?:^|;\s*)' + name + r'=([^;]*)', cookies or '')
+    return m.group(1).strip() if m else ''
+
+
+def fetch_name(cookies, data=None):
+    """Спрашиваем у хранилища, как называется аккаунт. Необязательно:
+    если не получилось — останется подпись, заданная вручную."""
+    data = home_data(cookies) if data is None else data
+    name = _pick(data, ('name', 'username', 'netdisk_name', 'baidu_name'))
     return name[:60]
+
+
+def fetch_email(cookies, data=None):
+    """Почта аккаунта — как её отдаёт хранилище.
+
+    Часть знаков служба хранилища скрывает сама (например
+    «te***377@yandex.ru»): скрывать иначе она не умеет, зато такого адреса
+    хватает, чтобы различать аккаунты в списке. Полный адрес человек при
+    желании пишет в подписи аккаунта. Необязательно: не получилось — пусто.
+    """
+    data = home_data(cookies) if data is None else data
+    uk = str(data.get('uk') or '') if isinstance(data, dict) else ''
+    if not uk:
+        return ''
+    # Служебный пропуск: у зеркала это печенька csrfToken, без неё запрос
+    # отвечает отказом и почту не показывает.
+    token = cookie_value(cookies, 'csrfToken')
+    q = ('/api/user/getinfo?' + COMMON_Q + '&user_list=[' + uk + ']'
+         '&need_relation=0&need_secret_info=1&bdstoken=' + urllib.parse.quote(token, safe=''))
+    ans = _ask(q, cookies)
+    if not isinstance(ans, dict) or ans.get('errno') != 0:
+        return ''
+    mail = _pick(ans, ('email', 'user_email', 'mail'))
+    return mail[:60]
+
+
+def fill_identity(acc):
+    """Запоминаем имя и почту аккаунта; ходим к хранилищу дважды — за
+    сведениями о самом аккаунте и за почтой. Подпись человека не трогаем."""
+    data = home_data(acc.get('cookies'))
+    name = fetch_name(acc.get('cookies'), data)
+    mail = fetch_email(acc.get('cookies'), data)
+    if name:
+        acc['name'] = name
+    if mail:
+        acc['email'] = mail
+    return acc
 
 
 def set_cookie(acc_id, cookie):
@@ -146,12 +207,12 @@ def set_cookie(acc_id, cookie):
     for a in accs:
         if str(a.get('id')) == want:
             a['cookies'] = cookies
-            a['name'] = fetch_name(cookies) or a.get('name') or ''
+            fill_identity(a)
             save(d)
             return True, ''
     a = accs[0]
     a['cookies'] = cookies
-    a['name'] = fetch_name(cookies) or a.get('name') or ''
+    fill_identity(a)
     save(d)
     return True, ''
 
@@ -218,6 +279,7 @@ def public_list(d=None):
             'id': str(a.get('id')),
             'label': str(a.get('label') or ''),
             'name': str(a.get('name') or ''),
+            'email': str(a.get('email') or ''),
             'cookies': len(cookie_names(a.get('cookies'))),
         })
     return {'ok': True, 'accounts': items, 'active': str(d.get('active') or '')}
@@ -242,6 +304,7 @@ def add(label, cookie, make_active=False, name=None):
         'id': new_id(d),
         'label': (str(label or '').strip() or 'Аккаунт')[:40],
         'name': str(name or '')[:60],
+        'email': '',
         'cookies': cookies,
         'at': int(__import__('time').time()),
     })
@@ -292,12 +355,20 @@ def find_cookie(acc_id):
 
 
 def refresh_names():
+    """Подтягиваем имя и почту по всем аккаунтам: список показывает их рядом.
+    Спрашиваем хранилище от имени самого аккаунта и сохраняем только то, что
+    и впрямь изменилось, — лишних записей на диск не делаем."""
     d = load()
     changed = False
     for a in d.get('accounts') or []:
-        name = fetch_name(a.get('cookies'))
+        data = home_data(a.get('cookies'))
+        name = fetch_name(a.get('cookies'), data)
+        mail = fetch_email(a.get('cookies'), data)
         if name and name != a.get('name'):
             a['name'] = name
+            changed = True
+        if mail and mail != a.get('email'):
+            a['email'] = mail
             changed = True
     if changed:
         save(d)
@@ -310,23 +381,9 @@ def refresh_names():
 def fetch_quota(cookies):
     """Сколько занято у аккаунта и сколько всего. Спрашиваем у хранилища
     от имени этого аккаунта. Необязательно: не получилось — вернём None."""
-    if not cookies:
-        return None
-    q = ('https://www.terabox.best/api/quota?app_id=250528&web=1&channel=dubox'
-         '&clienttype=0&client=web&lang=ru&clientfrom=h5&client_source=1'
-         '&checkexpire=1&checkfree=1')
-    try:
-        req = Request(q, headers={
-            'Cookie': cookies,
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Accept': 'application/json, text/plain, */*',
-            'Referer': 'https://www.terabox.best/main',
-            'Origin': 'https://www.terabox.best',
-        })
-        with urlopen(req, timeout=12) as r:
-            data = json.loads(r.read().decode('utf-8', 'ignore'))
-    except Exception:
-        return None
+    data = _ask('/api/quota?app_id=250528&web=1&channel=dubox'
+                '&clienttype=0&client=web&lang=ru&clientfrom=h5&client_source=1'
+                '&checkexpire=1&checkfree=1', cookies)
     if not isinstance(data, dict) or data.get('errno') != 0:
         return None
     used = data.get('used')
@@ -440,10 +497,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 d = load()
                 a = d['accounts'][-1]
-                name = fetch_name(a.get('cookies'))
-                if name:
-                    a['name'] = name
-                    save(d)
+                fill_identity(a)
+                save(d)
                 ok, err = sync(d)
                 if not ok:
                     remove(a['id'])
@@ -511,10 +566,8 @@ def main(argv):
         ok, err = add(label, cookie, make_active='--active' in argv)
         if ok:
             d = load()
-            name = fetch_name(d['accounts'][-1].get('cookies'))
-            if name:
-                d['accounts'][-1]['name'] = name
-                save(d)
+            fill_identity(d['accounts'][-1])
+            save(d)
             ok, err = sync()
         print('ок' if ok else err)
         return 0 if ok else 1
@@ -524,10 +577,8 @@ def main(argv):
         ok, err = seed_from_nginx(path, label, make_active='--active' in argv)
         if ok:
             d = load()
-            name = fetch_name(d['accounts'][-1].get('cookies'))
-            if name:
-                d['accounts'][-1]['name'] = name
-                save(d)
+            fill_identity(d['accounts'][-1])
+            save(d)
             ok, err = sync()
         print('ок' if ok else err)
         return 0 if ok else 1

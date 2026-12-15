@@ -51,6 +51,9 @@ export async function list() {
     id: String(a.id || ''),
     label: String(a.label || ''),
     name: String(a.name || ''),
+    /* Почта аккаунта: служба хранилища отдаёт её частично скрытой
+       («te***377@yandex.ru») — этого хватает, чтобы различать аккаунты. */
+    email: String(a.email || ''),
     cookies: Number(a.cookies || 0)
   }));
   return { accounts: accounts, active: String((d && d.active) || '') };
