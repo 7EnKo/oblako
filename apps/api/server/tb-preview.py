@@ -1861,9 +1861,13 @@ class H(BaseHTTPRequestHandler):
             JOB_IO.pop(key, None)
         return self.js({'ok': bool(had)})
 
-    def stream_file(self, u, name):
+    def stream_file(self, u, name, download=False):
         """Файл уходит в браузер сразу, с именем из ответа службы. Небольшие
-           файлы — одним потоком; куски — только для больших."""
+           файлы — одним потоком; куски — только для больших.
+
+           download — файл именно скачивают. Иначе показываем прямо в окне
+           (например, страницу PDF): тогда служба отдаёт его как вложение
+           только по прямой просьбе скачать, а не для любого обращения."""
         rng = self.headers.get('Range') or ''
         # Печенек браузер может и не прислать (ссылка открывается сама по себе
         # или зовёт наша служба ссылок) — тогда берём набор выбранного аккаунта.
@@ -1884,7 +1888,7 @@ class H(BaseHTTPRequestHandler):
                 fname = with_ext(name or '', body, u)
                 e2 = ext_of_name(fname)
                 ctype = CTYPE.get(e2) or 'application/octet-stream'
-                extra = {'Content-Disposition': cd_header(fname, True), 'Accept-Ranges': 'bytes',
+                extra = {'Content-Disposition': cd_header(fname, download), 'Accept-Ranges': 'bytes',
                          'X-Content-Type-Options': 'nosniff'}
                 m = re.match(r'^bytes=(\d*)-(\d*)$', rng.strip())
                 if m:
@@ -1932,7 +1936,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header('Content-Length', up['content-length'])
         if up.get('content-range'):
             self.send_header('Content-Range', up['content-range'])
-        self.send_header('Content-Disposition', cd_header(fname, True))
+        self.send_header('Content-Disposition', cd_header(fname, download))
         self.send_header('Accept-Ranges', 'bytes')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Cache-Control', 'no-store')
@@ -2113,7 +2117,10 @@ class H(BaseHTTPRequestHandler):
         # Скачивание и показ файла отдаём потоком: не ждём, пока файл целиком
         # приедет на машину. Записи из архива так отдать нельзя — их берём ниже.
         if sp.path.rstrip('/') == '/file' and not q.get('entry', [''])[0]:
-            return self.stream_file(u, name)
+            # Прямую просьбу скачать (dl=1) отдаём вложением, обычный показ —
+            # прямо в окне: так PDF и другие встроенные виды открываются, а
+            # кнопки «скачать» продолжают работать как раньше.
+            return self.stream_file(u, name, (q.get('dl') or [''])[0] == '1')
         # Лёгкий путь для архивов: сначала хвост файла и оглавление; если узел
         # не умеет частичное чтение — берём файл целиком, как раньше.
         _cookie = _cloud_cookie(self.headers.get('Cookie')) or _host_cookie()

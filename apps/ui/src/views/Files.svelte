@@ -67,6 +67,7 @@
     picked = [];
     try {
       items = trash ? await api.recycleList() : (favorites ? await api.favorites() : await api.list(dir));
+      markAttached(items);
     } catch (e) {
       error = e && e.message ? e.message : 'Не удалось получить список';
       items = [];
@@ -75,6 +76,22 @@
   }
 
 
+
+  /* Файлы, уже закреплённые в беседе, отмечаем заранее: человек видит, что уже
+     приложено, и не закрепляет одно и то же дважды. Если он снял такую
+     отметку сам, второй раз её не ставим (autoPicked это помнит). */
+  let autoPicked = new Set();
+  function markAttached(list) {
+    const already = ($chatPick && $chatPick.already) || [];
+    if (!already.length || !list || !list.length) return;
+    list.forEach((it) => {
+      if (!it || it.isdir) return;
+      const k = String(it.fs_id);
+      if (already.indexOf(k) === -1 || autoPicked.has(k)) return;
+      autoPicked.add(k);
+      if (picked.indexOf(it.fs_id) === -1) picked = picked.concat([it.fs_id]);
+    });
+  }
 
   function sortItems(list, by, up) {
     const l = list.slice();
@@ -825,7 +842,7 @@
   {#if $chatPick.on}
     <div class="demo-flag">
       Выбираете файлы для беседы. Отметьте нужные флажками и нажмите «Закрепить в беседе» внизу.
-      Посмотреть файл можно, щёлкнув по его названию.
+      Посмотреть файл можно, щёлкнув по его названию. Файлы, уже закреплённые в беседе, отмечены заранее — ненужную отметку можно снять.
       <button class="mini-btn tiny" onclick={cancelPickForChat}>Отмена</button>
     </div>
   {/if}

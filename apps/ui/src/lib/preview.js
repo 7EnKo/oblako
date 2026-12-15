@@ -50,6 +50,17 @@ export function previewMode(name) {
   return 'other';
 }
 
+/* Виды, которые мы показываем точно: картинки, видео, звук, страницы, тексты
+   и разметка, а ещё упаковки, которые разбираем сами. Всё, что в этот список
+   не попало, не запрещаем смотреть: сперва пробуем показать, а не вышло —
+   предлагаем скачать. Так человек не упирается в отказ на незнакомом виде. */
+export function opensForSure(name) {
+  const m = previewMode(name);
+  return m === 'image' || m === 'video' || m === 'sound' || m === 'pdf' ||
+    m === 'word' || m === 'md' || m === 'page' || m === 'code' || m === 'text' ||
+    m === 'archive';
+}
+
 /* Начало файла как у упаковки (PK). */
 export function looksLikePackage(bytes) {
   const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);

@@ -16,7 +16,7 @@
   import ZipList from '../lib/ZipList.svelte';
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
-    readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody,
+    readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
     isMhtmlText, mhtmlToHtml, mhtmlNote } from '../lib/preview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions, refitDocxTables } from '../lib/docxpage.js';
   /* Ширина и «зажим» боковой панели — те же правила, что и в беседе. */
@@ -69,6 +69,11 @@
 
   let busy = $state(true);
   let note = $state('');
+  /* Незнакомый вид не отказываемся смотреть: сперва пробуем показать, и лишь
+     если не вышло — предлагаем скачать. hard — человек уже нажал
+     «Попробовать посмотреть», canTry — кнопку показываем. */
+  let hard = $state(false);
+  let canTry = $state(false);
   /* Ссылка, для которой сейчас показываем картинку QR: { url, name }. */
   let shot = $state(null);
   /* Картинку собираем прямо здесь: ссылка никуда не уходит. */
@@ -238,7 +243,10 @@
     entryName = nm; entryHtml = ''; entryPage = ''; entryNote = '';
     entryText = ''; entrySrc = false; entryFull = false;
     const list = (zip && zip.entries) || [];
-    const e = list.filter((x) => x.name === nm)[0] || {};
+    const e = Object.assign({}, list.filter((x) => x.name === nm)[0] || {});
+    /* В перечне с помощника признак «текстовая запись» — это отметка, а не
+       сам текст: убираем её, чтобы за неё не приняли показ записи. */
+    if (e.text === true) e.text = '';
     entryNote = 'Читаем запись…';
     const r = await openArcEntry(zip, e, nm).catch(() => ({ kind: 'none' }));
     /* Упаковка внутри упаковки: открываем её так же, как отдельный архив, —
@@ -295,6 +303,12 @@
   /* Скачать одну запись из архива, не выгружая весь архив. */
   async function saveEntry(nm) {
     try {
+      /* Запись в архиве с помощника скачиваем его же руками: он достаёт из
+         архива только эту запись. */
+      if (zip && zip.entryUrl) {
+        const href = zip.entryUrl(nm);
+        if (href) { window.open(href, '_blank', 'noopener'); return; }
+      }
       const u8 = zip && zip.readEntry ? await zip.readEntry(nm) : null;
       if (!u8) { entryNote = 'Запись в архиве не нашлась.'; return; }
       const href = URL.createObjectURL(new Blob([u8], { type: 'application/octet-stream' }));
@@ -313,9 +327,50 @@
     if (small) { link = ''; small = false; note = 'Уменьшенной копии нет — готовим сам файл…'; }
   }
 
+  function tryHardView() { hard = true; load(); }
+
+  /* Перечень упаковки собираем по частям на помощнике: тогда и крупный архив,
+     и rar, и 7z открываются перечнем без полной загрузки файла — так же, как
+     это делается в беседе. Записи читаются тоже по одной, а не все разом. */
+  const SRV_ARC_MIN = 1.5 * 1024 * 1024;  async function serverArc() {
+    try {
+      const raw = await api.downloadLink(item.fs_id);
+      if (!raw || raw === '#') return null;
+      const res = await fetch(api.inspectUrl(raw, name), { credentials: 'same-origin' });
+      const d = await res.json();
+      if (!d || d.error || d.kind !== 'zip' || !(d.entries || []).length) return null;
+      return {
+        entries: d.entries, unpacked: d.unpacked || 0, partial: !!d.partial, whole: !d.partial,
+        byServer: true,
+        /* Байты записи берём у помощника: он читает только нужный кусок, а не
+           весь архив. Не вышло — отдаём «не прочиталась», не выдумываем вид. */
+        readEntry: async (nm) => {
+          try {
+            const r = await fetch(api.pieceUrl(raw, name, nm), { credentials: 'same-origin' });
+            const j = await r.json();
+            if (j && j.kind === 'text' && typeof j.text === 'string') {
+              return new TextEncoder().encode(j.text);
+            }
+          } catch (e) { /* ниже отдадим «не прочиталась» */ }
+          return null;
+        },
+        /* Скачать запись можно и напрямую: помощник сам достанет её из архива. */
+        entryUrl: (nm) => api.blobUrl(raw, name, true, nm)
+      };
+    } catch (e) { return null; }
+  }
+  function showServerArc(srv) {
+    zip = srv; entries = srv.entries; unpacked = srv.unpacked; part = srv.partial;
+    zstack = []; zDepth = 0; zipPath = '';
+    text = '';
+    note = srv.partial ? 'Часть архива не дошла — часть записей может не читаться.' : '';
+    busy = false;
+  }
+
   async function load() {
     busy = true;
     note = 'Открываем файл…';
+    canTry = false;
     try {
       if (mode === 'pic' || mode === 'video' || mode === 'audio' || mode === 'pdf') {
         /* Картинку показываем сразу той же небольшой копией, что уже видна в
@@ -330,6 +385,13 @@
         else note = 'Показать файл не получилось — служба не дала ни адреса, ни копии.';
         busy = false;
         return;
+      }
+      /* Упаковку раскрываем перечнем по частям — как это делается в беседе:
+         сам архив при этом не качается. Если перечень собрать не вышло —
+         работаем как раньше, файлом целиком. */
+      if (mode === 'archive') {
+        const srv = await serverArc();
+        if (srv) { showServerArc(srv); return; }
       }
       if (size && size > (mode === 'archive' ? TOO_BIG_ARCHIVE : TOO_BIG)) {
         note = mode === 'archive'
@@ -347,7 +409,9 @@
       /* Файл не текст и не документ с разметкой — показывать его текстом
          нельзя, иначе на экране будет мусор. */
       if ((mode === 'text' || mode === 'code') && looksBinary(buf)) {
-        note = 'Такой файл показать не получится — скачайте его кнопкой вверху.';
+        note = opensForSure(name)
+          ? 'Файл помечен как текст, но внутри не текст — показать его не получится. Скачать можно кнопкой вверху.'
+          : 'Такой файл показать не получится — скачайте его кнопкой вверху.';
         busy = false;
         return;
       }
@@ -376,17 +440,44 @@
           text = '';
           if (!z.whole) note = 'Часть архива не дошла — часть записей может не читаться.';
         } else if (sig === 'rar' || sig === '7z') {
-          note = 'Такую упаковку здесь не разобрать — скачать её можно кнопкой вверху.';
+          /* Такие упаковки целиком разобрать не можем. Пробуем собрать
+             перечень по частям у помощника — так они и открываются без
+             полной загрузки. Если и это не вышло — зовём скачать. */
+          const srv = await serverArc();
+          if (srv) { showServerArc(srv); return; }
+          if (hard) note = 'Пробовали разобрать — эта упаковка нам пока не по зубам. Скачать её можно кнопкой вверху.';
+          else {
+            note = 'Эту упаковку сразу разобрать не удалось.';
+            canTry = true;
+          }
           text = '';
         } else {
-          note = 'Этот архив прочитать не удалось — скачать его можно кнопкой вверху.';
+          const srv = await serverArc();
+          if (srv) { showServerArc(srv); return; }
+          if (hard) note = 'Пробовали прочитать — не вышло. Скачать архив можно кнопкой вверху.';
+          else {
+            note = 'Этот архив сразу прочитать не удалось.';
+            canTry = true;
+          }
           text = '';
         }
       }
       /* Вид не распознан и упаковки внутри нет — показывать нечего. */
       else if (mode === 'other') {
-        note = 'Такой файл показать не получится — скачать его можно кнопкой вверху.';
-        text = '';
+        /* Вид незнакомый. Если внутри обычный текст — показываем его сразу:
+           незнакомое имя файла вовсе не значит, что смотреть нечего. Если
+           внутри не текст — сначала пробуем, а не получилось — скачать. */
+        if (!looksBinary(buf)) {
+          text = textFromBytes(buf);
+          note = 'Вид файла незнакомый, но содержимое читается — показываем его текстом.';
+        } else if (hard) {
+          note = 'Пробовали показать — не вышло: внутри незнакомый набор данных. Скачать файл можно кнопкой вверху.';
+          text = '';
+        } else {
+          note = 'Вид этого файла нам незнаком.';
+          canTry = true;
+          text = '';
+        }
       }
       if (!html && !text && note === 'Открываем файл…')
         note = 'Файл пуст или содержимое прочитать не удалось. Скачать его можно кнопкой вверху.';
@@ -670,6 +761,12 @@
       <pre class="code-view">{text}</pre>
     {:else}
       <div class="pv-note">{note || 'Показать этот файл не получилось. Скачать его можно кнопкой вверху.'}</div>
+      {#if canTry}
+        <div style="display:flex;flex-direction:column;align-items:center;gap:6px;margin-top:12px">
+          <button class="btn" onclick={tryHardView}>Попробовать посмотреть</button>
+          <span class="mini">Если не получится — файл всегда можно скачать кнопкой вверху.</span>
+        </div>
+      {/if}
     {/if}
   </div>
 
