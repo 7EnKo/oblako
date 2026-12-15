@@ -2015,9 +2015,15 @@ export async function storePull() {
 /* Беседа, записанную которую мы держим сами: её нет в списке службы, но
    переписка по номеру цела — показываем её наравне с прочими. */
 export function savedChats() {
-  const st = storeLoad().saved;
+  const all = storeLoad();
+  const st = all.saved;
+  const back = all.back || {};
   return Object.keys(st)
-    .filter((k) => Number(st[k].at || 0) > Number(st[k].off || 0))
+    /* Возвращённую человеком беседу показываем всегда: служебная памятка
+       «спрятать» не должна перебивать его решение — иначе возвращённая
+       беседа пропадала из панели без следа. */
+    .filter((k) => Number(st[k].at || 0) > Number(st[k].off || 0)
+                || Number(back[k] || 0) > Number(st[k].off || 0))
     .map((k) => ({ chatId: k, title: st[k].title, at: Number(st[k].at || 0) }))
     .sort((a, b) => b.at - a.at);
 }
@@ -2040,6 +2046,11 @@ export function dropSavedChat(chatId) {
   const prev = st.saved[k];
   if (!prev) return;
   prev.off = Date.now();
+  /* Спрятанную самой страницей беседу кладём в корзину: без этого её нельзя
+     было вернуть — она исчезала навсегда и без следа. */
+  const tb = st.trash[k] || { at: 0, off: 0 };
+  st.trash[k] = { title: String(prev.title || tb.title || 'Беседа').slice(0, 200),
+                  at: Math.max(Date.now(), Number(tb.off || 0) + 1), off: Number(tb.off || 0) };
   storeSave(st); storePush(st);
 }
 

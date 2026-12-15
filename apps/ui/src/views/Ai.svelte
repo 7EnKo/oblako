@@ -849,7 +849,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         if (!r.chatId || byChat(r.chatId)) continue;
         let info = { name: '', rows: 0, reachable: false, ok: false };
         try { info = await api.savedChatInfo(r.chatId); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
-        if (!info.ok) { api.dropSavedChat(r.chatId); continue; }
+        /* Если служба сейчас не ответила по номеру — беседу всё равно показываем:
+           она была у человека в панели, а одна заминка не должна уносить её
+           из списка без следа (убрать её можно вручную). */
         dialogs = dialogs.concat([{ id: 'k' + r.chatId, chatId: r.chatId,
           title: info.name || r.title || 'Беседа', at: r.at || 0, remote: true, saved: true,
           restored: true, loaded: false, msgs: [] }]);
