@@ -1949,6 +1949,59 @@ export function withoutDeletedChats(list) {
   return goneDrop(list);
 }
 
+/* Отменяем памятку об удалении — беседа снова показывается в списке. */
+export function unforgetChat(id) {
+  const k = String(id || '');
+  if (!k) return;
+  const d = goneLoad();
+  if (d[k]) { delete d[k]; goneSave(d); }
+}
+
+/* ---------- корзина удалённых бесед ----------
+   Беседу убрали из панели — её номер и название кладём в корзину. Она
+   живёт в устройстве без срока: пока беседу не вернут, запись цела.
+   Вернуть беседу — значит снять памятку об удалении и снова показать её
+   в списке, но уже помеченной как восстановленную. */
+const TRASH_KEY = 'oblako-chat-trash-v1';
+
+export function trashChats() {
+  try {
+    const raw = localStorage.getItem(TRASH_KEY);
+    const d = raw ? JSON.parse(raw) : null;
+    return (Array.isArray(d) ? d : []).filter((r) => r && r.chatId);
+  } catch (e) { return []; }
+}
+
+export function addToTrash(chatId, title) {
+  const k = String(chatId || '');
+  if (!k) return;
+  try {
+    const list = trashChats().filter((r) => r.chatId !== k);
+    list.unshift({ chatId: k, title: String(title || 'Беседа'), at: Date.now() });
+    localStorage.setItem(TRASH_KEY, JSON.stringify(list.slice(0, 2000)));
+  } catch (e) { /* корзина — дело необязательное */ }
+}
+
+export function dropFromTrash(chatId) {
+  const k = String(chatId || '');
+  if (!k) return;
+  try { localStorage.setItem(TRASH_KEY, JSON.stringify(trashChats().filter((r) => r.chatId !== k))); } catch (e) { /* необязательно */ }
+}
+
+export function clearTrash() {
+  try { localStorage.setItem(TRASH_KEY, '[]'); } catch (e) { /* необязательно */ }
+}
+
+/* Вернуть беседу из корзины: снимаем памятку об удалении и заводим запись
+   заново — беседа встаёт в список и помечена как восстановленная. */
+export function restoreChat(chatId, title) {
+  const k = String(chatId || '');
+  if (!k) return;
+  unforgetChat(k);
+  dropFromTrash(k);
+  saveChatRecord(k, title || 'Беседа', Date.now());
+}
+
 export async function readChatList() {
   try {
     if (typeof caches === 'undefined' || !caches.open) return [];

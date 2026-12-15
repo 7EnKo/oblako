@@ -97,6 +97,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
 
   let dialogs = $state([]);
   let currentId = $state('');
+  /* Корзина удалённых бесед: показать её в панели — дело панели, а держим
+     список здесь, чтобы он обновлялся сразу же после удаления или возврата. */
+  let trashList = $state([]);
   let messages = $state([]);
   /* Сверились ли мы со службой по последним сообщениям этой беседы именно
      сейчас. Пока показан только наш слепок из памяти — слово о конце ответа
@@ -503,6 +506,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        беседы устройство больше не держит — ни в памяти, ни в хранилище. */
     api.wipeChatCopies();
     dialogs = [];
+    refreshTrash();
     /* Если в адресе есть беседа — откроем именно её, когда список
        подгрузится. Иначе — ту, в которой были в прошлый раз. */
     if (chat) pendingChat = String(chat);
@@ -575,7 +579,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     let d = byChat(cid);
     if (!d) {
       d = { id: 'k' + cid, chatId: cid, title: info.name || 'Беседа', at: Date.now(),
-            remote: true, saved: true, loaded: false, msgs: [] };
+            remote: true, saved: true, restored: true, loaded: false, msgs: [] };
       dialogs = [d].concat(dialogs);
       dialogs = dialogs.slice();
     }
@@ -597,6 +601,27 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       await adoptById(cid, true);
     }
   }
+
+  /* Обновляем корзину из памяти устройства. */
+  function refreshTrash() { trashList = api.trashChats(); }
+
+  /* Вернуть беседу из корзины: она снова в списке и помечена как восстановленная. */
+  function restoreFromTrash(chatId, title) {
+    const cid = String(chatId || '');
+    if (!cid) return;
+    api.restoreChat(cid, title);
+    if (!byChat(cid)) {
+      const d = { id: 'k' + cid, chatId: cid, title: title || 'Беседа', at: Date.now(),
+                  remote: true, saved: true, restored: true, loaded: false, msgs: [] };
+      dialogs = [d].concat(dialogs);
+      dialogs = dialogs.slice();
+    }
+    saveChatListCopy();
+    refreshTrash();
+  }
+
+  /* Очистить корзину целиком по просьбе человека. */
+  function emptyTrash() { api.clearTrash(); refreshTrash(); }
 
   /* Держим адрес страницы в соответствии с открытой беседой. */
   function setHash(cid) {
@@ -818,7 +843,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         if (!info.ok) { api.dropSavedChat(r.chatId); continue; }
         dialogs = dialogs.concat([{ id: 'k' + r.chatId, chatId: r.chatId,
           title: info.name || r.title || 'Беседа', at: r.at || 0, remote: true, saved: true,
-          loaded: false, msgs: [] }]);
+          restored: true, loaded: false, msgs: [] }]);
       }
       dialogs = dialogs.slice();
       /* Заводим беседы, которые держим у себя всегда, если их ещё нет. */
@@ -2571,9 +2596,14 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        устройстве: без этой памятки панель возвращала удалённую беседу
        при каждом обновлении страницы. */
     if (d && d.chatId && !demo) {
+      /* Убранную беседу кладём в корзину: её номер и название остаются у нас,
+         и её можно вернуть в любой срок. Памятка об удалении нужна, чтобы
+         панель не возвращала её сама. */
+      api.addToTrash(d.chatId, d.title);
       api.forgetChat(d.chatId);
       api.dropSavedChat(d.chatId);
       await api.aiDelete(d.chatId);
+      refreshTrash();
     }
     saveChatListCopy();
     if (currentId === id) {
@@ -6621,7 +6651,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   function publishNav() {
     chatNav.set({
       /* Порядок — по времени использования. */
-      items: ordered.map((d) => ({ id: d.id, title: d.title, line: lineOf(d) })),
+      items: ordered.map((d) => ({ id: d.id, title: d.title, line: lineOf(d), restored: !!d.restored })),
       currentId: currentId,
       pick: openDialog,
       create: newChat,
@@ -6633,7 +6663,12 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       limit: listDead,
       total: ordered.length,
       busy: listBusy,
-      loadMore: loadMoreChats
+      loadMore: loadMoreChats,
+      /* Корзина удалённых бесед: бессрочная, живёт в устройстве. Из неё
+         беседу можно вернуть — она встанет в список помеченной. */
+      trash: trashList,
+      restoreTrash: restoreFromTrash,
+      emptyTrash: emptyTrash
     });
     msgNav.set({
       open: msgOpen,
@@ -7123,7 +7158,23 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* Живое состояние бесед для списка слева ---------- */
   let lastUserText = $derived((messages.filter((m) => m.role === 'user').slice(-1)[0] || {}).text || '');
   let leftChars = $derived(2000 - input.length);
-  let ordered = $derived(dialogs.slice().sort((a, b) => (b.at || 0) - (a.at || 0)));
+  let ordered = $derived.by(() => {
+    /* В панели одна и та же беседа должна стоять ровно один раз. Если одну и ту
+       же беседу завели два пути сразу (список службы и наша запись о потерянной),
+       в разметке оказывались две записи с одинаковым именем — из-за этого окно
+       падало с «each_key_duplicate». Сводим по имени и по номеру беседы. */
+    const seen = new Set();
+    const out = [];
+    for (const d of dialogs.slice().sort((a, b) => (b.at || 0) - (a.at || 0))) {
+      const k1 = 'i' + d.id;
+      const k2 = d.chatId ? 'c' + d.chatId : '';
+      if (seen.has(k1) || (k2 && seen.has(k2))) continue;
+      seen.add(k1);
+      if (k2) seen.add(k2);
+      out.push(d);
+    }
+    return out;
+  });
   /* Свои сообщения нумеруем от начала беседы: самое давнее — первое.
      Номера показываем только тогда, когда беседа просмотрена до самого
      начала: иначе они оказались бы неверными. */

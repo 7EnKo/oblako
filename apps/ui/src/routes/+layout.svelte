@@ -531,10 +531,10 @@
       </div>
       <div class="side-chats">
         {#each $chatNav.items as d (d.id)}
-          <div class="side-chat" class:on={d.id === $chatNav.currentId} role="button" tabindex="0"
+          <div class="side-chat" class:on={d.id === $chatNav.currentId} class:restored={d.restored} role="button" tabindex="0"
                onclick={() => $chatNav.pick(d.id)} onkeydown={(e) => (e.key === 'Enter' ? $chatNav.pick(d.id) : null)}>
             <span class="sc-text">
-              <span class="sc-title">{d.title}</span>
+              <span class="sc-title">{d.title}{#if d.restored}<span class="sc-badge" title="Заведена из своей записи, а не из списка службы">восстановлена</span>{/if}</span>
               <span class="mini">{d.line}</span>
             </span>
             {#if delShow}
@@ -553,6 +553,23 @@
         {/if}
         {#if !$chatNav.items.length}
           <div class="ai-empty">Пока пусто. Нажмите «+», чтобы начать беседу.</div>
+        {/if}
+        {#if $chatNav.trash && $chatNav.trash.length}
+          <div class="trash-head">
+            <span>Корзина · {$chatNav.trash.length}</span>
+            <button class="mini-btn tiny" title="Убрать все беседы из корзины"
+                    onclick={stopPropagation(() => $chatNav.emptyTrash())}>Очистить</button>
+          </div>
+          {#each $chatNav.trash as t (t.chatId)}
+            <div class="side-chat trashed" title="Вернуть беседу в основной список">
+              <span class="sc-text">
+                <span class="sc-title">{t.title}</span>
+                <span class="mini">удалённая беседа</span>
+              </span>
+              <button class="x restore" title="Восстановить беседу"
+                      onclick={(e) => { if (e && e.stopPropagation) e.stopPropagation(); $chatNav.restoreTrash(t.chatId, t.title); }}>↺</button>
+            </div>
+          {/each}
         {/if}
       </div>
     {/if}
