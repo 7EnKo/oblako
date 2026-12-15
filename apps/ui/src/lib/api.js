@@ -1830,7 +1830,10 @@ const LIST_CACHE_MAX = 30;            /* сколько бесед держим 
 const LIST_CACHE_TTL = 7 * 24 * 3600 * 1000;
 
 function listKey() {
-  return location.origin + '/chat-list/copy';
+  /* Оглавление бесед тоже своё у каждого аккаунта: иначе панель показывала
+     бы названия чужого аккаунта, пока не придёт ответ службы. */
+  const a = accPick();
+  return location.origin + '/chat-list/copy-' + (a || 'default');
 }
 
 /* ---------- свой список бесед, которых служба больше не называет ----------
@@ -1950,16 +1953,26 @@ function storeFromOld() {
 
 function storeLoad() {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
+    const raw = localStorage.getItem(storeKeyNow());
     if (raw) return storeSan(JSON.parse(raw));
   } catch (e) { /* копия — дело необязательное */ }
-  const st = storeFromOld();
+  /* Старые записи без разметки аккаунта переносим только туда, где аккаунт
+     не выбран вовсе: иначе беседы одного аккаунта въезжали бы в другой. */
+  const st = accPick() ? storeEmpty() : storeFromOld();
   storeSave(st);
   return st;
 }
 
 function storeSave(st) {
-  try { localStorage.setItem(STORE_KEY, JSON.stringify(st)); } catch (e) { /* необязательно */ }
+  try { localStorage.setItem(storeKeyNow(), JSON.stringify(st)); } catch (e) { /* необязательно */ }
+}
+
+/* Запись о беседах — у каждого аккаунта своя. Иначе беседа, заведённая или
+   возвращённая в одном аккаунте, показывалась и в другом: копия в браузере
+   была одна на всех. Запись с машины тоже своя у каждого (см. accPick). */
+function storeKeyNow() {
+  const a = accPick();
+  return STORE_KEY + (a ? '-' + a : '-default');
 }
 
 /* Какой аккаунт выбран в этом браузере. Номер передаём в адресе явно: на
