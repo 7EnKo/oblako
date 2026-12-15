@@ -369,7 +369,10 @@
      если и там пусто, ставим вместо него знак вида файла. */
   function thumbSrc(item) {
     const raw = item.thumbs && item.thumbs.url1;
-    return thumbVia[item.fs_id] ? api.toLocal(raw) : api.toLocalMedia(raw);
+    /* Значок берём через нашу службу: она держит копию неделю и разрешает
+       браузеру оставить её у себя, поэтому список не мигает и не ждёт узел
+       раздачи при каждой прокрутке. */
+    return thumbVia[item.fs_id] ? api.toLocal(raw) : api.thumbUrl(raw);
   }
 
   function thumbErr(item) {

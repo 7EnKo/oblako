@@ -318,7 +318,10 @@ export async function openArcEntry(handle, entry, nm, opts) {
   const size = entrySize(entry);
   const textMax = Number(o.textMax) || ENTRY_TEXT_BYTES;
   const packMax = Number(o.packMax) || ENTRY_PACK_BYTES;
-  if (entry && entry.text) return { kind: 'text', text: entry.text, size: size };
+  /* Служба помечает записи-текст одним лишь признаком без самого текста —
+     такой признак нельзя принимать за содержимое, иначе вместо букв на экран
+     попадёт слово «true». */
+  if (entry && typeof entry.text === 'string' && entry.text) return { kind: 'text', text: entry.text, size: size };
   if (size && size > packMax) return { kind: 'big', size: size };
   if (!handle || !handle.readEntry) return { kind: 'none', size: size };
   let bytes = null;

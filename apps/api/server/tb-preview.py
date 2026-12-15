@@ -158,6 +158,12 @@ def with_ext(name, data, url):
     return base + ('.' + e if e else '')
 
 
+def thumb_ctype(body):
+    """Что за картинку отдаём — по самим байтам, а не по имени."""
+    e = ok_ext(guess_ext(body or b'', '', ''))
+    return CTYPE.get(e) or ('image/jpeg' if (body or b'')[:3] == b'\xff\xd8\xff' else 'application/octet-stream')
+
+
 def cd_header(fname, download):
     """Заголовок с именем файла: понятный и для латиницы, и для кириллицы."""
     safe = re.sub(r'[\\/:*?"<>|\r\n]+', '_', fname).strip() or 'file'
@@ -1020,7 +1026,45 @@ def _pax_name(chunk):
     return out
 
 
-def _tar_items(buf, base=0, gz=False):
+# Имена в упаковках бывают не в UTF-8: старые и чужие сборки пишут их в cp866
+# (DOS), cp1251 или koi8-r. Пробуем по очереди и берём то, что читается без
+# «мусорных» знаков — иначе в перечне видны одни квадратики.
+def dec_name(raw):
+    """Имя записи архива человеческим текстом."""
+    raw = bytes(raw or b'')
+    if not raw:
+        return ''
+    best, best_bad = '', None
+    for enc in ('utf-8', 'cp866', 'cp1251', 'koi8-r'):
+        try:
+            t = raw.decode(enc)
+        except Exception:
+            continue
+        bad = t.count('\ufffd') + sum(1 for ch in t if ord(ch) < 32 and ch not in '\t')
+        if best_bad is None or bad < best_bad:
+            best, best_bad = t, bad
+        if not bad:
+            break
+    return best or raw.decode('utf-8', 'replace')
+
+
+def tar_header_ok(blk):
+    """Заголовок tar проверяем по контрольной сумме. Без неё перечнем
+       становится случайный набор байт — так выглядит файл, который только
+       назван .tar, а внутри сжатие или что-то вовсе иное."""
+    if len(blk) < 512:
+        return False
+    try:
+        want = int((blk[148:156].split(b'\x00')[0].strip() or b'0'), 8)
+    except Exception:
+        return False
+    got = 0
+    for i in range(512):
+        got += 32 if 148 <= i < 156 else blk[i]
+    return want == got
+
+
+def _tar_items(buf, base=0, gz=False, strict=False):
     """Записи tar из прочитанного куска. Возвращаем список, где остановились
        и найден ли конец архива."""
     items = []
@@ -1031,6 +1075,9 @@ def _tar_items(buf, base=0, gz=False):
         blk = buf[i:i + 512]
         if blk.strip(b'\x00') == b'':
             return items, i, True
+        if strict and i == 0 and not tar_header_ok(blk):
+            # Это не tar: из таких байт вышел бы мусорный перечень.
+            return [], -1, True
         nm = blk[:100].split(b'\x00')[0]
         if blk[257:262] == b'ustar':
             pre = blk[345:500].split(b'\x00')[0]
@@ -1058,9 +1105,9 @@ def _tar_items(buf, base=0, gz=False):
                     pend = got
             i = nxt
             continue
-        name = nm.decode('utf-8', 'replace')
+        name = dec_name(nm)
         if pend:
-            name = pend.decode('utf-8', 'replace')
+            name = dec_name(pend)
             pend = None
         if typ in (b'0', b'\x00', b'', b'5') and name and not name.endswith('/'):
             items.append({'name': name, 'size': size,
@@ -1090,8 +1137,10 @@ def tar_index(u, cookie, gz=False, max_items=400):
                 total = tot2
             if not win:
                 break
-            its, used, ended = _tar_items(win, pos, False)
+            its, used, ended = _tar_items(win, pos, False, strict=(pos == 0))
             items += its
+            if used < 0:
+                break
             if ended:
                 break
             if used <= 0:
@@ -1131,7 +1180,7 @@ def tar_index(u, cookie, gz=False, max_items=400):
                 break
             if total and pos >= total:
                 break
-        its, used, ended = _tar_items(data, 0, True)
+        its, used, ended = _tar_items(data, 0, True, strict=True)
         items = its
         if not ended or len(items) >= max_items:
             trunc = True
@@ -1861,6 +1910,47 @@ class H(BaseHTTPRequestHandler):
             JOB_IO.pop(key, None)
         return self.js({'ok': bool(had)})
 
+    # Снимки (значки) файлов: мелкая картинка, а запрашивается десятками на
+    # каждое открытие папки. Держим копию у себя долго и разрешаем браузеру
+    # держать её сутки — тогда повторные заходы в папку идут вовсе без походов
+    # в хранилище, и значки перестают «отвисать».
+    THUMB_TTL = 7 * 24 * 3600
+    THUMB_MAX = 4 * 1024 * 1024
+
+    def send_thumb(self, u):
+        """Значок файла со своей машины: из копии, а если копии нет — из хранилища."""
+        head = {'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff'}
+        miss = {'Cache-Control': 'no-store'}
+        try:
+            cp = os.path.join(CACHE, 'thumb-' + hashlib.sha1(u.encode('utf-8', 'replace')).hexdigest())
+        except Exception:
+            cp = ''
+        try:
+            if cp and os.path.exists(cp) and time.time() - os.path.getmtime(cp) < self.THUMB_TTL:
+                with open(cp, 'rb') as fh:
+                    body = fh.read(self.THUMB_MAX)
+                if body:
+                    return self.send(200, body, thumb_ctype(body), head)
+        except Exception:
+            pass
+        try:
+            rq = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0', 'Accept': '*/*'})
+            with urllib.request.urlopen(rq, timeout=10) as r:
+                body = r.read(self.THUMB_MAX)
+                ct = (r.headers.get('Content-Type') or '').split(';')[0].strip()
+        except Exception as e:
+            _log('снимок не пришёл:', type(e).__name__, str(e)[:60])
+            return self.send(404, b'', 'text/plain', miss)
+        if not body:
+            return self.send(404, b'', 'text/plain', miss)
+        try:
+            if cp:
+                with open(cp, 'wb') as fh:
+                    fh.write(body)
+        except Exception:
+            pass
+        return self.send(200, body, ct if ct.startswith('image/') else thumb_ctype(body), head)
+
     def stream_file(self, u, name, download=False):
         """Файл уходит в браузер сразу, с именем из ответа службы. Небольшие
            файлы — одним потоком; куски — только для больших.
@@ -2125,8 +2215,20 @@ class H(BaseHTTPRequestHandler):
         # не умеет частичное чтение — берём файл целиком, как раньше.
         _cookie = _cloud_cookie(self.headers.get('Cookie')) or _host_cookie()
         if sp.path.rstrip('/') == '/inspect' and ext in TAR_EXT.union(GZ_TAR_EXT):
+            # Вид упаковки решаем по самим байтам, а не по имени: файл с именем
+            # .tar нередко оказывается сжатым (и наоборот), а по имени вместо
+            # перечня показывался случайный набор байт.
+            _gz = ext in GZ_TAR_EXT
             try:
-                _total_t, _items_t, _trunc_t = tar_index(u, _cookie, ext in GZ_TAR_EXT)
+                _head_t, _ = read_span(u, _cookie, 0, 8)
+                if _head_t[:2] == b'\x1f\x8b':
+                    _gz = True
+                elif _head_t[:4] == b'\xfd7zXZ' or _head_t[:3] == b'BZh':
+                    _gz = False
+            except Exception:
+                pass
+            try:
+                _total_t, _items_t, _trunc_t = tar_index(u, _cookie, _gz)
                 if _items_t:
                     _log('перечень архива по частям:', name[:40], 'записей', len(_items_t),
                          'усечено', _trunc_t)
@@ -2176,6 +2278,8 @@ class H(BaseHTTPRequestHandler):
                 return self.js({'kind': 'text', 'text': _t2} if _t2 else {'kind': 'other'})
             except Exception as e:
                 _log('запись по частям не вышла, беру архив целиком:', type(e).__name__, str(e)[:50])
+        if sp.path.rstrip('/') == '/thumb':
+            return self.send_thumb(u)
         if sp.path.rstrip('/') == '/more':
             try:
                 _from = max(0, int(q.get('from', ['0'])[0] or 0))

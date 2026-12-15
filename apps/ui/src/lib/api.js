@@ -2793,6 +2793,13 @@ export function blobUrl(raw, name, entry, dl) {
   return viewBase + '/file?u=' + code(realUrl(raw)) + '&name=' + encodeURIComponent(name || '') + '&entry=' + encodeURIComponent(entry || '') + (dl ? '&dl=1' : '');
 }
 
+/* Уменьшенная копия в списке и в окне показа: идёт через нашу службу, потому
+   что она держит копию неделю и разрешает браузеру оставить её у себя — иначе
+   значки перекачивались бы при каждом открытии списка. */
+export function thumbUrl(raw) {
+  return viewBase + '/thumb?u=' + code(realUrl(raw));
+}
+
 /* Опознавательный номер файла: служба называет его по-разному — у файлов
    из беседы он может лежать и в raw_docid. Без него не спросить ни адрес,
    ни ссылку на скачивание, поэтому смотрим все места сразу. */

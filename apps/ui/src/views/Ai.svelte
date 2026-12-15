@@ -4619,9 +4619,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         ready.push(f);
       }
 
-      /* Файлы отправляем разом, а не по одному: несколько передач идут
-         одновременно, и ждать каждую до конца не приходится. Держим не больше
-         нескольких сразу, чтобы связь не захлебнулась. */
+      /* Когда файлов много, отправляем по одному-два: облако просит
+         подтвердить вход, если с одной учётной записи уходит слишком много
+         передач сразу. Держим не больше нескольких сразу, чтобы связь не
+         захлебнулась. */
       const res = [];
       const pct = ready.map(() => 0);
       let doneN = 0;
@@ -4638,7 +4639,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         promise: null
       };
       upJob = group;
-      const AT_ONCE_FILES = 3;
+      const AT_ONCE_FILES = ready.length > 6 ? 1 : (ready.length > 3 ? 2 : 3);
       let next = 0;
       let jobsStop = false;
       const pump = async () => {
@@ -4651,23 +4652,52 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           job.onStage((st, info) => { upStage = st; upParts = info || null; });
           jobs.push(job);
           try { res[k] = { ok: await job.promise }; doneN += 1; if (upFiles) upFiles = { done: doneN, total: ready.length }; pct[k] = 100; calc(); }
-          catch (e) { res[k] = { err: e }; if (e && (e.stopped || e.cancelled)) jobsStop = true; }
+          catch (e) {
+            /* Проверка безопасности не пропустила передачу. Обычно это значит,
+               что разом ушло слишком много: ждём немного и пробуем ещё раз. */
+            if (e && e.needVerify && !e.stopped && !e.cancelled && !jobsStop) {
+              upStage = 'hash';
+              await new Promise((r) => setTimeout(r, 2500));
+              try {
+                const j2 = api.uploadFileJob(f, (p) => { if (p > pct[k]) pct[k] = Math.round(p); calc(); speedBytes(updBytes()); });
+                j2.onStage((st, info) => { upStage = st; upParts = info || null; });
+                jobs.push(j2);
+                res[k] = { ok: await j2.promise };
+                doneN += 1; if (upFiles) upFiles = { done: doneN, total: ready.length };
+                pct[k] = 100; calc();
+              } catch (e2) { res[k] = { err: e2 }; }
+            } else {
+              res[k] = { err: e };
+              if (e && (e.stopped || e.cancelled)) jobsStop = true;
+            }
+          }
         }
       };
       await Promise.all(Array.from({ length: Math.min(AT_ONCE_FILES, ready.length) }, () => pump()));
       let stopped = false;
+      let needV = false;
       const failed = [];
       for (let k = 0; k < ready.length; k++) {
         const r = res[k];
         if (!r || r.err) {
           if (r && r.err && (r.err.stopped || r.err.cancelled)) stopped = true;
-          else failed.push((ready[k].name || 'файл') + ': ' + ((r && r.err && r.err.message) || 'не принят'));
+          else {
+            if (r && r.err && r.err.needVerify) needV = true;
+            failed.push((ready[k].name || 'файл') + ': ' + ((r && r.err && r.err.message) || 'не принят'));
+          }
         } else {
           addAtt([upToAtt(r.ok, ready[k].name)]);
         }
       }
       if (stopped) upErr = 'Загрузка отменена — файл не приложен.';
-      else if (failed.length) upErr = 'Не всё принялось. ' + failed.slice(0, 3).join('; ');
+      else if (failed.length) {
+        /* Когда причина — проверка безопасности, объясняем это прямо и просим
+           повторить: со второй попытки файлы уходят по одному и проходят. */
+        upErr = needV
+          ? 'Облако попросило подтвердить вход — часть файлов не прошла. Отправьте их ещё раз: теперь передаём по одному.'
+          : 'Не всё принялось. ' + failed.slice(0, 3).join('; ');
+        upVerify = needV;
+      }
     } catch (err) {
       if (err && (err.stopped || err.cancelled)) {
         upErr = 'Загрузка отменена — файл не приложен.';
@@ -5804,6 +5834,23 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     return true;
   }
 
+  /* Перечень записей пришёл от помощника, а самого архива у нас нет: тогда и
+     запись берём у него же — по одной, а не весь архив целиком. */
+  function serverArcHandle(raw, fname, entries) {
+    return {
+      entries: entries || [], unpacked: 0, partial: false, whole: true, byServer: true,
+      readEntry: async (nm) => {
+        try {
+          const r = await fetch(api.pieceUrl(raw, fname, nm), { credentials: 'same-origin' });
+          const j = await r.json();
+          if (j && j.kind === 'text' && typeof j.text === 'string') return new TextEncoder().encode(j.text);
+        } catch (e) { /* ниже отдадим «не прочиталась» */ }
+        return null;
+      },
+      entryUrl: (nm) => api.blobUrl(raw, fname, true, nm)
+    };
+  }
+
   async function loadPreview() {
     if (!pv) return;
     const cur = pv.cur || pv.items[pv.index];
@@ -5951,6 +5998,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       return;
     }
     if (pv !== token) return;
+    /* Пока идёт разговор со службой, человек видит, на каком мы шаге. */
+    pvNote = 'Спрашиваем у службы, что за файл…';
+    await tick();
     let data = null;
     if (raw) {
       try {
@@ -5981,6 +6031,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
          мелочи. Ответ помощника остаётся запасным путём — им пользуемся,
          если файл не удалось взять целиком (так бывает у очень крупных
          выгрузок, которые служба браузеру не отдаёт). */
+      pvNote = 'Читаем архив и собираем перечень записей…';
+      await tick();
       let mine = null;
       try {
         if (isPackageName(fname)) {
@@ -5999,6 +6051,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         pvEntries = data.entries || [];
         pvUnpack = data.unpacked || 0;
         pvPart = !!data.partial;
+        /* Записи пришли от помощника — и открывать их надо тоже через него:
+           иначе нажатие на запись в беседе отвечало «не прочиталась», хотя
+           в облаке та же запись открывается. */
+        pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries) : null;
         pvNote = pvEntries.length ? '' : 'Архив пуст.';
       }
     } else if (data.kind === 'need-download') {
@@ -6178,7 +6234,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         pvEntries = s.entries || [];
         pvUnpack = s.unpacked || 0;
         pvPart = false;
-        pvArc = null;
+        pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries) : null;
         pvNote = pvEntries.length ? '' : 'Архив пуст.';
         pvDl = null;
         return;
@@ -7185,7 +7241,6 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let pvWidthStyleNow = $derived(pvWidthStyle(pvWidth));
   /* Живое состояние бесед для списка слева ---------- */
   let lastUserText = $derived((messages.filter((m) => m.role === 'user').slice(-1)[0] || {}).text || '');
-  let leftChars = $derived(2000 - input.length);
   let ordered = $derived.by(() => {
     /* В панели одна и та же беседа должна стоять ровно один раз. Если одну и ту
        же беседу завели два пути сразу (список службы и наша запись о потерянной),
@@ -7849,7 +7904,6 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           {:else}
             <span class="mini kbd-hint">Enter — отправить · Shift+Enter — новая строка · Esc — остановить</span>
           {/if}
-          {#if leftChars < 200 && !upBusy && !upErr}<span class="mini">осталось {leftChars}</span>{/if}
           <span class="att-wrap">
             <button
               class="attach-btn"
@@ -7986,7 +8040,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
            onscroll={pvScroll} onwheel={pvTouched} ontouchstart={pvTouched} onpointerdown={pvTouched}>
         {#if pv.kind === 'file'}
           {#if pv.busy}
-            <div class="pv-note">Открываем…</div>
+            <div class="pv-note"><span class="pv-spin"></span>{pvNote || 'Открываем…'}</div>
           {:else if pvEntries.length}
             {#if pvDepth}
               <div class="zip-up">

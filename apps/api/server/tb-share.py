@@ -181,6 +181,15 @@ def _ext(n):
     return s[d + 1:].lower() if 0 <= d < len(s) - 1 else ''
 
 
+def _lbl(n):
+    """Ярлык вида записи по её расширению. Хвост из одних цифр — не
+    расширение (имя вроде config.json.bak.1794886517), тогда «файл». """
+    e = _ext(n) or ''
+    if not e.isalpha() or len(e) > 8:
+        return 'файл'
+    return e.upper()[:4]
+
+
 def _kind(n):
     e = _ext(n)
     if e in IMG:
@@ -680,7 +689,7 @@ class H(BaseHTTPRequestHandler):
     def _page(self, ref, p, query):
         nm = str(p.get('name') or 'file')
         e_nm = _h.escape(nm)
-        ext = (_ext(nm) or 'файл').upper()[:4]
+        ext = (_lbl(nm)).upper()[:4]
         size = str(p.get('size') or '')
         exp = int(p.get('exp') or 0)
         frm = _q(query, 'from').strip()
@@ -691,6 +700,14 @@ class H(BaseHTTPRequestHandler):
         total = size
         entries = []
         note = ''
+
+        # Перечень архива и текст файла собираются не быстро: это походы в
+        # хранилище (а иногда и десятки кусков). Поэтому страницу отдаём сразу,
+        # а предпросмотр подгружаем следом отдельным запросом — ссылка
+        # открывается мгновенно, а содержимое доезжает за ним.
+        part = _q(query, 'part').strip()
+        if kind in ('text', 'archive', 'other') and part != 'body':
+            return self._page_shell(ref, p, kind, WAIT_BODY, size)
 
         if kind in ('text', 'archive', 'other'):
             if frm:
@@ -769,7 +786,7 @@ class H(BaseHTTPRequestHandler):
                              '<span class="sz">%s</span></a>'
                              '<a class="dlc" href="/f/%s?entry=%s">скачать</a></div>'
                              % (' on' if n2 == entry else '', ref, enc,
-                                _h.escape((_ext(n2) or 'файл').upper()[:4]), _h.escape(n2),
+                                _h.escape(_lbl(n2)), _h.escape(n2),
                                 _sz(e.get('size')), ref, enc))
                 body = ('<div class="ziphead">В архиве записей: %d</div>%s'
                         % (len(entries), rows))
@@ -784,6 +801,19 @@ class H(BaseHTTPRequestHandler):
             body = '<p class="note">%s</p>' % _h.escape(
                 note or 'Для таких файлов предпросмотра нет — скачайте файл кнопкой «Скачать».')
 
+        if part == 'body':
+            return self._out(200, body, 'text/html; charset=utf-8',
+                             {'X-Content-Type-Options': 'nosniff',
+                              'X-Robots-Tag': 'noindex, nofollow'})
+        return self._page_shell(ref, p, kind, body, total)
+
+    def _page_shell(self, ref, p, kind, body, size):
+        """Оболочка страницы ссылки: карточка файла и место под предпросмотр."""
+        nm = str(p.get('name') or 'file')
+        e_nm = _h.escape(nm)
+        ext = (_lbl(nm)).upper()[:4]
+        exp = int(p.get('exp') or 0)
+        total = str(size or '')
         host = public_host(self)
         _du = str(p.get('u') or '')
         direct = _du if _is_storage(_du) else 'https://' + host + '/f/' + ref
@@ -804,6 +834,22 @@ class H(BaseHTTPRequestHandler):
                           'Referrer-Policy': 'no-referrer',
                           'X-Robots-Tag': 'noindex, nofollow'})
 
+
+# Место под предпросмотр: страница показывается сразу, а перечень архива или
+# текст файла доезжают следом — за этот же страницей идёт запрос.
+WAIT_BODY = (
+    '<div id="pv" role="status" style="display:flex;align-items:center;gap:10px;'
+    'color:#98a0b3;padding:14px 16px;font-size:14px">'
+    '<span style="width:16px;height:16px;border:2px solid #98a0b3;border-top-color:transparent;'
+    'border-radius:50%;display:inline-block;animation:pvspin .8s linear infinite"></span>'
+    'Готовим предпросмотр…</div>'
+    '<style>@keyframes pvspin{to{transform:rotate(360deg)}}</style>'
+    '<script>(function(){var b=document.getElementById("pv");if(!b)return;'
+    'var q=location.search?("&"+location.search.slice(1)):"";'
+    'fetch(location.pathname+"?part=body"+q,{credentials:"same-origin"})'
+    '.then(function(r){return r.ok?r.text():""})'
+    '.then(function(t){if(t){b.outerHTML=t}else{b.textContent="Предпросмотр не собрался — файл можно скачать кнопкой выше."}})'
+    '.catch(function(){b.textContent="Предпросмотр не собрался — файл можно скачать кнопкой выше."})})();</script>')
 
 TPL_MIN = """<!doctype html>
 <html lang="ru"><head>

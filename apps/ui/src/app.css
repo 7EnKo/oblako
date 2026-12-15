@@ -455,6 +455,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .pv-doc{width:100%;height:calc(100vh - 150px);border:1px solid var(--line);border-radius:12px;background:#fff}
 .pv-audio{width:min(560px,100%)}
 .pv-note{font-size:13px;color:var(--text-2);max-width:460px;line-height:1.6}
+.pv-spin{width:14px;height:14px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;display:inline-block;vertical-align:-2px;margin-right:8px;opacity:.7;animation:pvspin .8s linear infinite}
+@keyframes pvspin{to{transform:rotate(360deg)}}
 .pv-nav{position:absolute;top:50%;transform:translateY(-50%);width:40px;height:56px;border-radius:10px;
         border:1px solid var(--line);background:rgba(16,20,27,.85);color:var(--text);font-size:24px;
         line-height:1;cursor:pointer}

@@ -333,6 +333,9 @@
      и rar, и 7z открываются перечнем без полной загрузки файла — так же, как
      это делается в беседе. Записи читаются тоже по одной, а не все разом. */
   const SRV_ARC_MIN = 1.5 * 1024 * 1024;  async function serverArc() {
+    /* Пока перечень собирается, человек видит, что именно мы сейчас делаем. */
+    note = 'Собираем перечень записей архива…';
+    await tick();
     try {
       const raw = await api.downloadLink(item.fs_id);
       if (!raw || raw === '#') return null;
@@ -378,7 +381,9 @@
            мгновенно — так же, как это делается в беседе. Полный снимок
            подставляем следом, когда он придёт. */
         const th = mode === 'pic' ? ((item.thumbs && (item.thumbs.url1 || item.thumbs.url2)) || '') : '';
-        if (th) { link = api.toLocalMedia(th); small = true; busy = false; }
+        if (th) { link = api.thumbUrl(th); small = true; busy = false; }
+        note = 'Готовим сам файл…';
+        await tick();
         const full = await linkOf();
         if (full) { link = full; small = false; note = ''; }
         else if (small) note = 'Показана уменьшенная копия: сам файл служба пока не отдаёт.';
@@ -400,6 +405,8 @@
         busy = false;
         return;
       }
+      note = 'Читаем файл…';
+      await tick();
       buf = await bytesOf();
       if (!buf) {
         note = 'Служба не дала содержимое этого файла. Скачать его можно кнопкой вверху.';

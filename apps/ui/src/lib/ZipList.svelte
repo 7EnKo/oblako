@@ -27,7 +27,14 @@
   } = $props();
 
   const sizeText = (n) => humanSize(Number(n) || 0);
-  const shortExt = (name) => (extOfName(name) || '').toUpperCase().slice(0, 4) || 'ФАЙЛ';
+  /* Ярлык вида: хвост имени из одних цифр — не расширение (так бывает у
+     копий вроде config.json.bak.1794886517), поэтому показываем «ФАЙЛ»,
+     а не четыре случайные цифры. */
+  const shortExt = (name) => {
+    const e = extOfName(name) || '';
+    if (!/^[a-z]{1,8}$/i.test(e)) return 'ФАЙЛ';
+    return e.toUpperCase().slice(0, 4);
+  };
 </script>
 
 <div class="zip-head">
