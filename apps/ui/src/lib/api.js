@@ -93,20 +93,18 @@ export function toLocal(u) {
   return via;
 }
 
-/* Адрес для ПОКАЗА картинки, видео или звука. Такие байты браузер берёт сам,
-   поэтому снимки прямоходят с узлов раздачи — наш сервер их не
-   перекладывает. Для чтения через запрос этот путь не годится: там нужен
-   один и тот же источник, иначе браузер упрётся в запрет на чужие ответы. */
+/* Адрес для ПОКАЗА картинки, видео или звука. Раньше такие байты брались
+   прямо с узлов раздачи — и адрес хранилища оказывался в самой странице
+   (его видно "скопировать ссылку на изображение"). Теперь и показ идёт
+   через нашу службу: в разметке и в запросах страницы адресов хранилища
+   нет вовсе. Файл служба держит у себя и отдаёт нужный кусок. */
 export function toLocalMedia(u) {
   const s = String(u || '');
-  if (s.indexOf('/tbfiles/') === 0) return realUrl(s);   // уже наш служебный путь — берём истинный адрес узла
+  /* Уже наш путь — так и оставляем. */
+  if (s.indexOf('/tbfiles') === 0) return s;
   if (!/^https?:\/\//i.test(s)) return s;
   let h = '';
-  try { h = new URL(s, location.href).host; } catch (e) { /* необязательно */ }
-  if (/^storage\.googleapis\.com$/i.test(h)) return s;   // снимок идёт напрямую
-  /* Узлы раздачи снимков: по журналу службы именно они дают почти весь поток.
-     Значок, который не отдался, страница повторит через наш путь. */
-  if (/(^|\.)terabox\.(best|com)$/i.test(h)) return s;
+  try { h = new URL(s, location.href).host; if (h === location.host) return s; } catch (e) { /* необязательно */ }
   return toLocal(s);
 }
 
@@ -1975,6 +1973,10 @@ function accPick() {
   } catch (e) { return ''; }
 }
 
+/* Номер выбранного аккаунта — та самая пометка, по которой служба различает
+   владельцев файлов и бесед. */
+export function accountMark() { return accPick(); }
+
 function chatsUrl() {
   const a = accPick();
   return '/tbview/chats' + (a ? '?acc=' + encodeURIComponent(a) : '');
@@ -2966,12 +2968,23 @@ export function agentStream(opts) {
   const h = opts || {};
   if (demoToggle) return { cancel() {} };
   const ctrl = new AbortController();
-  /* Приложенные к вопросу файлы уходят тем же путём, что и в самом клиенте:
-     массив ссылок на файлы с их номерами. */
-  const atts = (h.attachments || []).map((a) => ({
-    doc_id: String((a && (a.doc_id || a.raw_docid)) || ''),
-    source: (a && a.source !== undefined && a.source !== null) ? a.source : ''
-  })).filter((a) => a.doc_id);
+  /* Приложенные к вопросу файлы описываем их же номерами в облаке: номер
+     объекта + имя + пометка аккаунта. Содержимое забирает сама служба из
+     облака по этому номеру — адресов хранилища в вопросе нет вовсе, как и не
+     должно быть: ссылка на узел раздачи живёт минуты и до помощника не
+     доходит. */
+  const acc = accPick();
+  const atts = (h.attachments || []).map((a) => {
+    const nm = String((a && (a.title || a.filename || a.name)) || '');
+    const one = {
+      doc_id: String((a && (a.doc_id || a.raw_docid)) || ''),
+      name: nm,
+      title: nm,
+      source: (a && a.source !== undefined && a.source !== null) ? a.source : ''
+    };
+    if (acc) one.acc = acc;
+    return one;
+  }).filter((a) => a.doc_id);
   const body = {
     messages: [{ role: 'user', content: h.text, attachments: atts }],
     is_first: !!h.isFirst,
