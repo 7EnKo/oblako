@@ -138,6 +138,19 @@
     return q && q.total ? Math.min(100, Math.round((q.used / q.total) * 100)) : 0;
   }
 
+  // Строка под почтой: способ входа, подпись человека, а если подписи нет —
+  // подсказка о том, как переключиться на этот аккаунт.
+  function acctLine(a) {
+    const parts = [];
+    if (a.signin === 'google') parts.push('вход через Google');
+    else if (a.signin === 'email') parts.push('вход по почте');
+    if (a.label) parts.push(a.label);
+    if (!parts.length) {
+      parts.push(String(acctPick) === String(a.id) ? 'выбран' : 'нажмите, чтобы переключиться');
+    }
+    return parts.join(' · ');
+  }
+
   function pickAcct(id) {
     if (String(id) === String(acctPick)) { acctOpen = false; return; }
     acctPick = String(id);
@@ -429,11 +442,11 @@
               <span class="acct-txt">
                 <span class="acct-name">{a.name || a.label || ('Аккаунт ' + a.id)}</span>
                 {#if a.email}
-                  <!-- Почта аккаунта: служба хранилища показывает её частично
+                  <!-- Почта аккаунта: служба хранилища отдаёт её частично
                        скрытой, но и так видно, где чей вход. -->
-                  <span class="acct-mail" title="Часть адреса скрыта самим хранилищем — иначе оно её не отдаёт">{a.email}</span>
+                  <span class="acct-mail">{a.email}</span>
                 {/if}
-                <span class="acct-sub">{a.name && a.label ? a.label : (String(acctPick) === String(a.id) ? 'выбран' : 'нажмите, чтобы переключиться')}</span>
+                <span class="acct-sub">{acctLine(a)}</span>
                 <span class="acct-use">
                   {#if acctQuota[String(a.id)]}
                     <span class="u-bar"><span class="u-fill" style="width:{acctPct(a.id)}%"></span></span>

@@ -7,7 +7,7 @@
 набор печенек в запросы к хранилищу, поэтому переключение аккаунта не
 требует входа заново.
 
-Запуск: tb-accounts.py serve | list | add | remove | rename | active | sync
+Запуск: tb-accounts.py serve | list | add | remove | rename | active | signin | sync
 """
 
 import json
@@ -179,6 +179,45 @@ def fetch_email(cookies, data=None):
     return mail[:60]
 
 
+# Адреса самой Google: по ним и само хранилище на странице входа считает,
+# что перед ним вход через аккаунт Google. Своего способа входа оно не
+# сообщает ни одним из доступных запросов, поэтому в записи лежит понятое
+# по адресу значение, а верное — можно задать вручную (команда signin).
+GOOGLE_MAILS = ('gmail.com', 'google.com', 'googlemail.com')
+
+
+def signin_kind(mail):
+    """Способ входа аккаунта по его адресу: 'google' или 'email'.
+    Пусто — когда адреса ещё нет, тогда и говорить нечего."""
+    addr = str(mail or '').strip().lower()
+    if '@' not in addr:
+        return ''
+    return 'google' if addr.rsplit('@', 1)[1] in GOOGLE_MAILS else 'email'
+
+
+def signin_of(a):
+    """Способ входа для показа: ручная пометка важнее понятой по адресу."""
+    return str(a.get('signin_manual') or a.get('signin') or '')
+
+
+def set_signin(acc_id, kind):
+    """Пометка способа входа вручную: google | email | auto (снять пометку).
+    Нужна, когда по адресу аккаунт выглядит одним, а входит иначе."""
+    kind = str(kind or '').strip().lower()
+    if kind not in ('google', 'email', 'auto'):
+        return False, 'нужно google, email или auto'
+    d = load()
+    for a in d.get('accounts') or []:
+        if str(a.get('id')) == str(acc_id):
+            if kind == 'auto':
+                a.pop('signin_manual', None)
+            else:
+                a['signin_manual'] = kind
+            save(d)
+            return True, ''
+    return False, 'аккаунт не найден'
+
+
 def fill_identity(acc):
     """Запоминаем имя и почту аккаунта; ходим к хранилищу дважды — за
     сведениями о самом аккаунте и за почтой. Подпись человека не трогаем."""
@@ -189,6 +228,7 @@ def fill_identity(acc):
         acc['name'] = name
     if mail:
         acc['email'] = mail
+        acc['signin'] = signin_kind(mail)
     return acc
 
 
@@ -280,6 +320,7 @@ def public_list(d=None):
             'label': str(a.get('label') or ''),
             'name': str(a.get('name') or ''),
             'email': str(a.get('email') or ''),
+            'signin': signin_of(a),
             'cookies': len(cookie_names(a.get('cookies'))),
         })
     return {'ok': True, 'accounts': items, 'active': str(d.get('active') or '')}
@@ -369,6 +410,10 @@ def refresh_names():
             changed = True
         if mail and mail != a.get('email'):
             a['email'] = mail
+            changed = True
+        kind = signin_kind(a.get('email'))
+        if kind and kind != a.get('signin'):
+            a['signin'] = kind
             changed = True
     if changed:
         save(d)
@@ -592,6 +637,10 @@ def main(argv):
         return 0 if ok else 1
     if cmd == 'rename':
         ok, err = rename(argv[2], argv[3] if len(argv) > 3 else '')
+        print('ок' if ok else err)
+        return 0 if ok else 1
+    if cmd == 'signin':
+        ok, err = set_signin(argv[2] if len(argv) > 2 else '', argv[3] if len(argv) > 3 else '')
         print('ок' if ok else err)
         return 0 if ok else 1
     if cmd == 'set-cookie':
