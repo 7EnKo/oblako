@@ -381,7 +381,7 @@
            мгновенно — так же, как это делается в беседе. Полный снимок
            подставляем следом, когда он придёт. */
         const th = mode === 'pic' ? ((item.thumbs && (item.thumbs.url1 || item.thumbs.url2)) || '') : '';
-        if (th) { link = api.thumbUrl(th); small = true; busy = false; }
+        if (th) { link = api.toLocalMedia(th); small = true; busy = false; }
         note = 'Готовим сам файл…';
         await tick();
         const full = await linkOf();

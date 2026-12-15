@@ -1917,8 +1917,11 @@ class H(BaseHTTPRequestHandler):
     THUMB_TTL = 7 * 24 * 3600
     THUMB_MAX = 4 * 1024 * 1024
 
-    def send_thumb(self, u):
-        """Значок файла со своей машины: из копии, а если копии нет — из хранилища."""
+    def send_thumb(self, u, cookie=''):
+        """Значок файла со своей машины: из копии, а если копии нет — из хранилища.
+
+           Значок берём той же учётной записью, что и сам файл: без неё узел
+           отвечает отказом, и значок молча пропадал (страница видела 404)."""
         head = {'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff'}
         miss = {'Cache-Control': 'no-store'}
         try:
@@ -1933,14 +1936,20 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, body, thumb_ctype(body), head)
         except Exception:
             pass
+        conn = None
         try:
-            rq = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0', 'Accept': '*/*'})
-            with urllib.request.urlopen(rq, timeout=10) as r:
-                body = r.read(self.THUMB_MAX)
-                ct = (r.headers.get('Content-Type') or '').split(';')[0].strip()
+            conn, rq = open_upstream(u, cookie, {'Accept': 'image/*,*/*'})
+            ct = (rq.headers.get('Content-Type') or '').split(';')[0].strip()
+            body = rq.read(self.THUMB_MAX)
         except Exception as e:
             _log('снимок не пришёл:', type(e).__name__, str(e)[:60])
             return self.send(404, b'', 'text/plain', miss)
+        finally:
+            try:
+                if conn:
+                    conn.close()
+            except Exception:
+                pass
         if not body:
             return self.send(404, b'', 'text/plain', miss)
         try:
@@ -2279,7 +2288,7 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 _log('запись по частям не вышла, беру архив целиком:', type(e).__name__, str(e)[:50])
         if sp.path.rstrip('/') == '/thumb':
-            return self.send_thumb(u)
+            return self.send_thumb(u, _cookie)
         if sp.path.rstrip('/') == '/more':
             try:
                 _from = max(0, int(q.get('from', ['0'])[0] or 0))
