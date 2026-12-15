@@ -597,7 +597,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      а переписка по номеру цела. Заводим их при каждом входе, если служба по
      этому номеру отвечает, — тогда они в панели наравне с прочими и не
      пропадают при обновлении страницы. */
-  const HELD_CHATS = ['8a71050c140e85dde5dc5289'];
+  /* Бесед «постоянного хранения» по номеру быть не должно: номер принадлежит
+     одному аккаунту, и в другом он показывался бы как чужая беседа (так и
+     вышло с «Ревизией кода»). Заводим только то, что служба отдаёт в текущем
+     аккаунте. */
+  const HELD_CHATS = [];
 
   async function seedLostChats() {
     const have = new Set(api.savedChats().map((r) => r.chatId));
@@ -828,7 +832,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             try { info = await api.savedChatInfo(d.chatId); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
             /* Запись была у человека в панели: если служба по номеру отвечает,
                беседу оставляем — терять её нельзя. */
-            return { d: d, name: info.name || '', ok: !!(info.ok || info.reachable) };
+            return { d: d, name: info.name || '', ok: !!info.ok };
           }));
           seen.forEach((r) => {
             if (!r.ok) return;
@@ -849,9 +853,16 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         if (!r.chatId || byChat(r.chatId)) continue;
         let info = { name: '', rows: 0, reachable: false, ok: false };
         try { info = await api.savedChatInfo(r.chatId); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
-        /* Если служба сейчас не ответила по номеру — беседу всё равно показываем:
-           она была у человека в панели, а одна заминка не должна уносить её
-           из списка без следа (убрать её можно вручную). */
+        /* Беседу показываем только тогда, когда служба отвечает по ней именно
+           в этом аккаунте: иначе в панели оказалась бы беседа, записанная за
+           другим аккаунтом. Заминку пережидаем: спрашиваем второй раз, прежде
+           чем убрать её с глаз (в записи она остаётся). */
+        if (!info.ok) {
+          let again = { name: '', rows: 0, reachable: false, ok: false };
+          try { again = await api.savedChatInfo(r.chatId); } catch (e) { again = { name: '', rows: 0, reachable: false, ok: false }; }
+          if (!again.ok) continue;
+          info = again;
+        }
         dialogs = dialogs.concat([{ id: 'k' + r.chatId, chatId: r.chatId,
           title: info.name || r.title || 'Беседа', at: r.at || 0, remote: true, saved: true,
           restored: true, loaded: false, msgs: [] }]);
