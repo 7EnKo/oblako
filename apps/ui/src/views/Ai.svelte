@@ -372,6 +372,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let dragDepth = 0;
   let demoTimer = null;
   let pendingChat = $state('');
+  let adopting = {};          /* номера бесед, которые прямо сейчас заводим */
   /* Беседы, показанные из своей копии оглавления. Если служба их не
      подтвердит — уходят из панели: копия лишь ускоряет показ. */
   let fromCopyChats = [];
@@ -505,11 +506,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     /* Если в адресе есть беседа — откроем именно её, когда список
        подгрузится. Иначе — ту, в которой были в прошлый раз. */
     if (chat) pendingChat = String(chat);
+    /* Номер беседы берём и прямо из адреса: так её открывает сам агент. Если
+       в списке службы записи уже нет, а переписка по номеру цела — заведём
+       беседу сами, и она встанет в панель как обычная. */
+    if (!pendingChat) pendingChat = addrChat();
     const back = pendingChat ? null : pickStart();
     if (back) openDialog(back.id);
     else if (!pendingChat) startChat();
     refreshHistory();
     if (pendingChat) tryOpenPending();
+    /* Адресом владеет сам клиент: на старте он выставляет его заново, поэтому
+       номер беседы читаем ещё и на каждое изменение адреса. */
+    window.addEventListener('hashchange', onHashChat);
     /* Перезагрузили страницу посреди передачи — предложим продолжить её. */
     api.pendingUploads().then((list) => { if (list && list.length && !upBusy) pendUp = list[0]; }).catch(() => null);
   });
@@ -525,10 +533,54 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     return dialogs.filter((d) => d.chatId && String(d.chatId) === want)[0] || null;
   }
 
+  /* Номер беседы из адреса — читаем в любой момент, а не только на входе. */
+  function addrChat() {
+    try {
+      const h = String(location.hash || '');
+      return h.indexOf('#/ai/') === 0 ? (decodeURIComponent(h.slice(5)) || '') : '';
+    } catch (e) { return ''; }
+  }
+
+  /* Адрес сменился на номер беседы, которой в панели ещё нет, — заводим её. */
+  function onHashChat() {
+    const cid = addrChat();
+    if (!cid || byChat(cid)) return;
+    pendingChat = cid;
+    tryOpenPending();
+  }
+
   function tryOpenPending() {
     if (!pendingChat) return;
     const d = byChat(pendingChat);
-    if (d) { pendingChat = ''; openDialog(d.id); }
+    if (d) { pendingChat = ''; openDialog(d.id); return; }
+    /* Записи в списке службы нет, а переписка по номеру, возможно, цела:
+       заводим беседу сами — она встанет в панель как обычная. */
+    adoptLostChat(String(pendingChat));
+  }
+
+  /* Беседа, пропавшая из списка службы, но живая по номеру: держим её у
+     себя и показываем наравне с прочими. Пустой номер (ни названия, ни
+     строк) в список не тащим. */
+  async function adoptLostChat(cid) {
+    if (!cid || demo) { pendingChat = ''; return; }
+    if (adopting[cid]) return;
+    adopting[cid] = true;
+    let info = { name: '', rows: 0, reachable: false, ok: false };
+    try { info = await api.savedChatInfo(cid); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
+    adopting[cid] = false;
+    if (!info.ok) { pendingChat = ''; say('Беседу по этому номеру служба не отдаёт'); return; }
+    const have = byChat(cid);
+    let d = have;
+    if (!d) {
+      d = { id: 'k' + cid, chatId: cid, title: info.name || 'Беседа', at: Date.now(),
+            remote: true, saved: true, loaded: false, msgs: [] };
+      dialogs = [d].concat(dialogs);
+      dialogs = dialogs.slice();
+    }
+    api.saveChatRecord(cid, info.name || d.title, d.at || Date.now());
+    saveChatListCopy();
+    pendingChat = '';
+    openDialog(d.id);
   }
 
   /* Держим адрес страницы в соответствии с открытой беседой. */
@@ -653,6 +705,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* прошлые беседы из аккаунта подмешиваем к списку */
   async function refreshHistory() {
     if (demo || loadingHistory) return;
+    if (!pendingChat) pendingChat = addrChat();
     loadingHistory = true;
     try {
       /* Сперва — своя копия списка бесед: панель наполняется сразу, как
@@ -662,9 +715,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
          в её списке нет, то из панели уходит. */
       if (!dialogs.filter((d) => d.remote).length) {
         const copy = await api.readChatList();
+        const keptIds = new Set(api.savedChats().map((r) => r.chatId));
         if (copy.length) {
           const seeded = [];
           copy.forEach((r) => {
+            if (keptIds.has(r.chatId)) return;
             if (dialogs.filter((d) => d.chatId && d.chatId === r.chatId).length) return;
             seeded.push({
               id: 's' + r.chatId, chatId: r.chatId, title: r.title || 'Беседа', at: r.at,
@@ -682,7 +737,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         }
       }
       const page = await api.recordList('');
-      const records = (page && page.list) || [];
+      /* Служба иногда ещё называет удалённую беседу — не показываем её. */
+      const records = api.withoutDeletedChats((page && page.list) || []);
       gate = '';
       listCursor = (page && page.nextCursor) || '';
       listHasMore = !!(page && page.hasMore);
@@ -709,16 +765,46 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           id: 's' + r.chatId, chatId: r.chatId, title: r.title, at: r.at, remote: true, loaded: false, msgs: []
         }]);
       });
-      /* Из копии в панели остаётся только то, что подтвердила служба. */
+      /* Из копии остаётся то, что подтвердила служба, — и то, что ещё живо по
+         номеру: такие беседы переносим в свой список и держим сами, чтобы они
+         не пропадали при обновлении страницы. */
       if (fromCopyChats.length) {
         const alive = new Set(live);
+        const cut = dialogs.filter((d) => d.fromCopy && !alive.has(d.chatId) && d.chatId);
         dialogs = dialogs.filter((d) => !d.fromCopy || alive.has(d.chatId));
         fromCopyChats = [];
+        if (cut.length) {
+          const seen = await Promise.all(cut.slice(0, 6).map(async (d) => {
+            let info = { name: '', rows: 0, reachable: false, ok: false };
+            try { info = await api.savedChatInfo(d.chatId); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
+            /* Запись была у человека в панели: если служба по номеру отвечает,
+               беседу оставляем — терять её нельзя. */
+            return { d: d, name: info.name || '', ok: !!(info.ok || info.reachable) };
+          }));
+          seen.forEach((r) => {
+            if (!r.ok) return;
+            r.d.fromCopy = false; r.d.saved = true; r.d.remote = true;
+            if (r.name) r.d.title = r.name;
+            if (!byChat(r.d.chatId)) dialogs = dialogs.concat([r.d]);
+            api.saveChatRecord(r.d.chatId, r.name || r.d.title, r.d.at || Date.now());
+          });
+          dialogs = dialogs.slice();
+        }
       }
+      /* Беседы, которых служба больше не называет, но переписка которых цела:
+         держим их сами — в панели они стоят наравне с обычными. */
+      const kept = api.savedChats();
+      kept.forEach((r) => {
+        if (!r.chatId || byChat(r.chatId)) return;
+        dialogs = dialogs.concat([{ id: 'k' + r.chatId, chatId: r.chatId,
+          title: r.title || 'Беседа', at: r.at || 0, remote: true, saved: true,
+          loaded: false, msgs: [] }]);
+      });
+      dialogs = dialogs.slice();
       /* Обновляем свою копию оглавления — на следующий вход панель
          наполнится из неё. Пишем весь известный список, а не только первую
          страницу: иначе догруженные беседы пропадали бы после перезагрузки. */
-      api.writeChatList(dialogs.filter((d) => d.chatId).map((d) => ({ chatId: d.chatId, title: d.title, at: d.at })));
+      saveChatListCopy();
       dialogs = dialogs.slice();
     } catch (e) {
       if (!demo) gate = (e && e.message) ? e.message : 'Не получилось загрузить прошлые беседы';
@@ -738,7 +824,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     listBusy = true;
     try {
       const page = await api.recordList(listCursor);
-      const records = (page && page.list) || [];
+      /* Служба иногда ещё называет удалённую беседу — не показываем её. */
+      const records = api.withoutDeletedChats((page && page.list) || []);
       listCursor = (page && page.nextCursor) || '';
       listHasMore = !!(page && page.hasMore);
       const fresh = [];
@@ -759,7 +846,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       if (!fresh.length) listDead = true; else listDead = false;
       if (fresh.length) dialogs = dialogs.concat(fresh);
       /* Оглавление на устройстве держим в согласии с показанным списком. */
-      api.writeChatList(dialogs.filter((d) => d.chatId).map((d) => ({ chatId: d.chatId, title: d.title, at: d.at })));
+      saveChatListCopy();
       dialogs = dialogs.slice();
     } catch (e) {
       gate = (e && e.message) ? e.message : 'Не получилось показать ещё беседы';
@@ -2457,13 +2544,29 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (ev && ev.stopPropagation) ev.stopPropagation();
     const d = dialogs.filter((x) => x.id === id)[0];
     dialogs = dialogs.filter((x) => x.id !== id);
-    if (d && d.chatId && !demo) await api.aiDelete(d.chatId);
+    /* Беседа уходит из аккаунта, но её оглавление ещё лежит у нас на
+       устройстве: без этой памятки панель возвращала удалённую беседу
+       при каждом обновлении страницы. */
+    if (d && d.chatId && !demo) {
+      api.forgetChat(d.chatId);
+      api.dropSavedChat(d.chatId);
+      await api.aiDelete(d.chatId);
+    }
+    saveChatListCopy();
     if (currentId === id) {
       closeStream();
       if (dialogs.length) openDialog(dialogs[0].id);
       else if (demo) { messages = []; currentId = ''; }
       else { messages = []; currentId = ''; startChat(); }
     }
+  }
+
+  /* Оглавление на устройстве держим в согласии с показанным списком:
+     удалённые беседы в него больше не попадают. */
+  function saveChatListCopy() {
+    try {
+      api.writeChatList(api.withoutDeletedChats(dialogs).filter((d) => d.chatId).map((d) => ({ chatId: d.chatId, title: d.title, at: d.at })));
+    } catch (e) { /* копия — дело необязательное */ }
   }
 
   /* ---------- ответ ---------- */

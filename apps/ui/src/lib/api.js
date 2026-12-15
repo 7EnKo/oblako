@@ -1835,6 +1835,118 @@ function listKey() {
   return location.origin + '/chat-list/copy';
 }
 
+/* ---------- свой список бесед, которых служба больше не называет ----------
+   Случается, что запись беседы из списка пропала, а сама переписка у службы
+   цела: её по-прежнему можно прочитать по номеру и в неё можно писать.
+   Тогда беседу заводим мы сами: держим её номер, название и время у себя и
+   показываем в панели ровно так же, как обычную — ничем не отличимо. */
+const SAVED_KEY = 'oblako-chat-saved-v1';
+
+export function savedChats() {
+  try {
+    const raw = localStorage.getItem(SAVED_KEY);
+    const d = raw ? JSON.parse(raw) : null;
+    return (Array.isArray(d) ? d : []).filter((r) => r && r.chatId);
+  } catch (e) { return []; }
+}
+
+export function saveChatRecord(chatId, title, at) {
+  const k = String(chatId || '');
+  if (!k) return;
+  try {
+    const list = savedChats().filter((r) => r.chatId !== k);
+    list.unshift({ chatId: k, title: String(title || 'Беседа'), at: Number(at || Date.now()) });
+    localStorage.setItem(SAVED_KEY, JSON.stringify(list.slice(0, 200)));
+  } catch (e) { /* список — дело необязательное */ }
+}
+
+export function dropSavedChat(chatId) {
+  const k = String(chatId || '');
+  if (!k) return;
+  try {
+    localStorage.setItem(SAVED_KEY, JSON.stringify(savedChats().filter((r) => r.chatId !== k)));
+  } catch (e) { /* необязательно */ }
+}
+
+/* Что о беседе знает служба, если спросить её по номеру. Нужно, чтобы
+   завести пропавшую запись: название берём её же, а по числу строк видим,
+   есть ли в беседе переписка (пустой номер в список не тащим). */
+export async function savedChatInfo(chatId) {
+  try {
+    const got = await call('/ai/proxy/agent/messagelist', {
+      app_id: 250528, web: 1, channel: 'dubox', clienttype: 0, lang: 'ru',
+      client: 'web', pass_version: '2.8', clientfrom: 'h5',
+      client_source: 1, language: 'ru',
+      chat_id: String(chatId || ''),
+      page_no: 1, page_size: 20,
+      create_time: Math.floor(Date.now() / 1000)
+    }, { head: true });
+    /* Ответ службы приходит в обёртке {data, …}: в ней лежит целый ответ службы,
+       а внутри него — её собственное поле data с перепиской. Берём именно эти
+       две ступени: раньше здесь читали их напрямую, и признак «служба отвечает»
+       всегда выходил ложным — поэтому пропавшая, но живая беседа не заводилась. */
+    const body = (got && got.data) || {};
+    const d = (body && body.data) || {};
+    const rows = d.message_list ? d.message_list.length : 0;
+    const name = String((d.chat && d.chat.name) || '');
+    const reachable = !!(body && body.errno === 0);
+    return { name: name, rows: rows, reachable: reachable, ok: !!(reachable && (rows || name)) };
+  } catch (e) { return { name: '', rows: 0, reachable: false, ok: false }; }
+}
+
+/* ---------- память об удалённых беседах ----------
+   Беседа уходит из аккаунта сразу, но её оглавление ещё лежит у нас на
+   устройстве: панель наполнялась из копии до ответа службы, и удалённая
+   беседа возвращалась на экран при каждом обновлении страницы. Держим
+   короткий список тех, кого мы сами убрали, и не пускаем их ни из копии,
+   ни из ответа службы — пока она не перестанет называть их вовсе. */
+const GONE_KEY = 'oblako-chat-gone-v1';
+const GONE_TTL = 30 * 24 * 3600 * 1000;
+
+function goneLoad() {
+  const out = {};
+  try {
+    const raw = localStorage.getItem(GONE_KEY);
+    const d = raw ? JSON.parse(raw) : null;
+    const now = Date.now();
+    Object.keys(d || {}).forEach((k) => {
+      const t = Number((d || {})[k] || 0);
+      if (k && now - t < GONE_TTL) out[k] = t;
+    });
+  } catch (e) { /* память — дело необязательное */ }
+  return out;
+}
+
+function goneSave(d) {
+  try { localStorage.setItem(GONE_KEY, JSON.stringify(d || {})); } catch (e) { /* необязательно */ }
+}
+
+function goneHas(id) {
+  const k = String(id || '');
+  return !!(k && goneLoad()[k]);
+}
+
+function goneDrop(list) {
+  const d = goneLoad();
+  return (list || []).filter((r) => !(r && d[String(r.chatId || r.chat_id || '')]));
+}
+
+/* Беседу убрали: запоминаем это и в ту же минуту чистим нашу копию
+   оглавления — иначе она вернёт её на экран при следующем открытии. */
+export function forgetChat(id) {
+  const k = String(id || '');
+  if (!k) return;
+  const d = goneLoad();
+  d[k] = Date.now();
+  goneSave(d);
+}
+
+/* Тот же список — но без бесед, которые мы уже убрали: им не место ни
+   в панели, ни в копии, даже если служба пришлёт их следом. */
+export function withoutDeletedChats(list) {
+  return goneDrop(list);
+}
+
 export async function readChatList() {
   try {
     if (typeof caches === 'undefined' || !caches.open) return [];
@@ -1849,7 +1961,9 @@ export async function readChatList() {
       await box.delete(listKey());
       return [];
     }
-    return data.list;
+    /* Удалённых бесед в копии уже нет — даже если запись писалась до того,
+       как мы узнали об удалении. */
+    return goneDrop(data.list);
   } catch (e) { return []; }
 }
 
@@ -1870,7 +1984,7 @@ export async function writeChatList(list) {
   try {
     if (!list || !list.length) return;
     if (typeof caches === 'undefined' || !caches.open) return;
-    const keep = list
+    const keep = goneDrop(list)
       .slice()
       .sort((a, b) => Number(b.at || 0) - Number(a.at || 0))
       .slice(0, LIST_CACHE_MAX)
