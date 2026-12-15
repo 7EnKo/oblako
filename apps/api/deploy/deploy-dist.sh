@@ -34,8 +34,28 @@ ts=$(date +%Y%m%d-%H%M)
 tar czf /root/work/cloud-do-nomerov-$ts.tgz -C "$SITE" . 2>/dev/null || true
 echo "снимок прежней сборки: /root/work/cloud-do-nomerov-$ts.tgz"
 
-rm -rf /var/www/agent-dark/cloud/*
-tar xzf "$ARCHIVE" -C "$SITE"
+# Сборку раскладываем сначала в отдельную папку и проверяем её там: неполная
+# сборка (например, без раздела агента) не должна попасть в раздачу — иначе
+# раздел отвечает служебной страницей «404 Not Found».
+STAGE=/root/work/newdist
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+tar xzf "$ARCHIVE" -C "$STAGE"
+
+route_check() {
+  printf '%s: ' "$1"
+  n=$(grep -rlF --exclude='*.map' -- "$2" "$STAGE" 2>/dev/null | wc -l)
+  echo "$n"
+  if [ "$n" -eq 0 ]; then
+    echo "в сборке нет раздела: $2 — выкладка отменена" >&2
+    exit 1
+  fi
+}
+
+route_check 'раздел агента в сборке' '/ai/[...chat]'
+
+rm -rf "$SITE"/*
+cp -a "$STAGE"/. "$SITE"/
 ls "$SITE/_app/immutable/entry"
 
 printf 'страница: '
