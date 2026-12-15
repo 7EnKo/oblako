@@ -1840,32 +1840,205 @@ function listKey() {
    цела: её по-прежнему можно прочитать по номеру и в неё можно писать.
    Тогда беседу заводим мы сами: держим её номер, название и время у себя и
    показываем в панели ровно так же, как обычную — ничем не отличимо. */
-const SAVED_KEY = 'oblako-chat-saved-v1';
+/* Память о беседах живёт у нас на машине, а не в браузере: убрали беседу
+   здесь — в другом браузере о ней тоже знают. Браузер держит лишь копию —
+   для мгновенного показа и работы без сети. При входе копия и запись с
+   машины складываются вместе: у каждой беседы по две отметки времени —
+   когда её вписали (at) и когда убрали (off); чья отметка свежее, та и верна.
+   Поэтому браузеры не спорят между собой, а дополняют друг друга. */
+const STORE_KEY = 'oblako-chat-store-v2';
+const STORE_KEEP = 4000;
 
-export function savedChats() {
+function storeEmpty() { return { gone: {}, back: {}, saved: {}, trash: {} }; }
+
+function storeSan(d) {
+  const o = storeEmpty();
+  const g = (d && d.gone) || {};
+  const b = (d && d.back) || {};
+  Object.keys(g).forEach((k) => { const t = Number(g[k] || 0); if (k && t) o.gone[String(k)] = t; });
+  Object.keys(b).forEach((k) => { const t = Number(b[k] || 0); if (k && t) o.back[String(k)] = t; });
+  ['saved', 'trash'].forEach((sec) => {
+    const src = (d && d[sec]) || {};
+    Object.keys(src).forEach((k) => {
+      if (!k) return;
+      const v = src[k] || {};
+      o[sec][String(k)] = {
+        title: String(v.title || 'Беседа').slice(0, 200),
+        at: Number(v.at || 0),
+        off: Number(v.off || 0)
+      };
+    });
+  });
+  return o;
+}
+
+/* Складываем две записи: по каждой беседе и каждому полю берём более
+   свежую отметку. */
+function storeMerge(a, b) {
+  const out = storeEmpty();
+  [a, b].forEach((src) => {
+    src = src || {};
+    ['gone', 'back'].forEach((sec) => {
+      Object.keys(src[sec] || {}).forEach((k) => {
+        const t = Number((src[sec] || {})[k] || 0);
+        if (k && t > Number(out[sec][k] || 0)) out[sec][k] = t;
+      });
+    });
+    ['saved', 'trash'].forEach((sec) => {
+      Object.keys(src[sec] || {}).forEach((k) => {
+        const v = (src[sec] || {})[k] || {};
+        const cur = out[sec][k] || { title: 'Беседа', at: 0, off: 0 };
+        const at = Number(v.at || 0);
+        const fresh = at >= Number(cur.at || 0);
+        out[sec][k] = {
+          title: String((fresh ? (v.title || cur.title) : cur.title) || 'Беседа').slice(0, 200),
+          at: Math.max(at, Number(cur.at || 0)),
+          off: Math.max(Number(v.off || 0), Number(cur.off || 0))
+        };
+      });
+    });
+  });
+  return storeTrim(out);
+}
+
+/* Запись не должна расти бесконечно: держим самые свежие беседы, а старые
+   памятки об удалении забываем — они уже ни к чему. */
+function storeTrim(st) {
+  const now = Date.now();
+  const half = 180 * 24 * 3600 * 1000;
+  ['gone', 'back'].forEach((sec) => {
+    const d = st[sec] || {};
+    Object.keys(d).forEach((k) => { if (now - Number(d[k] || 0) > half) delete d[k]; });
+    const ids = Object.keys(d);
+    if (ids.length > 2000) {
+      ids.sort((x, y) => Number(d[y] || 0) - Number(d[x] || 0)).slice(2000).forEach((k) => { delete d[k]; });
+    }
+  });
+  ['saved', 'trash'].forEach((sec) => {
+    const d = st[sec] || {};
+    const ids = Object.keys(d);
+    if (ids.length > STORE_KEEP) {
+      ids.sort((x, y) => Number((d[y] || {}).at || 0) - Number((d[x] || {}).at || 0))
+        .slice(STORE_KEEP).forEach((k) => { delete d[k]; });
+    }
+  });
+  return st;
+}
+
+/* Переносим то, что уже накопили прежние сборки в этом браузере: корзину,
+   памятки об удалении и свой список бесед. Делается один раз. */
+function storeFromOld() {
+  const st = storeEmpty();
   try {
-    const raw = localStorage.getItem(SAVED_KEY);
-    const d = raw ? JSON.parse(raw) : null;
-    return (Array.isArray(d) ? d : []).filter((r) => r && r.chatId);
-  } catch (e) { return []; }
+    const rawG = localStorage.getItem('oblako-chat-gone-v1');
+    const g = rawG ? JSON.parse(rawG) : null;
+    Object.keys(g || {}).forEach((k) => { if (k) st.gone[k] = Number(g[k] || Date.now()); });
+  } catch (e) { /* старое — дело необязательное */ }
+  ['oblako-chat-saved-v1', 'oblako-chat-trash-v1'].forEach((key, i) => {
+    const sec = i ? 'trash' : 'saved';
+    try {
+      const raw = localStorage.getItem(key);
+      const list = raw ? JSON.parse(raw) : null;
+      (Array.isArray(list) ? list : []).forEach((r) => {
+        if (r && r.chatId) {
+          st[sec][String(r.chatId)] = { title: String(r.title || 'Беседа').slice(0, 200),
+                                        at: Number(r.at || Date.now()), off: 0 };
+        }
+      });
+    } catch (e) { /* необязательно */ }
+  });
+  return st;
+}
+
+function storeLoad() {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (raw) return storeSan(JSON.parse(raw));
+  } catch (e) { /* копия — дело необязательное */ }
+  const st = storeFromOld();
+  storeSave(st);
+  return st;
+}
+
+function storeSave(st) {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(st)); } catch (e) { /* необязательно */ }
+}
+
+/* Какой аккаунт выбран в этом браузере. Номер передаём в адресе явно: на
+   веб-сервере печеньки хранилища подменяются своими и до службы номер
+   аккаунта из них не доходит. Если выбор не сделан — не передаём ничего,
+   и служба берёт аккаунт по умолчанию. */
+function accPick() {
+  try {
+    const m = document.cookie.match(/(?:^|;\s*)tb_acc=([^;]*)/);
+    return m ? decodeURIComponent(m[1]).trim() : '';
+  } catch (e) { return ''; }
+}
+
+function chatsUrl() {
+  const a = accPick();
+  return '/tbview/chats' + (a ? '?acc=' + encodeURIComponent(a) : '');
+}
+
+/* Рассказываем машине про изменения, а в ответ принимаем то, что накопили
+   другие браузеры. Сети нет — запись останется у нас и уйдёт при следующем входе. */
+function storePush(st) {
+  try {
+    fetch(chatsUrl(), {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ acc: accPick(), store: st })
+    }).then((r) => (r && r.ok ? r.json() : null)).then((d) => {
+      if (d && d.ok && d.store) storeSave(storeMerge(storeLoad(), storeSan(d.store)));
+    }).catch(() => { /* ничего */ });
+  } catch (e) { /* ничего */ }
+}
+
+/* Читаем запись с машины и складываем её со своей копией. */
+export async function storePull() {
+  const mine = storeLoad();
+  let far = null;
+  try {
+    const r = await fetch(chatsUrl(), { credentials: 'same-origin', cache: 'no-store' });
+    const d = r && r.ok ? await r.json() : null;
+    if (d && d.ok && d.store) far = storeSan(d.store);
+  } catch (e) { /* машина недоступна — работаем на своей копии */ }
+  if (!far) return mine;
+  const all = storeMerge(mine, far);
+  storeSave(all);
+  if (JSON.stringify(all) !== JSON.stringify(far)) storePush(all);
+  return all;
+}
+
+/* Беседа, записанную которую мы держим сами: её нет в списке службы, но
+   переписка по номеру цела — показываем её наравне с прочими. */
+export function savedChats() {
+  const st = storeLoad().saved;
+  return Object.keys(st)
+    .filter((k) => Number(st[k].at || 0) > Number(st[k].off || 0))
+    .map((k) => ({ chatId: k, title: st[k].title, at: Number(st[k].at || 0) }))
+    .sort((a, b) => b.at - a.at);
 }
 
 export function saveChatRecord(chatId, title, at) {
   const k = String(chatId || '');
   if (!k) return;
-  try {
-    const list = savedChats().filter((r) => r.chatId !== k);
-    list.unshift({ chatId: k, title: String(title || 'Беседа'), at: Number(at || Date.now()) });
-    localStorage.setItem(SAVED_KEY, JSON.stringify(list.slice(0, 200)));
-  } catch (e) { /* список — дело необязательное */ }
+  const st = storeLoad();
+  const prev = st.saved[k] || { at: 0, off: 0 };
+  const off = Number(prev.off || 0);
+  st.saved[k] = { title: String(title || prev.title || 'Беседа').slice(0, 200),
+                  at: Math.max(Number(at || Date.now()), off + 1), off: off };
+  storeSave(st); storePush(st);
 }
 
 export function dropSavedChat(chatId) {
   const k = String(chatId || '');
   if (!k) return;
-  try {
-    localStorage.setItem(SAVED_KEY, JSON.stringify(savedChats().filter((r) => r.chatId !== k)));
-  } catch (e) { /* необязательно */ }
+  const st = storeLoad();
+  const prev = st.saved[k];
+  if (!prev) return;
+  prev.off = Date.now();
+  storeSave(st); storePush(st);
 }
 
 /* Что о беседе знает служба, если спросить её по номеру. Нужно, чтобы
@@ -1902,25 +2075,15 @@ export async function savedChatInfo(chatId) {
    беседа возвращалась на экран при каждом обновлении страницы. Держим
    короткий список тех, кого мы сами убрали, и не пускаем их ни из копии,
    ни из ответа службы — пока она не перестанет называть их вовсе. */
-const GONE_KEY = 'oblako-chat-gone-v1';
-const GONE_TTL = 30 * 24 * 3600 * 1000;
-
 function goneLoad() {
+  const st = storeLoad();
   const out = {};
-  try {
-    const raw = localStorage.getItem(GONE_KEY);
-    const d = raw ? JSON.parse(raw) : null;
-    const now = Date.now();
-    Object.keys(d || {}).forEach((k) => {
-      const t = Number((d || {})[k] || 0);
-      if (k && now - t < GONE_TTL) out[k] = t;
-    });
-  } catch (e) { /* память — дело необязательное */ }
+  const g = st.gone || {};
+  const b = st.back || {};
+  Object.keys(g).forEach((k) => {
+    if (Number(g[k] || 0) > Number(b[k] || 0)) out[k] = Number(g[k] || 0);
+  });
   return out;
-}
-
-function goneSave(d) {
-  try { localStorage.setItem(GONE_KEY, JSON.stringify(d || {})); } catch (e) { /* необязательно */ }
 }
 
 function goneHas(id) {
@@ -1938,9 +2101,9 @@ function goneDrop(list) {
 export function forgetChat(id) {
   const k = String(id || '');
   if (!k) return;
-  const d = goneLoad();
-  d[k] = Date.now();
-  goneSave(d);
+  const st = storeLoad();
+  st.gone[k] = Date.now();
+  storeSave(st); storePush(st);
 }
 
 /* Тот же список — но без бесед, которые мы уже убрали: им не место ни
@@ -1953,43 +2116,53 @@ export function withoutDeletedChats(list) {
 export function unforgetChat(id) {
   const k = String(id || '');
   if (!k) return;
-  const d = goneLoad();
-  if (d[k]) { delete d[k]; goneSave(d); }
+  const st = storeLoad();
+  st.back[k] = Date.now();
+  storeSave(st); storePush(st);
 }
 
 /* ---------- корзина удалённых бесед ----------
-   Беседу убрали из панели — её номер и название кладём в корзину. Она
-   живёт в устройстве без срока: пока беседу не вернут, запись цела.
-   Вернуть беседу — значит снять памятку об удалении и снова показать её
-   в списке, но уже помеченной как восстановленную. */
-const TRASH_KEY = 'oblako-chat-trash-v1';
+   Беседу убрали из панели — её номер и название кладём в корзину. Живёт она
+   у нас на машине и без срока: пока беседу не вернут, запись цела, и в любом
+   браузере корзина одна и та же. Вернуть беседу — значит снять памятку об
+   удалении и снова показать её в списке, уже помеченной как восстановленную. */
 
 export function trashChats() {
-  try {
-    const raw = localStorage.getItem(TRASH_KEY);
-    const d = raw ? JSON.parse(raw) : null;
-    return (Array.isArray(d) ? d : []).filter((r) => r && r.chatId);
-  } catch (e) { return []; }
+  const st = storeLoad().trash;
+  return Object.keys(st)
+    .filter((k) => Number(st[k].at || 0) > Number(st[k].off || 0))
+    .map((k) => ({ chatId: k, title: st[k].title, at: Number(st[k].at || 0) }))
+    .sort((a, b) => b.at - a.at);
 }
 
 export function addToTrash(chatId, title) {
   const k = String(chatId || '');
   if (!k) return;
-  try {
-    const list = trashChats().filter((r) => r.chatId !== k);
-    list.unshift({ chatId: k, title: String(title || 'Беседа'), at: Date.now() });
-    localStorage.setItem(TRASH_KEY, JSON.stringify(list.slice(0, 2000)));
-  } catch (e) { /* корзина — дело необязательное */ }
+  const st = storeLoad();
+  const prev = st.trash[k] || { at: 0, off: 0 };
+  const off = Number(prev.off || 0);
+  st.trash[k] = { title: String(title || prev.title || 'Беседа').slice(0, 200),
+                  at: Math.max(Date.now(), off + 1), off: off };
+  storeSave(st); storePush(st);
 }
 
 export function dropFromTrash(chatId) {
   const k = String(chatId || '');
   if (!k) return;
-  try { localStorage.setItem(TRASH_KEY, JSON.stringify(trashChats().filter((r) => r.chatId !== k))); } catch (e) { /* необязательно */ }
+  const st = storeLoad();
+  const prev = st.trash[k];
+  if (!prev) return;
+  prev.off = Date.now();
+  storeSave(st); storePush(st);
 }
 
 export function clearTrash() {
-  try { localStorage.setItem(TRASH_KEY, '[]'); } catch (e) { /* необязательно */ }
+  const st = storeLoad();
+  const now = Date.now();
+  Object.keys(st.trash).forEach((k) => {
+    st.trash[k].off = Math.max(Number(st.trash[k].off || 0), now);
+  });
+  storeSave(st); storePush(st);
 }
 
 /* Вернуть беседу из корзины: снимаем памятку об удалении и заводим запись
@@ -1997,9 +2170,15 @@ export function clearTrash() {
 export function restoreChat(chatId, title) {
   const k = String(chatId || '');
   if (!k) return;
-  unforgetChat(k);
-  dropFromTrash(k);
-  saveChatRecord(k, title || 'Беседа', Date.now());
+  const now = Date.now();
+  const st = storeLoad();
+  st.back[k] = now;
+  if (st.trash[k]) st.trash[k].off = now;
+  const prev = st.saved[k] || {};
+  const off = Number(prev.off || 0);
+  st.saved[k] = { title: String(title || prev.title || 'Беседа').slice(0, 200),
+                  at: Math.max(now, off + 1), off: off };
+  storeSave(st); storePush(st);
 }
 
 export async function readChatList() {

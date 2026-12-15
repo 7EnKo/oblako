@@ -38,6 +38,7 @@ AI_BUSY_LOCK = threading.Lock()
 # Переживает перезапуск службы и закрытую вкладку: страница лишь спрашивает
 # «что нового», а ответ ведёт наш сервер.
 JOBS_FILE = '/var/lib/tb-preview/jobs.json'
+CHATS_FILE = '/var/lib/tb-preview/chats.json'   # память о беседах: удалённые, восстановленные, корзина
 JOBS_LOCK = threading.Lock()
 JOBS_RUNNING = set()          # какие задания сейчас ведёт работник
 JOB_IO = {}                   # key -> {'tail': неполная строка, 'want': размер чтения}
@@ -1349,6 +1350,142 @@ def _jobs_save(d):
         pass
 
 
+# ---------- память о беседах ----------
+# Убранные и возвращённые беседы, а также корзина должны быть видны в любом
+# браузере. Поэтому они лежат у нас на машине, а браузер держит лишь копию
+# для быстрого показа. У каждой беседы две отметки времени: когда её вписали
+# (at) и когда убрали (off). Чья отметка свежее — та и верна, поэтому браузеры
+# не спорят между собой, а дополняют друг друга.
+
+
+def _chats_load():
+    try:
+        with open(CHATS_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _chats_save(d):
+    try:
+        os.makedirs(os.path.dirname(CHATS_FILE), exist_ok=True)
+        tmp = CHATS_FILE + '.part'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(d, f, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp, CHATS_FILE)
+        os.chmod(CHATS_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _chats_default_acc():
+    """Аккаунт по умолчанию: тот же, что берут прочие запросы, если страница
+    своего ещё не выбрала. Иначе одна и та же беседа попала бы в разные наборы
+    у двух браузеров и не нашлась бы из одного в другом."""
+    try:
+        with open('/etc/nginx/tb-accounts.json', encoding='utf-8') as fh:
+            d = json.load(fh)
+        return str((d or {}).get('active') or '')
+    except Exception:
+        return ''
+
+
+def _chats_acc(srv, d=None):
+    """Чей это набор. Номер берём из самого запроса: веб-сервер подменяет
+    печеньки хранилища своими и до службы номер аккаунта из них не доходит.
+    Порядок: явный номер в адресе или теле, затем служебный заголовок, затем
+    печенька, а если ничего нет — аккаунт по умолчанию."""
+    pick = ''
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(srv.path).query)
+        pick = (q.get('acc') or [''])[0]
+    except Exception:
+        pick = ''
+    if not pick and isinstance(d, dict):
+        pick = str(d.get('acc') or '')
+    if not pick:
+        pick = str(srv.headers.get('X-Tb-Account') or '')
+    if not pick:
+        pick = _pick_of(srv.headers.get('Cookie')) or ''
+    if not pick:
+        pick = _chats_default_acc()
+    pick = re.sub(r'[^0-9A-Za-z_.-]', '', pick)[:32]
+    return pick or 'main'
+
+
+def _chats_merge(base, add):
+    """Складываем две записи: по каждому полю берём более свежую отметку.
+    Стало быть, удаление и возврат не спорят, а идут по времени."""
+    out = {'gone': {}, 'back': {}, 'saved': {}, 'trash': {}}
+    for src in (base or {}, add or {}):
+        src = src if isinstance(src, dict) else {}
+        for sec in ('gone', 'back'):
+            for k, v in (src.get(sec) or {}).items():
+                k = str(k)
+                t = float(v or 0)
+                if k and t > float(out[sec].get(k) or 0):
+                    out[sec][k] = t
+        for sec in ('saved', 'trash'):
+            for k, v in (src.get(sec) or {}).items():
+                k = str(k)
+                if not k:
+                    continue
+                v = v if isinstance(v, dict) else {}
+                cur = out[sec].get(k) or {'title': 'Беседа', 'at': 0, 'off': 0}
+                at = float(v.get('at') or 0)
+                title = str(v.get('title') or cur.get('title') or 'Беседа')[:200]
+                if at < float(cur.get('at') or 0):
+                    title = str(cur.get('title') or title)[:200]
+                out[sec][k] = {'title': title,
+                               'at': max(at, float(cur.get('at') or 0)),
+                               'off': max(float(v.get('off') or 0), float(cur.get('off') or 0))}
+    return out
+
+
+def _chats_prune(st):
+    """Памятки об удалении и возврате нужны, пока беседа может всплыть вновь;
+    через полгода они уже ни к чему. Корзина и свой список хранятся иначе —
+    корзина у нас бессрочная, её по времени не чистим."""
+    now = time.time()
+    keep = 180 * 24 * 3600
+    for sec in ('gone', 'back'):
+        d = st.get(sec) or {}
+        for k in list(d.keys()):
+            if now - float(d.get(k) or 0) > keep:
+                d.pop(k, None)
+        keys = sorted(d.keys(), key=lambda k: float(d.get(k) or 0), reverse=True)
+        for k in keys[2000:]:
+            d.pop(k, None)
+    for sec in ('saved', 'trash'):
+        d = st.get(sec) or {}
+        keys = sorted(d.keys(), key=lambda k: float((d.get(k) or {}).get('at') or 0), reverse=True)
+        for k in keys[4000:]:
+            d.pop(k, None)
+    return st
+
+
+def _chats_slim(all_):
+    """Держим заодно небольшое число наборов — на случай многих аккаунтов."""
+    if len(all_) <= 20:
+        return all_
+
+    def when(a):
+        st = all_.get(a) or {}
+        t = 0.0
+        for sec in ('gone', 'back'):
+            for v in (st.get(sec) or {}).values():
+                t = max(t, float(v or 0))
+        for sec in ('saved', 'trash'):
+            for v in (st.get(sec) or {}).values():
+                v = v if isinstance(v, dict) else {}
+                t = max(t, float(v.get('at') or 0), float(v.get('off') or 0))
+        return t
+
+    order = sorted(all_.keys(), key=when, reverse=True)
+    return {a: all_[a] for a in order[:20]}
+
+
 def _job_public(job):
     """Что отдаём странице: накопленный ответ, файлы, состояние и размер."""
     return {'ok': True, 'acc': job.get('acc'), 'chat': job.get('chat'),
@@ -1836,9 +1973,29 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _chats_get(self):
+        """Память о беседах отдаём с нашей машины, а не из браузера: тогда
+        убранные и возвращённые беседы видно в любом браузере."""
+        acc = _chats_acc(self)
+        return self.js({'ok': True, 'acc': acc, 'store': (_chats_load().get(acc) or {})})
+
+    def _chats_post(self, d):
+        """Принимаем запись из браузера, складываем её со своей и отдаём
+        обратно — уже общую. Так ничья работа не теряется."""
+        d = d or {}
+        acc = _chats_acc(self, d)
+        all_ = _chats_load()
+        add = d.get('store') if isinstance(d.get('store'), dict) else {}
+        st = _chats_prune(_chats_merge(all_.get(acc) or {}, add))
+        all_[acc] = st
+        _chats_save(_chats_slim(all_))
+        return self.js({'ok': True, 'acc': acc, 'store': st})
+
     def do_POST(self):
         _log("запрос POST", self.path[:120])
         sp = urllib.parse.urlsplit(self.path)
+        if sp.path.rstrip('/') in ("/chats", "/tbview/chats"):
+            return self._chats_post(_ai_body(self))
         if sp.path in ("/session", "/tbview/session"):
             return _session_save(self)
         if sp.path.rstrip('/') in ("/claim", "/tbaichat/claim"):
@@ -1930,6 +2087,8 @@ class H(BaseHTTPRequestHandler):
             _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self._ai_chat('state', {'chat': (_q.get('chat') or [''])[0],
                                            'who': (_q.get('who') or [''])[0]})
+        if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/chats", "/tbview/chats"):
+            return self._chats_get()
         if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/job/state", "/tbjob/state"):
             _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self._job_state({'chat': (_q.get('chat') or [''])[0]})
