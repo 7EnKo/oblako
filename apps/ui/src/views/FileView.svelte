@@ -80,6 +80,11 @@
      «Попробовать посмотреть», canTry — кнопку показываем. */
   let hard = $state(false);
   let canTry = $state(false);
+  /* Архив, скачанный в браузер по явной просьбе человека: пока его нет,
+     часть записей открыть нечем — их нельзя выдать по частям. */
+  let arcLocal = $state(false);
+  let arcPct = $state(0);
+  let arcGot = $state(0);
   /* Ссылка, для которой сейчас показываем картинку QR: { url, name }. */
   let shot = $state(null);
   /* Картинку собираем прямо здесь: ссылка никуда не уходит. */
@@ -277,7 +282,9 @@
     }
     const text = r.text || '';
     if (!text) {
-      entryNote = 'Запись не прочиталась — её можно скачать кнопкой напротив.';
+      entryNote = arcLocal
+        ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
+        : 'Сначала скачайте архив в браузер — тогда эта запись откроется.';
       return;
     }
     entryNote = '';
@@ -324,7 +331,12 @@
         }
       }
       const u8 = zip && zip.readEntry ? await zip.readEntry(nm) : null;
-      if (!u8) { entryNote = 'Запись в архиве не нашлась.'; return; }
+      if (!u8) {
+        entryNote = arcLocal
+          ? 'Запись в архиве не нашлась.'
+          : 'Сначала скачайте архив в браузер — тогда эту запись можно будет скачать.';
+        return;
+      }
       const href = URL.createObjectURL(new Blob([u8], { type: 'application/octet-stream' }));
       const a = document.createElement('a');
       a.href = href;
@@ -339,6 +351,50 @@
      «битой» картинки. */
   function thumbFail() {
     if (small) { link = ''; small = false; note = 'Уменьшенной копии нет — готовим сам файл…'; }
+  }
+
+  /* Скачать архив в браузер — по явной просьбе человека и с показом хода,
+     как при загрузке файла в облако. Пока архив не скачан, записи, которые
+     нельзя выдать по частям, открыть нечем. */
+  async function grabArchive() {
+    if (busy) return;
+    if (arcLocal) { note = 'Архив уже скачан в браузер.'; return; }
+    busy = true; note = 'Скачиваем архив в браузер…'; arcPct = 0; arcGot = 0;
+    try {
+      const l = await linkOf();
+      if (!l) { note = 'Служба не дала адрес архива — скачать в браузер не выйдет.'; busy = false; return; }
+      const r = await fetch(l, { credentials: 'same-origin' });
+      if (!r.ok || !r.body) { note = 'Архив не отдался — попробуйте ещё раз.'; busy = false; return; }
+      const total = Number(r.headers.get('Content-Length')) || Number(size) || 0;
+      const rd = r.body.getReader();
+      const parts = [];
+      let got = 0;
+      while (true) {
+        const chunk = await rd.read();
+        if (chunk.done) break;
+        parts.push(chunk.value);
+        got += chunk.value.byteLength;
+        arcGot = got;
+        arcPct = total ? Math.min(99, Math.round((got / total) * 100)) : 0;
+        note = 'Скачиваем архив в браузер: ' + (arcPct ? arcPct + '% · ' : '')
+          + humanSize(got) + (total ? ' из ' + humanSize(total) : '');
+      }
+      const all = new Uint8Array(got);
+      let at = 0;
+      for (const p of parts) { all.set(p, at); at += p.byteLength; }
+      buf = all;
+      const z = await readArchive(all);
+      if (z && z.entries.length) {
+        zip = z; entries = z.entries; unpacked = z.unpacked; part = z.partial;
+        zstack = []; zDepth = 0; zipPath = ''; text = ''; html = '';
+        arcLocal = true; arcPct = 100; note = '';
+      } else {
+        note = 'Архив скачался, но разобрать его не удалось — скачать можно кнопкой вверху.';
+      }
+    } catch (e) {
+      note = 'Архив скачать не удалось: ' + String((e && e.message) || e);
+    }
+    busy = false;
   }
 
   function tryHardView() { hard = true; load(); }
@@ -414,6 +470,13 @@
       if (mode === 'archive') {
         const srv = await serverArc();
         if (srv) { showServerArc(srv); return; }
+      }
+      /* Архив целиком в браузер сами не тянем: это делает человек кнопкой в
+         шапке просмотра, и только после этого записи читаются здесь же. */
+      if (mode === 'archive' && !arcLocal) {
+        note = 'Сначала скачайте архив в браузер — кнопка «Скачать архив в браузер» вверху просмотра.';
+        busy = false;
+        return;
       }
       if (size && size > (mode === 'archive' ? TOO_BIG_ARCHIVE : TOO_BIG)) {
         note = mode === 'archive'
@@ -657,6 +720,15 @@
     <span class="pv-name" title={name}>{name}</span>
     {#if mode === 'code' && lang}<span class="pv-pages" title="Язык файла">{lang}</span>{/if}
     {#if size}<span class="pv-pages">{humanSize(size)}</span>{/if}
+    {#if mode === 'archive' || entries.length}
+      <button class="chip small" title={arcLocal
+        ? 'Архив скачан в браузер: записи читаются здесь же'
+        : 'Скачать весь архив в браузер: без этого часть записей не открыть'}
+              onclick={stopPropagation(grabArchive)}>
+        {#if busy && arcGot}Скачиваем: {arcPct ? arcPct + '% · ' : ''}{humanSize(arcGot)}
+        {:else if arcLocal}Архив скачан в браузер{:else}Скачать архив в браузер{/if}
+      </button>
+    {/if}
     {#if pageOn && pagesN > 1}<span class="pv-count">{page + 1} / {pagesN}</span>{/if}
     <span class="pv-tools">
       <button class="chip small" title="Поделиться файлом — ссылка открывается без пароля сайта"

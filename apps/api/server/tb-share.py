@@ -637,9 +637,9 @@ class H(BaseHTTPRequestHandler):
                 'text-decoration:none;color:#e8eaf0;background:#2b3140;border:1px solid #39404f}'
                 '.btn.primary{background:#3b6ef6;border-color:#3b6ef6;color:#fff;font-weight:600}'
                 '</style></head><body><div class="wrap">'
-                '<h2>Эту запись из архива достать не удалось</h2>'
-                '<p class="p">Запись «%s» из архива «%s» сейчас не отдаётся. '
-                'Сам архив можно скачать целиком — кнопка ниже.</p>'
+                '<h2>Эту запись можно достать только вместе со всем архивом</h2>'
+                '<p class="p">Запись «%s» из архива «%s» по одной не отдаётся. '
+                'Скачайте архив целиком — кнопка ниже.</p>'
                 '<a class="btn primary" href="/f/%s">Скачать архив целиком</a>'
                 '<a class="btn" href="/p/%s.html">Вернуться к списку записей</a>'
                 '</div></body></html>' % (en, nm, rf, rf))
@@ -788,7 +788,8 @@ class H(BaseHTTPRequestHandler):
             d = _view_json('/piece', p['u'], nm, {'entry': entry})
             text = (d or {}).get('text') or ''
             if not text:
-                note = 'Эту запись не покажем — её можно скачать.'
+                note = ('Эту запись можно достать только вместе со всем архивом — '
+                        'скачайте архив целиком кнопкой вверху.')
 
         # ----- что показать -----
         body = ''

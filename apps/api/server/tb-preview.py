@@ -2336,7 +2336,12 @@ class H(BaseHTTPRequestHandler):
                 _t2 = text_of(_raw)
                 return self.js({'kind': 'text', 'text': _t2} if _t2 else {'kind': 'other'})
             except Exception as e:
-                _log('запись по частям не вышла, беру архив целиком:', type(e).__name__, str(e)[:50])
+                _log('запись не читается по частям:', type(e).__name__, str(e)[:50])
+        if sp.path.rstrip('/') == '/piece' and q.get('entry', [''])[0]:
+            # Запись по частям достать не удалось. Архив целиком сами НЕ качаем:
+            # это делает человек и только после своего согласия — говорим прямо.
+            _log('запись не читается по частям, жду согласия:', name[:40])
+            return self.js({'kind': 'need-archive'})
         if sp.path.rstrip('/') == '/thumb':
             return self.send_thumb(u, _cookie)
         if sp.path.rstrip('/') == '/more':
@@ -2396,7 +2401,13 @@ class H(BaseHTTPRequestHandler):
                 _log('запись архива по частям:', _pname[:40], 'байт', len(_preset))
             except Exception as e:
                 _preset = None
-                _log('запись архива не вышла, беру файл целиком:', type(e).__name__, str(e)[:50])
+                _log('запись архива не читается по частям:', type(e).__name__, str(e)[:50])
+        if _preset is None and sp.path.rstrip('/') == '/file' and q.get('entry', [''])[0]:
+            # Одну запись по частям достать не вышло. Архив целиком сами НЕ
+            # качаем: это делает человек и только после своего согласия.
+            _log('запись не читается по частям, жду согласия:', name[:40])
+            return self.js({'need': 'archive',
+                            'error': 'запись достаётся только вместе со всем архивом'}, 409)
         if _preset is not None:
             data = b''
         else:
