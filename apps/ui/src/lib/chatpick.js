@@ -20,17 +20,31 @@ import { base } from '$app/paths';
 
 /* on — сейчас идёт выбор для беседы; items — что набрали;
    already — что в беседе уже закреплено (только для показа отметок);
+   alreadyItems — те же закреплённые файлы со сведениями о них: имя, размер,
+     уменьшенная копия. Нужны, чтобы отметить их и в тех папках, куда человек
+     не заглядывал заново; без сведений такой файл не попадал в набор и
+     пропадал из вложения при повторном закреплении;
    chatId — в какую именно беседу закрепить; fresh — закрепить в новую. */
-export const chatPick = writable({ on: false, items: [], already: [], chatId: '', fresh: false });
+export const chatPick = writable({ on: false, items: [], already: [], alreadyItems: [], chatId: '', fresh: false });
 
-/* Из беседы уходим в «Мои файлы» и там отмечаем нужное. */
-export function startPickForChat(ids) {
+/* Из беседы уходим в «Мои файлы» и там отмечаем нужное. Принимаем и просто
+   номера, и целые сведения о файлах: по одним номерам нельзя было отметить
+   уже закреплённое в другой папке — файл терялся при повторном закреплении. */
+export function startPickForChat(list) {
   const seen = [];
-  (ids || []).forEach((id) => {
-    if (id === null || id === undefined || id === '') return;
-    if (seen.indexOf(String(id)) === -1) seen.push(String(id));
+  const seenItems = [];
+  (list || []).forEach((x) => {
+    const it = (x && typeof x === 'object') ? x : { fs_id: x };
+    if (!it || it.fs_id === null || it.fs_id === undefined || it.fs_id === '') return;
+    const id = String(it.fs_id);
+    if (seen.indexOf(id) === -1) seen.push(id);
+    const name = String(it.server_filename || it.title || it.filename || '');
+    if (name && !seenItems.some((s) => String(s.fs_id) === id)) {
+      seenItems.push({ fs_id: id, server_filename: name, size: Number(it.size || 0),
+                     isdir: !!it.isdir, thumbs: it.thumbs || null });
+    }
   });
-  chatPick.set({ on: true, items: [], already: seen, chatId: '', fresh: false });
+  chatPick.set({ on: true, items: [], already: seen, alreadyItems: seenItems, chatId: '', fresh: false });
   goto(base + '/files');
 }
 
@@ -44,11 +58,11 @@ export function takePickForChat() {
     got = (cur && cur.items) || [];
     cid = String((cur && cur.chatId) || '');
     fresh = !!(cur && cur.fresh);
-    return { on: false, items: [], already: [], chatId: '', fresh: false };
+    return { on: false, items: [], already: [], alreadyItems: [], chatId: '', fresh: false };
   });
   return { items: got, chatId: cid, fresh: fresh };
 }
 
 export function cancelPickForChat() {
-  chatPick.set({ on: false, items: [], already: [], chatId: '', fresh: false });
+  chatPick.set({ on: false, items: [], already: [], alreadyItems: [], chatId: '', fresh: false });
 }

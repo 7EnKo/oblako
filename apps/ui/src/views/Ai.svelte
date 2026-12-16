@@ -4448,7 +4448,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      раздел отметит заранее и скажет об этом. Запоминаем весь прежний
      набор: вернувшись, сверяем его с нынешними отметками целиком. */
   let pickBefore = null;
-  async function openPick() { pickBefore = (attach || []).slice(); startPickForChat((attach || []).map((a) => a.doc_id)); }
+  async function openPick() {
+    pickBefore = (attach || []).slice();
+    /* Отдаём не только номера, но и сведения о файлах: разделу «Мои файлы»
+       нужны имена, чтобы отметить уже закреплённое и в тех папках, куда
+       человек сейчас не смотрит. */
+    startPickForChat((attach || []).map((a) => ({
+      fs_id: String(a.doc_id || a.fs_id || ''),
+      server_filename: String(a.title || a.filename || ''),
+      size: Number(a.size || 0),
+      thumbs: a.thumbs || null
+    })));
+  }
   /* Список для прикрепления — как обычный раздел файлов: папки видны и
      открываются, файлы отмечаются. Раньше папки отсеивались, и в корне
      можно было приложить только файлы, а заглянуть внутрь — никак. */

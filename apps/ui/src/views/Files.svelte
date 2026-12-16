@@ -54,7 +54,7 @@
     let add = null;
     items.forEach((i) => {
       const k = String(i.fs_id);
-      if (picked.indexOf(i.fs_id) !== -1 && !pickedInfo[k]) (add = add || {})[k] = tileSnap(i);
+      if (picked.some((x) => String(x) === k) && !pickedInfo[k]) (add = add || {})[k] = tileSnap(i);
     });
     if (add) pickedInfo = Object.assign({}, pickedInfo, add);
   }
@@ -132,22 +132,44 @@
   function markAttached(list) {
     const already = ($chatPick && $chatPick.already) || [];
     if (!already.length || !list || !list.length) return;
+    let addInfo = null;
+    let addPicked = null;
     list.forEach((it) => {
       if (!it || it.isdir) return;
       const k = String(it.fs_id);
       if (already.indexOf(k) === -1 || autoPicked.has(k)) return;
       autoPicked.add(k);
-      if (picked.indexOf(it.fs_id) === -1) picked = picked.concat([it.fs_id]);
+      if (!picked.some((x) => String(x) === k)) addPicked = (addPicked || picked.slice()).concat([it.fs_id]);
+      if (!pickedInfo[k]) (addInfo = addInfo || {})[k] = tileSnap(it);
     });
+    if (addPicked) picked = addPicked;
+    if (addInfo) pickedInfo = Object.assign({}, pickedInfo, addInfo);
   }
 
-  /* Начало выбора для беседы: набор собираем заново, а прежние отметки из
-     папок не тянем — что в беседе уже закреплено, видно по заранее
-     поставленным галочкам. */
+  /* Начало выбора для беседы: набор собираем заново. Уже закреплённые файлы
+     сразу отмечаем — и те, что лежат в других папках тоже: их сведения
+     приходят вместе с пометкой. Иначе такой файл не попадал в набор, и при
+     повторном закреплении он пропадал из вложения. */
   let pickWasOn = false;
   chatPick.subscribe((p) => {
     const now = !!(p && p.on);
-    if (now && !pickWasOn) { picked = []; pickedInfo = {}; autoPicked = new Set(); }
+    if (now && !pickWasOn) {
+      picked = [];
+      pickedInfo = {};
+      autoPicked = new Set();
+      const ai = (p && p.alreadyItems) || [];
+      let ids = null;
+      let info = null;
+      ai.forEach((it) => {
+        if (!it || it.isdir || it.fs_id === null || it.fs_id === undefined || it.fs_id === '' || !it.server_filename) return;
+        const k = String(it.fs_id);
+        ids = (ids || []).concat([it.fs_id]);
+        (info = info || {})[k] = tileSnap(it);
+        autoPicked.add(k);
+      });
+      if (ids) picked = ids;
+      if (info) pickedInfo = info;
+    }
     pickWasOn = now;
   });
 
@@ -164,15 +186,18 @@
     return l.sort((a, b) => (!!a.isdir === !!b.isdir ? cmp(a, b) : (a.isdir ? -1 : 1)));
   }
 
+  /* Номера файлов приходят и числами, и строками (из пометки о беседе —
+     строками). Сравниваем их всегда через строку, иначе отметка «не
+     находится» и снятие отметки ставило её заново. */
   function toggle(item) {
-    const i = picked.indexOf(item.fs_id);
-    if (i === -1) { picked = picked.concat(item.fs_id); pickedInfo = Object.assign({}, pickedInfo, { [String(item.fs_id)]: tileSnap(item) }); }
-    else { picked = picked.filter((x) => x !== item.fs_id); pickForget([item.fs_id]); }
+    const k = String(item.fs_id);
+    if (!picked.some((x) => String(x) === k)) { picked = picked.concat(item.fs_id); pickedInfo = Object.assign({}, pickedInfo, { [k]: tileSnap(item) }); }
+    else { picked = picked.filter((x) => String(x) !== k); pickForget([k]); }
   }
-  const isPicked = (item) => picked.indexOf(item.fs_id) !== -1;
+  const isPicked = (item) => picked.some((x) => String(x) === String(item.fs_id));
   function toggleAll() {
-    if (allPicked) picked = picked.filter((id) => shownIds.indexOf(id) === -1);
-    else picked = picked.concat(shownIds.filter((id) => picked.indexOf(id) === -1));
+    if (allPicked) picked = picked.filter((id) => !shownIds.some((x) => String(x) === String(id)));
+    else { const have = new Set(picked.map((x) => String(x))); picked = picked.concat(shownIds.filter((id) => !have.has(String(id)))); }
   }
   /* ---------- выделение рамкой ----------
      Тянем по пустому месту — рамка тянется за курсором, а объекты под ней
@@ -942,13 +967,13 @@
      только когда меняется то, что видно прямо в разметке: обращение к самому
      набору из разметки видно сборщику, а вызов помощника — нет, поэтому
      подсветка без этой переменной не обновлялась до перерисовки списка. */
-  let pickedSet = $derived(new Set(picked));
+  let pickedSet = $derived(new Set(picked.map((x) => String(x))));
   /* Пока отметок нет, у каждого объекта видны кнопки действий. Как только
      отметка появилась, кнопки у объектов убираем: работа идёт сразу с набором,
      а для отметки на каждом объекте остаётся обычный флажок. */
   let selection = $derived(picked.length > 0);
   let shownIds = $derived(shown.map((i) => i.fs_id));
-  let allPicked = $derived(shownIds.length > 0 && shownIds.every((id) => picked.indexOf(id) !== -1));
+  let allPicked = $derived(shownIds.length > 0 && shownIds.every((id) => picked.some((x) => String(x) === String(id))));
 </script>
 
 <div class="files-view" class:sel={selection} bind:this={viewEl} tabindex="-1"
@@ -1141,10 +1166,10 @@
       {#each shown as item (item.fs_id)}
         {@const pi = prep[item.fs_id] || null}
         {@const k = pi || kindOf(item)}
-        <div class={'tile' + (pickedSet.has(item.fs_id) ? ' on picked' : '')} data-id={item.fs_id}>
+        <div class={'tile' + (pickedSet.has(String(item.fs_id)) ? ' on picked' : '')} data-id={item.fs_id}>
           <div class="t-top">
-            <label class="tick" title={pickedSet.has(item.fs_id) ? 'Отметка стоит — снять' : 'Отметить для общего действия'}>
-              <input type="checkbox" checked={pickedSet.has(item.fs_id)} onchange={() => toggle(item)}
+            <label class="tick" title={pickedSet.has(String(item.fs_id)) ? 'Отметка стоит — снять' : 'Отметить для общего действия'}>
+              <input type="checkbox" checked={pickedSet.has(String(item.fs_id))} onchange={() => toggle(item)}
                      aria-label={'Отметить ' + item.server_filename} />
             </label>
             <button class="thumb" onclick={() => act(item)} title={item.server_filename}>
@@ -1207,8 +1232,8 @@
       {#each shown as item (item.fs_id)}
         {@const pi = prep[item.fs_id] || null}
         {@const k = pi || kindOf(item)}
-        <div class={'row' + (pickedSet.has(item.fs_id) ? ' on picked' : '')} data-id={item.fs_id}>
-          <input type="checkbox" checked={pickedSet.has(item.fs_id)} onchange={() => toggle(item)} aria-label="Выбрать" />
+        <div class={'row' + (pickedSet.has(String(item.fs_id)) ? ' on picked' : '')} data-id={item.fs_id}>
+          <input type="checkbox" checked={pickedSet.has(String(item.fs_id))} onchange={() => toggle(item)} aria-label="Выбрать" />
           <button class="r-name" onclick={() => act(item)} title={item.server_filename}>
             <span class="ico-box {k.cls}">{item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 3).toUpperCase() : 'Ф')}</span>
             <span>{item.server_filename}</span>
