@@ -433,7 +433,7 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 
 /* просмотр вложения во весь экран */
 /* Просмотр вложения — панель справа. Свернуть можно, не теряя последний файл. */
-.pv{position:fixed;top:0;right:0;height:100%;width:min(600px,48vw);z-index:80;display:flex;flex-direction:column;
+.pv{position:fixed;top:0;right:0;height:100%;width:min(600px,48vw);z-index:300;display:flex;flex-direction:column;
     background:var(--panel);border-left:1px solid var(--line);box-shadow:-24px 0 60px rgba(0,0,0,.45);
     transform:translateX(102%);transition:transform .22s ease}
 .pv.open{transform:none}
@@ -451,7 +451,12 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
    картинке или видео занять всю ширину панели, как её ни расширяй. Шрифт при
    этом нигде не подкручивается: дополнительная ширина уходит самому файлу. */
 .pv-body.center{display:grid;place-items:center;max-width:none}
+/* «Заполнение по ширине»: снимок растёт вместе с панелью и остаётся той же
+   ширины, что и панель, а прокручивается по высоте. Края при этом важнее
+   отступов: панель отдаёт снимку всю ширину. */
+.pv-body.fill{padding:8px}
 .pv-media{max-width:100%;max-height:calc(100vh - 130px);border-radius:12px;border:1px solid var(--line)}
+.pv-media.pv-fill{width:100%;max-width:none;max-height:none;height:auto;border-radius:10px}
 .pv-doc{width:100%;height:calc(100vh - 150px);border:1px solid var(--line);border-radius:12px;background:#fff}
 .pv-audio{width:min(560px,100%)}
 .pv-note{font-size:13px;color:var(--text-2);max-width:460px;line-height:1.6}
@@ -459,12 +464,15 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 @keyframes pvspin{to{transform:rotate(360deg)}}
 .pv-nav{position:absolute;top:50%;transform:translateY(-50%);width:40px;height:56px;border-radius:10px;
         border:1px solid var(--line);background:rgba(16,20,27,.85);color:var(--text);font-size:24px;
-        line-height:1;cursor:pointer}
+        line-height:1;cursor:pointer;z-index:5;transition:opacity .18s ease}
 .pv-nav:hover{border-color:var(--line-2);background:var(--panel-2)}
 .pv-nav.left{left:14px}
 .pv-nav.right{right:14px}
+/* Стрелки лежат прямо на снимке: щёлкнули по снимку — они ушли, щёлкнули ещё
+   раз — вернулись. Значит, снимку они не мешают и места у него не отнимают. */
+.pv-nav.off{opacity:0;pointer-events:none}
 /* Свёрнутая панель просмотра: вернуть её можно этой кнопкой. */
-.pv-again{position:fixed;right:16px;bottom:20px;z-index:82;box-shadow:0 8px 22px rgba(0,0,0,.4)}
+.pv-again{position:fixed;right:16px;bottom:20px;z-index:302;box-shadow:0 8px 22px rgba(0,0,0,.4)}
 
 /* Значки действий: появляются при наведении на файл. */
 .file-row .file-acts{opacity:0;transition:opacity .15s ease}
@@ -953,6 +961,15 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .dlg-h{font-size:12px;color:var(--muted);margin-top:8px}
 .dlg-e{margin-top:10px;font-size:12.5px;color:#ffd9d7;background:rgba(224,100,95,.12);border:1px solid rgba(224,100,95,.35);border-radius:8px;padding:8px 10px}
 .dlg-b{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+/* Выбор беседы, в которую закрепить отмеченные файлы. */
+.dlg-list{max-height:44vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel);margin-top:8px}
+.dlg-item{display:block;width:100%;text-align:left;padding:10px 12px;font-size:13.5px;color:var(--text-2);
+          background:none;border:none;border-bottom:1px solid var(--line);cursor:pointer}
+.dlg-item:last-child{border-bottom:none}
+.dlg-item:hover{background:var(--panel-2);color:var(--text)}
+.dlg-item.on{background:var(--accent-soft);color:var(--text)}
+.dlg-item .di-t{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dlg-item .di-s{display:block;font-size:11.5px;color:var(--muted);margin-top:2px}
 .pk-top{display:flex;align-items:center;gap:10px;margin-bottom:8px}
 .pk-dir{font-size:13px;color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pk-list{max-height:46vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel)}

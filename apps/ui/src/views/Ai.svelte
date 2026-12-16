@@ -111,6 +111,50 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let bottomPin = 0;
   let bottomPinAt = 0;
   let input = $state('');
+  /* Черновик сообщения у каждой беседы свой: набранное сохраняется и при
+     переключении беседы, и после перезагрузки страницы, а отправка его стирает.
+     Ключ — номер беседы; у ещё не заведённой беседы ключ «new». */
+  const DRAFT_KEY = 'tb.drafts';
+  const DRAFT_LAST = 'tb.drafts.last';
+  let drafts = $state({});
+  try {
+    const got = JSON.parse(localStorage.getItem(DRAFT_KEY) || '{}');
+    if (got && typeof got === 'object') drafts = got;
+  } catch (e) { drafts = {}; }
+  let draftLast = '';
+  try { draftLast = localStorage.getItem(DRAFT_LAST) || ''; } catch (e) { draftLast = ''; }
+  let draftTimer = 0;
+  /* Ключ черновика: у заведённой беседы — её номер, у новой — свой ключ этой
+     беседы. Тогда набранное в двух новых беседах не смешивается, а после
+     перезагрузки подхватывается последний черновик. */
+  function draftKey() {
+    let k = '';
+    if (chatId) k = 'c:' + chatId;
+    else if (curDlg && curDlg.draftKey) k = curDlg.draftKey;
+    else k = draftLast || 'new';
+    draftLast = k;
+    return k;
+  }
+  /* Запись в память страницы делаем не на каждую букву, а с небольшой
+     задержкой: набор текста от неё не тормозит. */
+  function draftWrite() {
+    if (draftTimer) return;
+    draftTimer = setTimeout(() => {
+      draftTimer = 0;
+      try {
+        localStorage.setItem(DRAFT_KEY, JSON.stringify(drafts));
+        localStorage.setItem(DRAFT_LAST, draftLast || '');
+      } catch (e) { /* необязательно */ }
+    }, 500);
+  }
+  function draftKeep() {
+    const k = draftKey();
+    const t = String(input || '');
+    if (t.trim()) drafts = Object.assign({}, drafts, { [k]: t });
+    else if (drafts[k] !== undefined) { const c = Object.assign({}, drafts); delete c[k]; drafts = c; }
+    draftWrite();
+  }
+  function draftTake() { input = String(drafts[draftKey()] || ''); }
   /* Единственный признак «получаем события этого ответа»: горит, пока мы
      принимаем ответ — своим потоком, привязкой после перезагрузки или
      присмотром за беседой. По нему же горит кнопка «Остановить». Закрывает
@@ -498,7 +542,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     /* Набор, отмеченный в разделе «Мои файлы», мог быть собран, пока беседа
        была закрыта; а если она открыта — забираем его сразу по пометке. */
     takePickedForChat();
-    chatPick.subscribe((p) => { if (p && p.items && p.items.length) takePickedForChat(); });
+    chatPick.subscribe((p) => { if (p && p.items && p.items.length) void takePickedForChat(); });
     if (demo) {
       dialogs = [{ id: 'demo', chatId: 'demo-chat', title: 'Пример беседы', at: Date.now(), msgs: [{ role: 'ai', text: GREET, status: 'done' }] }];
       openDialog('demo');
@@ -934,15 +978,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
 
   function startChat() {
     if (demo) return;
+    draftKeep();
     histPrefetch = null;
     histFill = Promise.resolve();
     stickBottom = true;
     resetMine();
-    const d = { id: 'd' + Date.now() + '-' + (++n), chatId: '', title: 'Новый диалог', at: Date.now(), remote: false, msgs: [] };
+    const d = { id: 'd' + Date.now() + '-' + (++n), chatId: '', title: 'Новый диалог', at: Date.now(), remote: false, msgs: [],
+                draftKey: 'n:' + Date.now() + '-' + (++n) };
     dialogs = [d].concat(dialogs);
     currentId = d.id;
     curDlg = d;
     chatId = '';
+    draftTake();
     messages = [aiMsg(GREET)];
     syncCurrent();
     setHash('');
@@ -967,6 +1014,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        не открываем. Идущий ответ видно по одному признаку — «получаем
        события»; по нему же горит кнопка «Остановить». */
     if (id === currentId && busy && messages.length) return;
+    /* Набранное в прежней беседе кладём в её черновик, а из новой берём то,
+       что было набрано в ней раньше. */
+    draftKeep();
     openAt = performance.now();
     closeStream();
     /* Беседу открываем заново (в том числе после перезагрузки страницы):
@@ -996,6 +1046,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     currentId = id;
     curDlg = d;
     chatId = d.chatId || '';
+    draftTake();
     setHash(chatId);
     memNote('открытие');
 
@@ -4345,11 +4396,22 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      что сейчас отмечено — то и прикреплено, а снятая галочка так же
      открепляет файл, как поставленная закрепляет. Закреплённое не через
      отметки (например, своё сообщение с файлом) при этом остаётся. */
-  function takePickedForChat() {
-    const got = takePickForChat();
+  async function takePickedForChat() {
+    const pack = takePickForChat();
+    const got = (pack && pack.items) || [];
+    const want = String((pack && pack.chatId) || '');
+    const fresh = !!(pack && pack.fresh);
     const before = pickBefore || [];
     pickBefore = null;
     if (!before.length && !got.length) return;
+    /* В какую беседу закрепляем — решает сам человек: выбранную им беседу и
+       открываем. Если выбрана новая беседа — заводим её. */
+    if (fresh) { if (messages.length) startChat(); }
+    else if (want && String(chatId || '') !== want) {
+      const known = dialogs.filter((d) => d.chatId && String(d.chatId) === want)[0];
+      if (known) openDialog(known.id);
+      else { const ok = await adoptById(want, true); if (ok) openDialog('k' + want); }
+    }
     const ids = before.filter((a) => a.doc_id).map((a) => String(a.doc_id));
     const kept = ids.length ? attach.filter((a) => !(a.doc_id && ids.indexOf(String(a.doc_id)) >= 0)) : attach;
     attach = kept.concat(got.map(toAtt));
@@ -4804,6 +4866,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const um = userMsg(text, sent);
     const am = aiMsg('', 'loading');
     input = '';
+    draftKeep();
     if (!attsArg) attach = [];
     tick().then(grow);
     livePaintText = null;
@@ -5294,6 +5357,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let pvPageReady = $state(false); // разбивка готова: «как в Word» открывается сразу
   let pvPrepBusy = false;
   const DOCX_PREP_MAX = 6000000;   // крупнее этого — страницы готовим по требованию
+  /* Крупный архив в страницу сами не тянем: перечень записей спрашиваем у
+     службы — она разбирает архив на своей стороне. Своими руками читаем
+     только небольшой файл, иначе страница «вечно читает», ничего не показывая. */
+  const ARCH_SELF_MAX = 24 * 1024 * 1024;
   const DOCX_PREP_NODES = 8000;    // и если в документе очень много элементов
   let pvPageNote = $state('');  // сколько страниц собрано
   let pvPageCount = $state(0);  // страниц в документе Word — по нашей сборке
@@ -5319,6 +5386,14 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let pvWidth = $state(0);
   let pvPanelEl = $state(null);
   let pvGrip = $state(null);
+  /* «Заполнение по ширине»: снимок растёт вместе с панелью — во всю её ширину,
+     а по высоте прокручивается. Стрелки переключения лежат прямо на снимке и
+     видны по умолчанию: щёлкнули по снимку — они ушли, щёлкнули ещё раз — вернулись. */
+  let pvFit = $state(true);
+  let pvNav = $state(true);
+  /* Заполнение по ширине включаем для самих снимков: у прочих видов размер
+     задан их собственными правилами. */
+  let pvFillNow = $derived(!!pv && pv.kind === 'image' && !pvBytes && pvFit);
   /* Ширина панели: правила общие с облаком (см. src/lib/pvpanel.js). */
   const PV_W_MIN = 300;
   pvWidth = pvSavedWidth();
@@ -5433,6 +5508,20 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   }
   function pvWatchOff() { if (pvWatch) { clearInterval(pvWatch); pvWatch = 0; } }
 
+  const shownImg = new Map();
+  function shownKeyOf(f) {
+    const s = f || {};
+    return String(api.docIdOf(s) || s.doc_id || s.filename || s.url || s.preview || '');
+  }
+  /* Адрес снимка, уже показанного в самой беседе: помним его и берём тот же
+     самый для бокового просмотра. Так картинка не скачивается второй раз —
+     она уже загружена и лежит у браузера. */
+  function shownLink(f, url) {
+    const k = shownKeyOf(f);
+    if (k && url) shownImg.set(k, url);
+    return url;
+  }
+
   function openPreview(kind, items, index, ctx) {
     pvWatchOn();
     const src = items || [];
@@ -5449,6 +5538,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pvArc = null;
     pvStack = []; pvDepth = 0; pvPath = '';
     pvPage = 0;
+    /* Стрелки поверх снимка показываем сразу: спрятать их можно щелчком по
+       самому снимку. */
+    pvNav = true;
     pv = null;
     pv = { kind: show, base: kind, items: list, index: i, cur: cur, link: '', busy: true, failed: false, viaHelper: false, stage: 0 };
     pvOpen = true;
@@ -5875,7 +5967,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         } catch (e) { /* ниже отдадим «не прочиталась» */ }
         return null;
       },
-      entryUrl: (nm) => api.blobUrl(raw, fname, true, nm)
+      /* Порядок доводов именно такой: адрес, имя архива, имя записи, признак
+         «это скачивание». Перепутаешь — служба ищет в архиве запись с именем
+         самого архива и отвечает «запись не нашлась». */
+      entryUrl: (nm) => api.blobUrl(raw, fname, nm, true)
     };
   }
 
@@ -5884,11 +5979,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const cur = pv.cur || pv.items[pv.index];
     if (!cur) return;
     const token = pv;
-    const direct = api.directUrl(cur.preview || cur.url || '');
+    const shown = pv.kind === 'image' ? shownImg.get(shownKeyOf(cur)) : '';
+    /* Берём тот же адрес, по которому снимок уже показан в беседе, — тот же
+       порядок полей: сперва сам файл, потом его уменьшенная копия. Лишний раз
+       картинка не скачивается: она уже загружена и лежит у браузера. */
+    const direct = shown || api.directUrl(cur.url || cur.preview || '');
     const name = nameOfFile(cur);
-    /* Картинку показываем сразу тем небольшим снимком, который отдаёт служба, —
-       так же, как это делает сам клиент. Полный файл тянем только если снимка нет. */
-    if (pv.kind === 'image' && direct) { pv = Object.assign({}, pv, { link: direct, busy: false, failed: false, viaHelper: false }); return; }
+    if (pv.kind === 'image' && direct) { pv = Object.assign({}, pv, { link: direct, busy: false, failed: false, viaHelper: false, reused: !!shown }); return; }
     /* Картинки, звук и документы показываем через местного помощника: он
        забирает файл на нашей стороне и отдаёт его с нужным видом — так
        открываются и ваши файлы, и файлы ответа. */
@@ -6059,31 +6156,41 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
          мелочи. Ответ помощника остаётся запасным путём — им пользуемся,
          если файл не удалось взять целиком (так бывает у очень крупных
          выгрузок, которые служба браузеру не отдаёт). */
-      pvNote = 'Читаем архив и собираем перечень записей…';
-      await tick();
+      /* Перечень берём у службы: она разбирает архив на своей стороне и отдаёт
+         только список записей — сам архив в страницу не тянется, поэтому
+         перечень появляется сразу. Так же это сделано и в облаке. */
+      const srv = data.entries || [];
       let mine = null;
-      try {
-        if (isPackageName(fname)) {
+      /* Своими руками архив читаем лишь тогда, когда служба перечня не дала,
+         и только если файл небольшой: иначе страница «вечно читает». */
+      if (!srv.length && isPackageName(fname)) {
+        pvNote = 'Читаем архив и собираем перечень записей…';
+        await tick();
+        try {
           const rr = await fetch(api.blobUrl(raw, fname, '', false), { credentials: 'same-origin' });
           if (rr.ok) {
             const got = await rr.arrayBuffer();
-            if (looksArchive(got)) mine = await readArchive(got);
+            if (pv !== token) return;
+            if (got.byteLength <= ARCH_SELF_MAX && looksArchive(got)) mine = await readArchive(got);
           }
-        }
-      } catch (e) { mine = null; }
+        } catch (e) { mine = null; }
+      }
       if (pv !== token) return;
       if (mine && mine.entries.length) {
         pvEntries = mine.entries; pvUnpack = mine.unpacked; pvPart = mine.partial; pvArc = mine;
         pvNote = mine.whole ? '' : 'Часть архива не дошла — часть записей может не читаться.';
-      } else {
-        pvEntries = data.entries || [];
+      } else if (srv.length) {
+        pvEntries = srv;
         pvUnpack = data.unpacked || 0;
         pvPart = !!data.partial;
         /* Записи пришли от помощника — и открывать их надо тоже через него:
            иначе нажатие на запись в беседе отвечало «не прочиталась», хотя
            в облаке та же запись открывается. */
         pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries) : null;
-        pvNote = pvEntries.length ? '' : 'Архив пуст.';
+        pvNote = '';
+      } else {
+        pvEntries = []; pvUnpack = 0; pvPart = false; pvArc = null;
+        pvNote = 'Перечень этого архива собрать не удалось — его можно скачать или открыть в официальном клиенте.';
       }
     } else if (data.kind === 'need-download') {
       /* По кускам перечень не собрался — архив целиком сами не качаем.
@@ -6119,7 +6226,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           if (r.ok) {
             const got = await r.arrayBuffer();
             if (pv !== token) return;
-            const z = looksArchive(got) ? await readArchive(got) : null;
+            const z = (got.byteLength <= ARCH_SELF_MAX && looksArchive(got)) ? await readArchive(got) : null;
             if (pv !== token) return;
             if (z && z.entries.length) {
               pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial; pvArc = z;
@@ -6347,6 +6454,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   }
   function pvStep(d) {
     if (!pv || pv.items.length < 2) return;
+    /* На новом снимке стрелки снова видны: прятать их — дело человека. */
+    pvNav = true;
     let i = pv.index;
     for (let k = 0; k < pv.items.length; k++) {
       i = (i + d + pv.items.length) % pv.items.length;
@@ -7749,7 +7858,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                               {:else if !(f.url || f.preview)}
                                 <div class="image-thumbnail__img img-wait" title="Изображение загружается"></div>
                               {:else}
-                                <img class="image-thumbnail__img" src={api.directUrl(f.url || f.preview || '')} alt={f.filename || 'Вложение'} loading="lazy" onerror={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
+                                <img class="image-thumbnail__img" src={shownLink(f, api.directUrl(f.url || f.preview || ''))} alt={f.filename || 'Вложение'} loading="lazy" onerror={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
                               {/if}
                               <div class="tool-bar">
                               <span class="tool-bar-btn" role="button" tabindex="0" title="Поделиться" onclick={stopPropagation(() => share(f))} onkeydown={stopPropagation((e) => e.key === 'Enter' && share(f))}>
@@ -8056,6 +8165,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <button class="chip small" title="Показать документ с правками рецензента или уже без них"
                     onclick={toggleRev}>{pvRevOn ? 'Без правок' : 'С правками'}</button>
           {/if}
+          {#if pv && pv.kind === 'image' && pv.link}
+            <button class="chip small" title="Заполнение по ширине: снимок занимает всю ширину панели и прокручивается по высоте"
+                    onclick={() => (pvFit = !pvFit)}>{pvFit ? 'Уместить' : 'По ширине'}</button>
+          {/if}
           <button class="icon-btn" title="Скачать" onclick={pvDownload}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </button>
@@ -8067,7 +8180,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           </button>
         </span>
       </div>
-      <div class="pv-body" class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length })} bind:this={pvBody}
+      <div class="pv-body" class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length }) && !pvFillNow} class:fill={pvFillNow} bind:this={pvBody}
            onscroll={pvScroll} onwheel={pvTouched} ontouchstart={pvTouched} onpointerdown={pvTouched}>
         {#if pv.kind === 'file'}
           {#if pv.busy}
@@ -8160,7 +8273,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         {:else if pv.kind === 'audio'}
           <audio class="pv-audio" src={pv.link} controls autoplay></audio>
         {:else}
-          <img class="pv-media" src={pvPageSrc()} alt={pvName()} onerror={pvMediaError} />
+          <img class="pv-media" class:pv-fill={pvFillNow} src={pvPageSrc()} alt={pvName()} onerror={pvMediaError}
+               onclick={() => (pvNav = !pvNav)} title="Щелчок по снимку убирает и возвращает стрелки" />
         {/if}
       </div>
       {#if pvIsWordDoc() && pvMode === 'docx' && pvPageOn && pvPageReady && pvPageCount > 1}
@@ -8174,8 +8288,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         </div>
       {/if}
       {#if pv.items.length > 1}
-        <button class="pv-nav left" onclick={() => pvStep(-1)} title="Предыдущий (←)">‹</button>
-        <button class="pv-nav right" onclick={() => pvStep(1)} title="Следующий (→)">›</button>
+        <button class="pv-nav left" class:off={!pvNav} onclick={() => pvStep(-1)} title="Предыдущий (←)">‹</button>
+        <button class="pv-nav right" class:off={!pvNav} onclick={() => pvStep(1)} title="Следующий (→)">›</button>
       {/if}
     </aside>
     {/key}

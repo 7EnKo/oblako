@@ -11,10 +11,27 @@ export const PV_W_KEY = 'tb.pv.width';   /* где храним ширину п�
 export const PV_W_MIN = 300;             /* уже этого панель не сделать */
 const PV_W_ROOM = 90;                    /* столько места оставляем странице слева */
 
-/* Предел ширины: панель не должна закрывать всю страницу. */
+/* Сколько места занимает левая панель страницы: список бесед в беседе,
+   список разделов в прочих местах. Панель просмотра не должна заезжать на неё —
+   иначе её левый край (за него тянут, чтобы менять ширину) уходит под неё,
+   и сузить панель обратно становится нечем. */
+function leftRailRight() {
+  if (typeof document === 'undefined') return 0;
+  try {
+    const el = document.querySelector('.msg-side.open, .side.open');
+    if (!el) return 0;
+    const r = el.getBoundingClientRect();
+    return r.width > 40 ? Math.round(r.right) : 0;
+  } catch (e) { return 0; }
+}
+
+/* Предел ширины: панель не должна закрывать всю страницу и не должна
+   накрывать левую панель. */
 export function pvMaxWidth() {
   const vw = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1200;
-  return Math.max(PV_W_MIN + 60, vw - PV_W_ROOM);
+  const rail = leftRailRight();
+  const room = Math.max(PV_W_ROOM, rail + PV_W_ROOM);
+  return Math.max(PV_W_MIN + 60, vw - room);
 }
 
 /* Ширина, которую человек задал раньше (ноль — не задавал). */

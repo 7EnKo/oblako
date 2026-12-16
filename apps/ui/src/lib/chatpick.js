@@ -19,8 +19,9 @@ import { goto } from '$app/navigation';
 import { base } from '$app/paths';
 
 /* on — сейчас идёт выбор для беседы; items — что набрали;
-   already — что в беседе уже закреплено (только для показа отметок). */
-export const chatPick = writable({ on: false, items: [], already: [] });
+   already — что в беседе уже закреплено (только для показа отметок);
+   chatId — в какую именно беседу закрепить; fresh — закрепить в новую. */
+export const chatPick = writable({ on: false, items: [], already: [], chatId: '', fresh: false });
 
 /* Из беседы уходим в «Мои файлы» и там отмечаем нужное. */
 export function startPickForChat(ids) {
@@ -29,17 +30,25 @@ export function startPickForChat(ids) {
     if (id === null || id === undefined || id === '') return;
     if (seen.indexOf(String(id)) === -1) seen.push(String(id));
   });
-  chatPick.set({ on: true, items: [], already: seen });
+  chatPick.set({ on: true, items: [], already: seen, chatId: '', fresh: false });
   goto(base + '/files');
 }
 
-/* Набор забрали — пометку гасим, чтобы он не пристал к следующей беседе. */
+/* Набор забрали — пометку гасим, чтобы он не пристал к следующей беседе.
+   Вместе с набором отдаём выбранную беседу и пометку «в новую». */
 export function takePickForChat() {
   let got = [];
-  chatPick.update((cur) => { got = (cur && cur.items) || []; return { on: false, items: [], already: [] }; });
-  return got;
+  let cid = '';
+  let fresh = false;
+  chatPick.update((cur) => {
+    got = (cur && cur.items) || [];
+    cid = String((cur && cur.chatId) || '');
+    fresh = !!(cur && cur.fresh);
+    return { on: false, items: [], already: [], chatId: '', fresh: false };
+  });
+  return { items: got, chatId: cid, fresh: fresh };
 }
 
 export function cancelPickForChat() {
-  chatPick.set({ on: false, items: [], already: [] });
+  chatPick.set({ on: false, items: [], already: [], chatId: '', fresh: false });
 }

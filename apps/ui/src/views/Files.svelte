@@ -40,7 +40,52 @@
   let view = $state('tiles');
   let sort = $state('time');
   let asc = $state(false);
+  let chatDlg = $state(null);   /* выбор беседы: { items, chats, pick } */
   let picked = $state([]);
+  /* Отмеченное помним вместе с самими файлами, а не только номерами: отмечать
+     можно сразу в нескольких папках, и при закреплении в беседу в наборе
+     должны оказаться все отмеченные файлы, а не только те, что видны сейчас. */
+  let pickedInfo = $state({});
+  function tileSnap(i) {
+    return { fs_id: i.fs_id, server_filename: i.server_filename, size: i.size,
+             isdir: !!i.isdir, thumbs: i.thumbs || null };
+  }
+  function pickRemember() {
+    let add = null;
+    items.forEach((i) => {
+      const k = String(i.fs_id);
+      if (picked.indexOf(i.fs_id) !== -1 && !pickedInfo[k]) (add = add || {})[k] = tileSnap(i);
+    });
+    if (add) pickedInfo = Object.assign({}, pickedInfo, add);
+  }
+  function pickForget(ids) {
+    const drop = (ids || []).map((x) => String(x));
+    if (!drop.length) return;
+    const c = Object.assign({}, pickedInfo);
+    drop.forEach((k) => { delete c[k]; });
+    pickedInfo = c;
+  }
+
+  /* ---------- плавность списка ----------
+     Плиток в папке бывает много, и если сразу просить у службы все уменьшенные
+     копии, страница начинает «заикаться» на прокрутке. Поэтому копию просим
+     только для тех плиток, что подходят к экрану, а подписи к строкам считает
+     отдельный поток — главный поток занимается только показом. */
+  let prep = $state({});
+  let tileWorker = null;
+  let prepSeq = 0;
+  /* Уменьшенные копии плиток страница просит не все сразу, а по мере
+     надобности: этим занят сам браузер (отложенная загрузка и разбор
+     снимка в отдельном потоке), поэтому значок никогда не «застревает»
+     и список остаётся плавным. */
+  /* Показываемый список переменился — просим отдельный поток пересчитать подписи. */
+  function prepStart() {
+    if (!tileWorker || !shown) return;
+    const seq = ++prepSeq;
+    const rows = shown.map((i) => ({ fs_id: i.fs_id, server_filename: i.server_filename, size: i.size,
+                                     isdir: !!i.isdir, server_ctime: i.server_ctime, leftTime: i.leftTime }));
+    try { tileWorker.postMessage({ seq: seq, rows: rows }); } catch (e) { /* останутся прежние подписи */ }
+  }
   /* Размер плиток: чем меньше карточек в ряду, тем крупнее каждая. Ширина
      ряда и высота превью задаются двумя числами — [ширина, высота]. */
   const TILE = { s: [132, 88], m: [178, 112], l: [244, 152] };
@@ -64,10 +109,13 @@
     loading = true;
     error = '';
     notice = '';
-    picked = [];
+    /* Отметки сохраняются и при переходе между папками: набор можно собрать
+       сразу в нескольких папках и закрепить одним действием. Снимает его сам
+       человек («Снять выбор»), либо это делают завершённые дела над набором. */
     try {
       items = trash ? await api.recycleList() : (favorites ? await api.favorites() : await api.list(dir));
       markAttached(items);
+      pickRemember();
     } catch (e) {
       error = e && e.message ? e.message : 'Не удалось получить список';
       items = [];
@@ -93,6 +141,16 @@
     });
   }
 
+  /* Начало выбора для беседы: набор собираем заново, а прежние отметки из
+     папок не тянем — что в беседе уже закреплено, видно по заранее
+     поставленным галочкам. */
+  let pickWasOn = false;
+  chatPick.subscribe((p) => {
+    const now = !!(p && p.on);
+    if (now && !pickWasOn) { picked = []; pickedInfo = {}; autoPicked = new Set(); }
+    pickWasOn = now;
+  });
+
   function sortItems(list, by, up) {
     const l = list.slice();
     const k = up ? 1 : -1;
@@ -108,8 +166,8 @@
 
   function toggle(item) {
     const i = picked.indexOf(item.fs_id);
-    if (i === -1) picked = picked.concat(item.fs_id);
-    else picked = picked.filter((x) => x !== item.fs_id);
+    if (i === -1) { picked = picked.concat(item.fs_id); pickedInfo = Object.assign({}, pickedInfo, { [String(item.fs_id)]: tileSnap(item) }); }
+    else { picked = picked.filter((x) => x !== item.fs_id); pickForget([item.fs_id]); }
   }
   const isPicked = (item) => picked.indexOf(item.fs_id) !== -1;
   function toggleAll() {
@@ -206,6 +264,7 @@
        отметки — на месте. */
     const ids = items.filter((i) => hit.indexOf(String(i.fs_id)) !== -1).map((i) => i.fs_id);
     picked = bandBase.concat(ids.filter((x) => bandBase.indexOf(x) === -1));
+    pickRemember();
   }
 
   function bandRoll() {
@@ -301,20 +360,60 @@
   }
 
   /* Закрепляем отмеченное в беседе. Файл сначала можно открыть и посмотреть
-     (щелчок по названию), отметить можно сразу несколько. Показываем весь
-     список: если какой-то вид служба пока не принимает — это её дело, а не
-     повод его прятать. Папку закрепить нельзя — про это говорим прямо. */
+     (щелчок по названию), отметить можно сразу несколько — в том числе в
+     разных папках. Перед закреплением спрашиваем, в какую беседу закрепить:
+     можно в новую, а можно в уже заведённую. Папку закрепить нельзя — про это
+     говорим прямо. */
+  /* Список бесед для выбора: сперва своя запись о беседах, затем копия
+     оглавления, и лишь если ничего нет — спрашиваем службу. Так выбор беседы
+     доступен и в первый заход на страницу, когда своей записи ещё нет. */
+  async function chatTargets() {
+    let list = [];
+    try { list = api.savedChats() || []; } catch (e) { list = []; }
+    if (!list.length) { try { list = (await api.readChatList()) || []; } catch (e) { list = []; } }
+    if (!list.length) {
+      try {
+        const p = await api.recordList('');
+        list = ((p && p.list) || []).map((r) => ({ chatId: r.chatId, title: r.title, at: r.at }));
+      } catch (e) { list = []; }
+    }
+    const seen = new Set();
+    const out = [];
+    list.filter((r) => r && r.chatId).sort((a, b) => (b.at || 0) - (a.at || 0)).forEach((r) => {
+      const k = String(r.chatId);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push({ chatId: k, title: r.title || 'Беседа', at: r.at || 0 });
+    });
+    return out.slice(0, 40);
+  }
+
   function attachPicked() {
-    const items = pickedItems().filter((i) => !i.isdir);
-    if (!items.length) {
+    const list = pickedItems().filter((i) => !i.isdir);
+    if (!list.length) {
       notice = 'К беседе закрепляют файлы, а не папки: раскройте папку и отметьте файлы внутри.';
       return;
     }
+    chatDlg = { items: list, chats: [], pick: 'new', busy: true };
+    chatTargets().then((rows) => {
+      if (chatDlg) chatDlg = Object.assign({}, chatDlg, { chats: rows, busy: false });
+    });
+  }
+  function closeChatDlg() { chatDlg = null; }
+  /* Беседа выбрана — отдаём набор пометкой и уходим в беседу. */
+  function chatGo() {
+    const d = chatDlg;
+    if (!d) return;
+    chatDlg = null;
     chatPick.set({ on: false,
-      items: items.map((i) => ({ fs_id: i.fs_id, server_filename: i.server_filename,
-                                 size: i.size, thumbs: i.thumbs || null })) });
+      items: d.items.map((i) => ({ fs_id: i.fs_id, server_filename: i.server_filename,
+                                 size: i.size, thumbs: i.thumbs || null })),
+      chatId: d.pick === 'new' ? '' : d.pick,
+      fresh: d.pick === 'new' });
     goto(base + '/ai');
   }
+  /* Отмена выбора для беседы: снимаем и набор, и пометки из всех папок. */
+  function cancelPick() { cancelPickForChat(); picked = []; pickedInfo = {}; }
 
   /* Скачивание ведём своей стороной: адрес службы наружу не отдаём. Общий
      способ — тот же, что в беседе (lib/savefile.js): файл уходит в загрузки
@@ -561,7 +660,22 @@
     upAll = 0; upDone = 0;
   }
 
+  /* Показываемый список переменился (другая папка, порядок, поиск) — просим
+     отдельный поток пересчитать подписи. */
+  $effect(() => { if (shown) prepStart(); });
+
   onMount(() => {
+    /* Подписи к строкам считает отдельный поток, а значки плиток просятся у
+       службы только для того, что подходит к экрану. Главный поток поэтому
+       занимается только показом, и прокрутка списка идёт плавно. */
+    try {
+      tileWorker = new Worker(new URL('../lib/tiles.worker.js', import.meta.url), { type: 'module' });
+      tileWorker.onmessage = (e) => {
+        const d = e.data || {};
+        if (d.seq !== prepSeq) return;
+        prep = d.map || {};
+      };
+    } catch (e) { tileWorker = null; }
     /* Перезагрузили страницу посреди передачи — предложим продолжить её. */
     api.pendingUploads().then((list) => { if (list && list.length && !upBusy) pendUp = list[0]; }).catch(() => null);
     window.addEventListener('paste', onPaste);
@@ -717,8 +831,12 @@
     notice = (opera === 'copy' ? 'Скопировано' : 'Перемещено') + ' в «' + where + '»: ' + n + '.';
   }
 
-  /* Пакетные дела над отмеченными: копировать или переместить все сразу. */
-  const pickedItems = () => items.filter((i) => picked.indexOf(i.fs_id) !== -1);
+  /* Отмеченные файлы: сперва из открытой сейчас папки, затем — сохранённые
+     снимки отметок из других папок. */
+  function pickedItems() {
+    const here = new Map(items.map((i) => [String(i.fs_id), i]));
+    return picked.map((id) => here.get(String(id)) || pickedInfo[String(id)]).filter(Boolean);
+  }
   function pickPicked(mode) { openPick(mode, pickedItems()); }
   function renameOne(item) { openRename(item); }
 
@@ -845,9 +963,9 @@
 
   {#if $chatPick.on}
     <div class="demo-flag">
-      Выбираете файлы для беседы. Отметьте нужные флажками и нажмите «Закрепить в беседе» внизу.
+      Выбираете файлы для беседы. Отметьте нужные флажками — можно сразу в нескольких папках: отметки при переходе между папками сохраняются. Затем нажмите «Закрепить в беседе» внизу и выберите, в какую беседу их вложить.
       Посмотреть файл можно, щёлкнув по его названию. Файлы, уже закреплённые в беседе, отмечены заранее — ненужную отметку можно снять.
-      <button class="mini-btn tiny" onclick={cancelPickForChat}>Отмена</button>
+      <button class="mini-btn tiny" onclick={cancelPick}>Отмена</button>
     </div>
   {/if}
 
@@ -1021,7 +1139,8 @@
   {:else if view === 'tiles'}
     <div class="grid" style="{tileVars}">
       {#each shown as item (item.fs_id)}
-        {@const k = kindOf(item)}
+        {@const pi = prep[item.fs_id] || null}
+        {@const k = pi || kindOf(item)}
         <div class={'tile' + (pickedSet.has(item.fs_id) ? ' on picked' : '')} data-id={item.fs_id}>
           <div class="t-top">
             <label class="tick" title={pickedSet.has(item.fs_id) ? 'Отметка стоит — снять' : 'Отметить для общего действия'}>
@@ -1030,7 +1149,7 @@
             </label>
             <button class="thumb" onclick={() => act(item)} title={item.server_filename}>
             {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
-              <img src={thumbSrc(item)} alt={item.server_filename} loading="lazy" draggable="false"
+              <img src={thumbSrc(item)} alt={item.server_filename} loading="lazy" decoding="async" draggable="false"
                    onerror={() => thumbErr(item)} />
             {:else}
               <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
@@ -1070,8 +1189,8 @@
           <div class="f-name">{item.server_filename}</div>
 
           <div class="f-meta">
-            <span>{item.isdir ? 'папка' : sizeOf(item)}</span>
-            <span>{trash ? leftText(item) : humanDate(item.server_ctime).slice(0, 10)}</span>
+            <span>{item.isdir ? 'папка' : (pi ? pi.sizeText : sizeOf(item))}</span>
+            <span>{trash ? (pi ? pi.leftText : leftText(item)) : (pi ? pi.shortDate : humanDate(item.server_ctime).slice(0, 10))}</span>
           </div>
         </div>
       {/each}
@@ -1086,15 +1205,16 @@
         <span></span>
       </div>
       {#each shown as item (item.fs_id)}
-        {@const k = kindOf(item)}
+        {@const pi = prep[item.fs_id] || null}
+        {@const k = pi || kindOf(item)}
         <div class={'row' + (pickedSet.has(item.fs_id) ? ' on picked' : '')} data-id={item.fs_id}>
           <input type="checkbox" checked={pickedSet.has(item.fs_id)} onchange={() => toggle(item)} aria-label="Выбрать" />
           <button class="r-name" onclick={() => act(item)} title={item.server_filename}>
             <span class="ico-box {k.cls}">{item.isdir ? '📁' : (k.ext ? k.ext.slice(0, 3).toUpperCase() : 'Ф')}</span>
             <span>{item.server_filename}</span>
           </button>
-          <span class="r-size">{item.isdir ? 'папка' : sizeOf(item)}</span>
-          <span class="r-date">{trash ? leftText(item) : humanDate(item.server_ctime).slice(0, 16)}</span>
+          <span class="r-size">{item.isdir ? 'папка' : (pi ? pi.sizeText : sizeOf(item))}</span>
+          <span class="r-date">{trash ? (pi ? pi.leftText : leftText(item)) : (pi ? pi.fullDate : humanDate(item.server_ctime).slice(0, 16))}</span>
           <div class="r-acts" class:off={selection}>
             {#if trash}
               <button class="r-act chip" onclick={() => doRestore([item])} title="Вернуть из корзины на прежнее место">↩</button>
@@ -1129,6 +1249,38 @@
         <button class="btn" class:primary={$chatPick.on} onclick={attachPicked}>Закрепить в беседе</button>
       {/if}
       <button class="btn" onclick={() => (picked = [])}>Снять выбор</button>
+    </div>
+  {/if}
+
+  {#if chatDlg}
+    <div class="dlg-back" onclick={closeChatDlg}>
+      <div class="dlg" onclick={stopPropagation(bubble('click'))}>
+        <div class="dlg-t">Куда закрепить файлы</div>
+        <div class="dlg-s">Отмечено файлов: {chatDlg.items.length}. Выберите беседу — файлы встанут в поле ввода вопросов, и их можно будет отправить.</div>
+        <div class="dlg-list">
+          <button class="dlg-item" class:on={chatDlg.pick === 'new'}
+                  onclick={() => (chatDlg = Object.assign({}, chatDlg, { pick: 'new' }))}>
+            <span class="di-t">Новая беседа</span>
+            <span class="di-s">Начать новую беседу и вложить файлы в неё</span>
+          </button>
+          {#each chatDlg.chats as c (c.chatId)}
+            <button class="dlg-item" class:on={chatDlg.pick === c.chatId}
+                    onclick={() => (chatDlg = Object.assign({}, chatDlg, { pick: c.chatId }))}>
+              <span class="di-t">{c.title || 'Беседа'}</span>
+              <span class="di-s">от {humanDate(Math.floor((c.at || 0) / 1000))}</span>
+            </button>
+          {/each}
+        </div>
+        {#if chatDlg.busy}
+          <div class="dlg-h">Собираю список бесед…</div>
+        {:else if !chatDlg.chats.length}
+          <div class="dlg-h">Заведённых бесед не нашлось — файлы уйдут в новую.</div>
+        {/if}
+        <div class="dlg-b">
+          <button class="btn" onclick={closeChatDlg}>Отмена</button>
+          <button class="btn primary" onclick={chatGo}>Закрепить</button>
+        </div>
+      </div>
     </div>
   {/if}
 

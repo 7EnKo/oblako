@@ -23,7 +23,7 @@
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import mammoth from 'mammoth/mammoth.browser.js';
   import { humanSize } from '../lib/format.js';
-  import { downloadOwn, downloadShown, startDownload } from '../lib/savefile.js';
+  import { downloadOwn, downloadShown, startDownload, saveHidden } from '../lib/savefile.js';
 
   
   /**
@@ -40,6 +40,9 @@
   let pvPanelEl = $state(null);
   let pvGrip = $state(null);
   let pvWidthStyleNow = $derived(pvWidthStyle(pvWidth));
+  /* «Заполнение по ширине»: снимок растёт вместе с панелью — во всю её ширину,
+     а по высоте прокручивается. Так же ведёт себя панель и в беседе. */
+  let pvFit = $state(true);
   function pvGripDown(e) {
     if (e.button !== undefined && e.button !== 0) return;
     const box = pvPanelEl ? pvPanelEl.getBoundingClientRect() : null;
@@ -53,6 +56,9 @@
   }
   function pvGripUp() { if (pvGrip) { pvGrip = null; if (pvWidth) pvSaveWidth(pvWidth); } }
   function pvGripReset() { pvWidth = 0; pvForgetWidth(); }
+  /* Заполнение по ширине включается только для картинки: у остальных видов
+     свой размер задан их собственными правилами. */
+  let pvFillNow = $derived(mode === 'pic' && !!link && pvFit);
 
   const dispatch = createEventDispatcher();
   const name = String((item && (item.server_filename || item.title)) || 'Файл');
@@ -302,19 +308,27 @@
 
   /* Скачать одну запись из архива, не выгружая весь архив. */
   async function saveEntry(nm) {
+    /* Имя берём без папки внутри архива — папка не должна попадать в название
+       скачанного файла. */
+    const only = String(nm || '').split('/').pop() || 'запись';
     try {
-      /* Запись в архиве с помощника скачиваем его же руками: он достаёт из
-         архива только эту запись. */
+      /* Запись в архиве скачиваем тем же общим способом, что и в беседе:
+         служба достаёт из архива только эту запись и отдаёт её готовым файлом.
+         Раньше здесь открывалась новая вкладка, которая потом закрывалась, —
+         так же, как в беседе, скачивание идёт без неё. */
       if (zip && zip.entryUrl) {
         const href = zip.entryUrl(nm);
-        if (href) { window.open(href, '_blank', 'noopener'); return; }
+        if (href) {
+          const ok = await saveHidden(href, only, { say: (m) => { entryNote = m; } });
+          if (ok) return;
+        }
       }
       const u8 = zip && zip.readEntry ? await zip.readEntry(nm) : null;
       if (!u8) { entryNote = 'Запись в архиве не нашлась.'; return; }
       const href = URL.createObjectURL(new Blob([u8], { type: 'application/octet-stream' }));
       const a = document.createElement('a');
       a.href = href;
-      a.download = String(nm).split('/').pop() || 'запись';
+      a.download = only;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(href), 5000);
     } catch (e) { entryNote = 'Запись скачать не удалось.'; }
@@ -663,6 +677,10 @@
         <button class="chip small" title="Показать код с подсветкой или как обычный текст"
                 onclick={() => (showSrc = !showSrc)}>{showSrc ? 'С подсветкой' : 'Без подсветки'}</button>
       {/if}
+      {#if mode === 'pic' && link}
+        <button class="chip small" title="Заполнение по ширине: снимок занимает всю ширину панели и прокручивается по высоте"
+                onclick={() => (pvFit = !pvFit)}>{pvFit ? 'Уместить' : 'По ширине'}</button>
+      {/if}
       {#if mode === 'page' && text}
         <button class="chip small" title="Показать страницу или её исходный код"
                 onclick={() => (showPage = !showPage)}>{showPage ? 'Исходник' : 'Страница'}</button>
@@ -724,11 +742,11 @@
     </div>
   {/if}
 
-  <div class="pv-body" class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 })} bind:this={bodyEl} onscroll={onScroll}>
+  <div class="pv-body" class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 }) && !pvFillNow} class:fill={pvFillNow} bind:this={bodyEl} onscroll={onScroll}>
     {#if busy}
       <div class="pv-note">Открываем файл…</div>
     {:else if mode === 'pic' && link}
-      <img class="pv-media" src={link} alt={name} onerror={thumbFail} />
+      <img class="pv-media" class:pv-fill={pvFillNow} src={link} alt={name} onerror={thumbFail} />
       {#if small}<div class="mini" style="margin:8px 0 0">{note}</div>{/if}
     {:else if mode === 'video' && link}
       <video class="pv-media" src={link} controls playsinline></video>
