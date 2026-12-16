@@ -1224,6 +1224,48 @@ def tar_entry(u, cookie, name, gz=False, cap=96 * 1024 * 1024):
     return data[it['off']:want]
 
 
+def tar_gz_hint(u, cookie, by_name):
+    """Сжат ли этот tar — решаем по самим байтам, а не по имени файла: файл
+       с именем .tar нередко оказывается сжатым (и наоборот). Пока решение
+       бралось из имени, разбор по имени не находил ни одной записи, и
+       скачивание одной записи отвечало «запись не нашлась». Если байты
+       прочитать не удалось, остаётся подсказка из имени."""
+    try:
+        head, _ = read_span(u, cookie, 0, 512)
+    except Exception:
+        return by_name
+    if head[:2] == b'\x1f\x8b':
+        return True                 # внутри gzip
+    if head[:4] == b'\xfd7zXZ' or head[:3] == b'BZh':
+        return False                # внутри xz или bzip2
+    if tar_header_ok(head):
+        return False                # внутри обычный, не сжатый tar
+    return by_name
+
+
+def entry_bytes(data, entry):
+    """Запись из уже скачанного архива: сперва как из zip, потом как из tar —
+       хоть обычного, хоть сжатого (gzip, bzip2, xz). Возвращаем байты записи
+       или None, если её в архиве нет."""
+    try:
+        return zipfile.ZipFile(io.BytesIO(data)).read(entry)
+    except Exception:
+        pass
+    try:
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+            for nm in (entry, './' + entry, entry.replace('/', '\\')):
+                try:
+                    fh = tf.extractfile(nm)
+                except Exception:
+                    fh = None
+                if fh is not None:
+                    return fh.read()
+    except Exception:
+        pass
+    return None
+
+
 def is_zip(data):
     return data[:4] == b'PK\x03\x04' or data[:4] == b'PK\x05\x06'
 
@@ -2242,15 +2284,7 @@ class H(BaseHTTPRequestHandler):
             # Вид упаковки решаем по самим байтам, а не по имени: файл с именем
             # .tar нередко оказывается сжатым (и наоборот), а по имени вместо
             # перечня показывался случайный набор байт.
-            _gz = ext in GZ_TAR_EXT
-            try:
-                _head_t, _ = read_span(u, _cookie, 0, 8)
-                if _head_t[:2] == b'\x1f\x8b':
-                    _gz = True
-                elif _head_t[:4] == b'\xfd7zXZ' or _head_t[:3] == b'BZh':
-                    _gz = False
-            except Exception:
-                pass
+            _gz = tar_gz_hint(u, _cookie, ext in GZ_TAR_EXT)
             try:
                 _total_t, _items_t, _trunc_t = tar_index(u, _cookie, _gz)
                 if _items_t:
@@ -2287,7 +2321,8 @@ class H(BaseHTTPRequestHandler):
         if (sp.path.rstrip('/') == '/piece' and q.get('entry', [''])[0]
                 and ext in TAR_EXT.union(GZ_TAR_EXT)):
             try:
-                _raw_t = tar_entry(u, _cookie, q.get('entry', [''])[0], ext in GZ_TAR_EXT)
+                _raw_t = tar_entry(u, _cookie, q.get('entry', [''])[0],
+                                  tar_gz_hint(u, _cookie, ext in GZ_TAR_EXT))
                 _t2t = text_of(_raw_t)
                 return self.js({'kind': 'text', 'text': _t2t} if _t2t else {'kind': 'other'})
             except Exception as e:
@@ -2355,7 +2390,8 @@ class H(BaseHTTPRequestHandler):
                 _log('запись по хвосту не вышла, беру архив целиком:', type(e).__name__, str(e)[:50])
         if _preset is None and sp.path.rstrip('/') == '/file' and q.get('entry', [''])[0] and ext in TAR_EXT.union(GZ_TAR_EXT):
             try:
-                _preset = tar_entry(u, _cookie, q.get('entry', [''])[0], ext in GZ_TAR_EXT)
+                _preset = tar_entry(u, _cookie, q.get('entry', [''])[0],
+                                    tar_gz_hint(u, _cookie, ext in GZ_TAR_EXT))
                 _pname = os.path.basename(q.get('entry', [''])[0])
                 _log('запись архива по частям:', _pname[:40], 'байт', len(_preset))
             except Exception as e:
@@ -2396,11 +2432,23 @@ class H(BaseHTTPRequestHandler):
         if sp.path.rstrip('/') == '/piece':
             entry = q.get('entry', [''])[0]
             if entry:
+                raw = None
                 try:
-                    t, kind = entry_text(data, entry)
+                    raw = zipfile.ZipFile(io.BytesIO(data)).read(entry)
                 except Exception:
+                    raw = None
+                if raw is None:
+                    # Быстрые пути не справились — пробуем тем же порядком по
+                    # уже скачанному архиву: сперва zip, потом tar (в том числе
+                    # сжатый). Имя файла при этом больше ничего не решает.
+                    raw = entry_bytes(data, entry)
+                if raw is None:
                     return self.js({'kind': 'other'})
-                return self.js({'kind': kind, 'text': t})
+                e2 = os.path.splitext(entry)[1].lstrip('.').lower()
+                if e2 in OFFICE:
+                    return self.js({'kind': 'text', 'text': office_text(raw, e2)})
+                t = text_of(raw)
+                return self.js({'kind': 'text', 'text': t} if t else {'kind': 'other'})
             if is_zip(data) and ext in OFFICE:
                 return self.js({'kind': 'text', 'text': office_text(data, ext)})
             t = text_of(data)
@@ -2414,11 +2462,10 @@ class H(BaseHTTPRequestHandler):
                 body = _preset
                 fname = _pname
             elif entry:
-                try:
-                    body = zipfile.ZipFile(io.BytesIO(data)).read(entry)
-                    fname = os.path.basename(entry)
-                except Exception:
+                body = entry_bytes(data, entry)
+                if body is None:
                     return self.js({'error': 'запись не нашлась'}, 404)
+                fname = os.path.basename(entry)
             # Имя обязательно с расширением: иначе при скачивании файл теряет вид.
             fname = with_ext(fname, body, u)
             e2 = ext_of_name(fname)

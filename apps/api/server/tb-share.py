@@ -452,7 +452,7 @@ class H(BaseHTTPRequestHandler):
                 return self._page(ref, p, sp.query)
             if act == 'text':
                 return self._plain(ref, p, sp.query, want_html)
-            return self._relay(p, _q(sp.query, 'entry'), inline=(act == 'view'))
+            return self._relay(ref, p, _q(sp.query, 'entry'), inline=(act == 'view'))
         return self._out(404, 'Нет такой страницы.\n', 'text/plain; charset=utf-8')
 
     def do_POST(self):
@@ -556,7 +556,7 @@ class H(BaseHTTPRequestHandler):
 
     # ----- байты файла -----
 
-    def _relay(self, p, entry, inline):
+    def _relay(self, ref, p, entry, inline):
         name = p.get('name') or 'file'
         url = _file_url(p['u'], name, entry, dl=not inline)
         rng = self.headers.get('Range') or ''
@@ -576,6 +576,18 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return self._out(502, 'Файл сейчас не отдаётся.\n', 'text/plain; charset=utf-8')
+        if entry and code >= 400 and 'json' in (hd.get('content-type') or ''):
+            # Запись из архива не досталась. Служебную строку в ответе наружу
+            # не выставляем: человеку нужна понятная страница и кнопка скачать
+            # сам архив целиком — так было бы и при любой другой причине отказа.
+            try:
+                r.close()
+            except Exception:
+                pass
+            return self._out(200, self._entry_fail(ref, p, entry),
+                             'text/html; charset=utf-8',
+                             {'X-Content-Type-Options': 'nosniff',
+                              'X-Robots-Tag': 'noindex, nofollow'})
         self.send_response(code)
         self.send_header('Content-Type', hd.get('content-type') or 'application/octet-stream')
         for h in ('content-length', 'content-range', 'content-disposition'):
@@ -604,6 +616,33 @@ class H(BaseHTTPRequestHandler):
             pass
 
     # ----- текст файла -----
+
+    def _entry_fail(self, ref, p, entry):
+        """Запись из архива не досталась. Показываем понятную страницу с
+           кнопкой «скачать весь архив» вместо служебной строки."""
+        nm = _h.escape(str(p.get('name') or 'файл'))
+        en = _h.escape(str(entry))
+        rf = _h.escape(str(ref))
+        return ('<!doctype html><html lang="ru"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<meta name="robots" content="noindex,nofollow">'
+                '<title>Запись из архива</title><style>'
+                ':root{color-scheme:dark}'
+                'body{margin:0;background:#12141a;color:#e8eaf0;'
+                'font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}'
+                '.wrap{max-width:640px;margin:0 auto;padding:40px 16px}'
+                'h2{font-size:19px;margin:0 0 10px}'
+                '.p{color:#98a0b3}'
+                '.btn{display:inline-block;margin:18px 8px 0 0;padding:10px 16px;border-radius:9px;'
+                'text-decoration:none;color:#e8eaf0;background:#2b3140;border:1px solid #39404f}'
+                '.btn.primary{background:#3b6ef6;border-color:#3b6ef6;color:#fff;font-weight:600}'
+                '</style></head><body><div class="wrap">'
+                '<h2>Эту запись из архива достать не удалось</h2>'
+                '<p class="p">Запись «%s» из архива «%s» сейчас не отдаётся. '
+                'Сам архив можно скачать целиком — кнопка ниже.</p>'
+                '<a class="btn primary" href="/f/%s">Скачать архив целиком</a>'
+                '<a class="btn" href="/p/%s.html">Вернуться к списку записей</a>'
+                '</div></body></html>' % (en, nm, rf, rf))
 
     def _direct_bytes(self, u, limit):
         r = _hop(u, 'bytes=0-%d' % (limit - 1), 90)
