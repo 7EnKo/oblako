@@ -85,6 +85,10 @@
   let arcLocal = $state(false);
   let arcPct = $state(0);
   let arcGot = $state(0);
+  let arcTotal = $state(0);
+  let arcSpeed = $state('');
+  let arcLeft = $state('');
+  let arcBusy = $state(false);
   /* Ссылка, для которой сейчас показываем картинку QR: { url, name }. */
   let shot = $state(null);
   /* Картинку собираем прямо здесь: ссылка никуда не уходит. */
@@ -357,18 +361,20 @@
      как при загрузке файла в облако. Пока архив не скачан, записи, которые
      нельзя выдать по частям, открыть нечем. */
   async function grabArchive() {
-    if (busy) return;
+    if (arcBusy) return;
     if (arcLocal) { note = 'Архив уже скачан в браузер.'; return; }
-    busy = true; note = 'Скачиваем архив в браузер…'; arcPct = 0; arcGot = 0;
+    arcBusy = true; note = ''; arcPct = 0; arcGot = 0; arcSpeed = ''; arcLeft = '';
+    arcTotal = Number(size) || 0;
     try {
       const l = await linkOf();
       if (!l) { note = 'Служба не дала адрес архива — скачать в браузер не выйдет.'; busy = false; return; }
       const r = await fetch(l, { credentials: 'same-origin' });
       if (!r.ok || !r.body) { note = 'Архив не отдался — попробуйте ещё раз.'; busy = false; return; }
-      const total = Number(r.headers.get('Content-Length')) || Number(size) || 0;
+      const total = arcTotal || Number(r.headers.get('Content-Length')) || Number(size) || 0;
+      arcTotal = total;
       const rd = r.body.getReader();
       const parts = [];
-      let got = 0;
+      let got = 0, lastT = Date.now(), lastGot = 0;
       while (true) {
         const chunk = await rd.read();
         if (chunk.done) break;
@@ -376,8 +382,16 @@
         got += chunk.value.byteLength;
         arcGot = got;
         arcPct = total ? Math.min(99, Math.round((got / total) * 100)) : 0;
-        note = 'Скачиваем архив в браузер: ' + (arcPct ? arcPct + '% · ' : '')
-          + humanSize(got) + (total ? ' из ' + humanSize(total) : '');
+        const now = Date.now();
+        if (now - lastT > 900) {
+          const rate = (got - lastGot) / ((now - lastT) / 1000);
+          arcSpeed = rate > 0 ? humanSize(Math.round(rate)) : '';
+          if (total > got && rate > 0) {
+            const secs = Math.round((total - got) / rate);
+            arcLeft = secs > 90 ? Math.round(secs / 60) + ' мин' : Math.max(1, secs) + ' с';
+          } else arcLeft = '';
+          lastT = now; lastGot = got;
+        }
       }
       const all = new Uint8Array(got);
       let at = 0;
@@ -387,14 +401,14 @@
       if (z && z.entries.length) {
         zip = z; entries = z.entries; unpacked = z.unpacked; part = z.partial;
         zstack = []; zDepth = 0; zipPath = ''; text = ''; html = '';
-        arcLocal = true; arcPct = 100; note = '';
+        arcLocal = true; arcPct = 100; arcSpeed = ''; arcLeft = ''; note = '';
       } else {
-        note = 'Архив скачался, но разобрать его не удалось — скачать можно кнопкой вверху.';
+        note = 'Архив скачался (' + humanSize(got) + '), но разобрать его не удалось — скачать можно кнопкой вверху.';
       }
     } catch (e) {
       note = 'Архив скачать не удалось: ' + String((e && e.message) || e);
     }
-    busy = false;
+    arcBusy = false;
   }
 
   function tryHardView() { hard = true; load(); }
@@ -725,7 +739,7 @@
         ? 'Архив скачан в браузер: записи читаются здесь же'
         : 'Скачать весь архив в браузер: без этого часть записей не открыть'}
               onclick={stopPropagation(grabArchive)}>
-        {#if busy && arcGot}Скачиваем: {arcPct ? arcPct + '% · ' : ''}{humanSize(arcGot)}
+        {#if arcBusy && arcGot}Скачиваем: {arcPct ? arcPct + '% · ' : ''}{humanSize(arcGot)}
         {:else if arcLocal}Архив скачан в браузер{:else}Скачать архив в браузер{/if}
       </button>
     {/if}
@@ -850,6 +864,19 @@
         </div>
       {/if}
       <ZipList {entries} {unpacked} partial={part} active={entryName} onOpen={openEntry} onDownload={saveEntry} />
+      {#if arcGot && !arcLocal}
+        <div class="arc-dl">
+          <div class="arc-dl-line">
+            <span>Скачиваем архив в браузер: {arcPct ? arcPct + '%' : 'начали'}</span>
+            <span>{humanSize(arcGot)}{arcTotal ? ' из ' + humanSize(arcTotal) : ''}</span>
+          </div>
+          <div class="arc-dl-bar"><span style="width:{arcPct > 1 ? arcPct : 2}%"></span></div>
+          {#if arcSpeed}
+            <div class="mini" style="margin:6px 2px 0">Скорость: {arcSpeed}/с{#if arcLeft} · осталось примерно {arcLeft}{/if}</div>
+          {/if}
+        </div>
+      {/if}
+      {#if note}<div class="mini" style="margin:10px 2px 0">{note}</div>{/if}
       {#if entryNote}<div class="mini" style="margin:10px 2px 0">{entryNote}</div>{/if}
       {#if entryName && (entrySrc || entryFull)}
         <pre class="code-view">{entryText}</pre>

@@ -1210,3 +1210,9 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .pick-up:hover { border-color: var(--line-2); }
 .pick-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick-row .pick-ext.dir { background: var(--accent-soft); color: #dce7ff; border-color: rgba(77,132,255,.35); }
+
+/* Скачивание архива в браузер — по явной просьбе человека, с ходом. */
+.arc-dl{margin:10px 2px 2px}
+.arc-dl-line{display:flex;justify-content:space-between;gap:10px;font-size:12px;opacity:.85}
+.arc-dl-bar{height:6px;border-radius:4px;background:rgba(255,255,255,.14);margin-top:6px;overflow:hidden}
+.arc-dl-bar span{display:block;height:100%;background:linear-gradient(90deg,#6ea8ff,#9b7bff);transition:width .3s ease}

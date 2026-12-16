@@ -5410,6 +5410,15 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      только скачав архив целиком. Тогда спрашиваем человека и показываем
      ход — сколько уже получено. */
   let pvDl = $state(null);   // {raw, name, size, busy, got, total, err} или null
+  /* Архив, скачанный в браузер по явной просьбе человека: пока его нет,
+     записи, которые нельзя выдать по частям, открыть нечем. */
+  let pvArcLocal = $state(false);
+  let pvArcPct = $state(0);
+  let pvArcGot = $state(0);
+  let pvArcTotal = $state(0);
+  let pvArcSpeed = $state('');
+  let pvArcLeft = $state('');
+  let pvArcBusy = $state(false);
   let pvBody = $state(null);   /* окно просмотра: помним его прокрутку при догрузке */
   /* Ширина боковой панели просмотра. Ноль — ширина по оформлению; свою ширину
      человек задаёт, потянув за левый край панели, и она запоминается. */
@@ -6004,6 +6013,66 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     };
   }
 
+  /* Скачать архив в браузер — по явной просьбе человека и с показом хода,
+     как при загрузке файла в облако. Пока архив не скачан, записи, которые
+     нельзя выдать по частям, открыть нечем. */
+  async function grabArchive() {
+    if (pvArcBusy) return;
+    if (pvArcLocal) { pvNote = 'Архив уже скачан в браузер.'; return; }
+    const cur = pv && (pv.cur || pv.items[pv.index]);
+    if (!cur) return;
+    const fname = nameOfFile(cur);
+    pvArcPct = 0; pvArcGot = 0; pvArcSpeed = ''; pvArcLeft = '';
+    pvArcTotal = Number(pvFileSize()) || 0;
+    pvArcBusy = true;
+    try {
+      const raw = pvRaw || (await pvUrl(cur));
+      if (!raw) { pvNote = 'Служба не дала адрес архива — скачать в браузер не выйдет.'; return; }
+      pvNote = 'Скачиваем архив в браузер…';
+      const r = await fetch(api.blobUrl(raw, fname, '', false), { credentials: 'same-origin' });
+      if (!r.ok || !r.body) { pvNote = 'Архив не отдался — попробуйте ещё раз.'; return; }
+      const total = pvArcTotal || Number(r.headers.get('Content-Length')) || Number(pvFileSize()) || 0;
+      pvArcTotal = total;
+      const rd = r.body.getReader();
+      const parts = [];
+      let got = 0, lastT = Date.now(), lastGot = 0;
+      while (true) {
+        const chunk = await rd.read();
+        if (chunk.done) break;
+        parts.push(chunk.value);
+        got += chunk.value.byteLength;
+        pvArcGot = got;
+        pvArcPct = total ? Math.min(99, Math.round((got / total) * 100)) : 0;
+        const now = Date.now();
+        if (now - lastT > 900) {
+          const rate = (got - lastGot) / ((now - lastT) / 1000);
+          pvArcSpeed = rate > 0 ? sizeText(Math.round(rate)) : '';
+          if (total > got && rate > 0) {
+            const secs = Math.round((total - got) / rate);
+            pvArcLeft = secs > 90 ? Math.round(secs / 60) + ' мин' : Math.max(1, secs) + ' с';
+          } else pvArcLeft = '';
+          lastT = now; lastGot = got;
+        }
+      }
+      const all = new Uint8Array(got);
+      let at = 0;
+      for (const p of parts) { all.set(p, at); at += p.byteLength; }
+      const z = await readArchive(all);
+      if (z && z.entries.length) {
+        pvArc = z; pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial;
+        pvStack = []; pvDepth = 0; pvPath = ''; pvText = ''; pvHtml = ''; pvMode = '';
+        pvDl = null;
+        pvArcLocal = true; pvArcPct = 100; pvArcSpeed = ''; pvArcLeft = ''; pvNote = '';
+        pv = Object.assign({}, pv);
+      } else {
+        pvNote = 'Архив скачался (' + sizeText(got) + '), но разобрать его не удалось — скачать можно кнопкой вверху.';
+      }
+    } catch (e) {
+      pvNote = 'Архив скачать не удалось: ' + String((e && e.message) || e);
+    }
+    pvArcBusy = false;
+  }
+
   async function loadPreview() {
     if (!pv) return;
     const cur = pv.cur || pv.items[pv.index];
@@ -6099,6 +6168,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pvBytes = null; pvPageEl = null;
     pvPage = 0;
     pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false; pvDl = null;
+    pvArcLocal = false; pvArcPct = 0; pvArcGot = 0; pvArcTotal = 0; pvArcSpeed = ''; pvArcLeft = ''; pvArcBusy = false;
     pvArc = null; pvStack = []; pvDepth = 0; pvPath = '';
     pvNote = 'Смотрим, что внутри…';
     pv = Object.assign({}, pv, { busy: true, cur: f });
@@ -6438,7 +6508,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (r.kind === 'binary' || r.kind === 'packed' || r.kind === 'big' || r.kind === 'none') {
       pvNote = r.kind === 'big'
         ? 'Запись крупная — показывать её здесь не станем. Скачать её можно кнопкой напротив.'
-        : (r.kind === 'none' ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
+        : (r.kind === 'none'
+          ? (pvArcLocal ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
+            : 'Сначала скачайте архив в браузер — тогда эта запись откроется.')
           : 'Внутри записи не текст — её можно скачать кнопкой напротив.');
       pv = Object.assign({}, pv);
       return;
@@ -6447,7 +6519,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (!text || entryMode(name) === 'other') {
       pvText = ''; pvHtml = ''; pvMode = ''; pvNote = '';
       pvNote = text ? 'Внутри записи не текст — её можно скачать кнопкой напротив.'
-        : 'Запись не прочиталась — её можно скачать кнопкой напротив.';
+        : (pvArcLocal ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
+          : 'Сначала скачайте архив в браузер — тогда эту запись можно будет скачать.');
       pv = Object.assign({}, pv);
       return;
     }
@@ -8174,6 +8247,15 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         {#if pv.items.length > 1}<span class="pv-count">{pv.index + 1} / {pv.items.length}</span>{/if}
         {#if pvMode === 'code' && pvLang()}<span class="pv-pages" title="Язык файла">{pvLang()}</span>{/if}
         {#if pvFileSize()}<span class="pv-pages">{sizeText(pvFileSize())}</span>{/if}
+        {#if pvArc || pvEntries.length || pvDl}
+          <button class="chip small" title={pvArcLocal
+            ? 'Архив скачан в браузер: записи читаются здесь же'
+            : 'Скачать весь архив в браузер: без этого часть записей не открыть'}
+                  onclick={grabArchive}>
+            {#if pvArcBusy && pvArcGot}Скачиваем: {pvArcPct ? pvArcPct + '% · ' : ''}{sizeText(pvArcGot)}
+            {:else if pvArcLocal}Архив скачан в браузер{:else}Скачать архив в браузер{/if}
+          </button>
+        {/if}
         <span class="pv-tools">
           {#if pvHtml && pvMode === 'md'}
             <button class="chip small" title="Показать документ с разметкой или его исходный текст"
@@ -8220,6 +8302,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
               <div class="zip-up">
                 <button class="chip small" onclick={pvBack} title="Вернуться к прежней упаковке">← назад</button>
                 <span class="mini zip-up-name" title={pvPath}>{pvPath}</span>
+              </div>
+            {/if}
+            {#if pvArcGot && !pvArcLocal}
+              <div class="arc-dl">
+                <div class="arc-dl-line">
+                  <span>Скачиваем архив в браузер: {pvArcPct ? pvArcPct + '%' : 'начали'}</span>
+                  <span>{sizeText(pvArcGot)}{pvArcTotal ? ' из ' + sizeText(pvArcTotal) : ''}</span>
+                </div>
+                <div class="arc-dl-bar"><span style="width:{pvArcPct > 1 ? pvArcPct : 2}%"></span></div>
+                {#if pvArcSpeed}
+                  <div class="mini" style="margin:6px 2px 0">Скорость: {pvArcSpeed}/с{#if pvArcLeft} · осталось примерно {pvArcLeft}{/if}</div>
+                {/if}
               </div>
             {/if}
             <ZipList entries={pvEntries} unpacked={pvUnpack} partial={pvPart} active={pvTab}
