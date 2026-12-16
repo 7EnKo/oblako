@@ -565,8 +565,15 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pendingChat = '';
     if (d) { openDialog(d.id); return; }
     /* Записи в списке службы нет, а переписка по номеру, возможно, цела:
-       заводим беседу сами — она встанет в панель как обычная. */
-    adoptById(cid, false).then((ok) => { const dd = byChat(cid); if (ok && dd) openDialog(dd.id); });
+       заводим беседу сами — она встанет в панель как обычная. Если номер
+       остался от другого аккаунта (аккаунт переключили) или беседы по нему
+       и правда больше нет — не оставляем человека без беседы: открываем
+       новый чат. Номер при этом из адреса уходит — его ставит сам чат. */
+    adoptById(cid, true).then((ok) => {
+      const dd = byChat(cid);
+      if (ok && dd) { openDialog(dd.id); return; }
+      if (!currentId || !messages.length) startChat();
+    });
   }
 
   /* Беседа, пропавшая из списка службы, но живая по номеру: держим её у
@@ -4334,12 +4341,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   }
   function delAtt(a) { attach = attach.filter((x) => x !== a && x.doc_id !== a.doc_id); }
 
-  /* Забираем набор, отмеченный в разделе «Мои файлы». Про слишком большой
-     файл говорим прямо, но закрепить его не запрещаем: пусть решает служба. */
+  /* Забираем набор, отмеченный в разделе «Мои файлы». Сверяем его целиком:
+     что сейчас отмечено — то и прикреплено, а снятая галочка так же
+     открепляет файл, как поставленная закрепляет. Закреплённое не через
+     отметки (например, своё сообщение с файлом) при этом остаётся. */
   function takePickedForChat() {
     const got = takePickForChat();
-    if (!got || !got.length) return;
-    addAtt(got.map(toAtt));
+    const before = pickBefore || [];
+    pickBefore = null;
+    if (!before.length && !got.length) return;
+    const ids = before.filter((a) => a.doc_id).map((a) => String(a.doc_id));
+    const kept = ids.length ? attach.filter((a) => !(a.doc_id && ids.indexOf(String(a.doc_id)) >= 0)) : attach;
+    attach = kept.concat(got.map(toAtt));
     const big = got.filter((i) => (i.size || 0) > ATT_MAX);
     if (big.length) {
       const b0 = big[0];
@@ -4351,8 +4364,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      весь список, файл можно открыть и посмотреть до отправки, а отметить —
      сразу несколько. Раздел передаёт отмеченное общей пометкой. */
   /* Уходим выбирать не с пустого места: то, что уже закреплено в беседе,
-     раздел отметит заранее и скажет об этом. */
-  async function openPick() { startPickForChat((attach || []).map((a) => a.doc_id)); }
+     раздел отметит заранее и скажет об этом. Запоминаем весь прежний
+     набор: вернувшись, сверяем его с нынешними отметками целиком. */
+  let pickBefore = null;
+  async function openPick() { pickBefore = (attach || []).slice(); startPickForChat((attach || []).map((a) => a.doc_id)); }
   /* Список для прикрепления — как обычный раздел файлов: папки видны и
      открываются, файлы отмечаются. Раньше папки отсеивались, и в корне
      можно было приложить только файлы, а заглянуть внутрь — никак. */
@@ -6414,7 +6429,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const raw = (f && (f.raw || f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src)) || '';
     if (!raw) { say('Адрес файла ещё не готов'); return; }
     const url = api.blobUrl(raw, nameOfFile(f), name, true);
-    saveHidden(url, name, dlHook).then((ok) => {
+    /* Имя берём без папки: у записей архива оно приходит с путём внутри
+       архива, и без этого папка попадала в название скачанного файла. */
+    const only = String(name || '').split('/').pop() || name;
+    saveHidden(url, only, dlHook).then((ok) => {
       if (!ok) say('Сохранить не получилось — файл не отдался. Попробуйте ещё раз.');
     });
   }

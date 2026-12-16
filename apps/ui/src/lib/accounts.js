@@ -36,11 +36,24 @@ export function setPick(id) {
 }
 
 /* Переключаемся и перечитываем страницу: все данные заново берутся
-   уже от имени выбранного аккаунта. */
-export function switchTo(id) {
+   уже от имени выбранного аккаунта.
+
+   Перечитать страницу мало одной просьбы: адрес при этом остаётся тем же
+   самым, и браузер считает переход прокруткой внутри страницы — на
+   странице беседы переключение из-за этого не замечалось вовсе. Поэтому
+   в адрес добавляем свою метку, а номер беседы убираем: он принадлежит
+   прежнему аккаунту, и после переключения ждём новый чат. */
+export function switchTo(id, opts) {
+  const keepHash = !!(opts && opts.keepHash);
   setPick(id);
-  try { location.replace(location.pathname + location.search + location.hash); }
-  catch (e) { location.reload(); }
+  try {
+    const u = new URL(location.href);
+    u.searchParams.set('acc', String(id));
+    if (!keepHash) u.hash = '';
+    if (u.href !== location.href) { location.replace(u.href); return true; }
+  } catch (e) { /* ниже — простая перезагрузка */ }
+  try { location.reload(); } catch (e) { /* страница и так перечитывается */ }
+  return true;
 }
 
 export async function list() {

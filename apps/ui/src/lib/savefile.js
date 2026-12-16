@@ -81,6 +81,9 @@ export async function saveHidden(url, name, hook) {
       }
     } catch (e) { /* оставим своё имя */ }
     out = dropSrvDate(out);
+    /* Имя не должно нести путь: у записи архива оно приходит видом
+       «Папка/файл.txt», и браузер подставлял бы папку в само название. */
+    out = String(out).replace(/[\\/]+/g, '_') || 'file';
     const obj = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = obj; a.download = out; a.rel = 'noopener'; a.style.display = 'none';
