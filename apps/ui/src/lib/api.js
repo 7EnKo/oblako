@@ -41,10 +41,21 @@ async function call(path, params, opts) {
   const url = path + (params ? '?' + enc(params) : '');
   const t0 = Date.now();
   tlog('запрос к облаку:', url.slice(0, 160));
-  const res = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  let res = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  /* Код 503 — не поломка, а короткая передышка службы: когда просьб
+     становится слишком много сразу, она на миг перестаёт отвечать и
+     просит повторить. Повторяем один раз после небольшой паузы, чтобы
+     человек не видел отказа списка файлов из-за случайной волны. */
+  if (res.status === 503) {
+    tlog('служба на миг занята, повторяю просьбу:', url.slice(0, 120));
+    await new Promise((r) => setTimeout(r, 1500));
+    res = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  }
   if (!res.ok) {
     tlog('отказ', res.status, 'за', Date.now() - t0, 'мс', url.slice(0, 120));
-    throw new Error('Сервер ответил кодом ' + res.status);
+    throw new Error(res.status === 503
+      ? 'Облако на минуту занято — повторите через пару секунд'
+      : 'Сервер ответил кодом ' + res.status);
   }
   tlog('ответ получен за', Date.now() - t0, 'мс', url.slice(0, 120));
   const text = await res.text();
@@ -351,13 +362,20 @@ async function postJsonBody(path, obj) {
   try { return JSON.parse(text); } catch (e) { return null; }
 }
 
-/* Содержимое личного файла из облака. Сервер отдаёт файл по своему
-   внутреннему адресу, поэтому в браузере не мешают ограничения на чужие
-   домены, а сессия подставляется та же, что и для остальных запросов. */
+/* Содержимое личного файла из облака.
+
+   Файл берём через НАШУ службу, а не просьбой к хранилищу напрямую. Дело
+   в том, что на прямой запрос «дай файл» хранилище отвечает переходом на
+   узел раздачи — а это уже чужой домен. Браузер идёт по такому переходу,
+   чужая сторона не разрешает чтение ответа, и запрос обрывается словами
+   «Failed to fetch», хотя сам файл цел. Наша служба ходит по переходам
+   сама, внутри машины, и отдаёт готовые байты уже со своего адреса —
+   поэтому в браузере никаких чужих доменов не остаётся. */
 export async function fetchCloudBytes(path) {
-  const res = await fetch('/rest/2.0/pcs/file?' + enc({
-    method: 'download', app_id: 250528, path: String(path || '')
-  }), { credentials: 'same-origin' });
+  const p = String(path || '');
+  const name = p.split('/').filter(Boolean).pop() || 'файл';
+  const res = await fetch('/tbview/cloud?' + enc({ path: p, name: name }),
+    { credentials: 'same-origin' });
   if (!res.ok) throw new Error('Не удалось прочитать файл из облака');
   const buf = await res.arrayBuffer();
   if (!buf || !buf.byteLength) throw new Error('Не удалось прочитать файл из облака');

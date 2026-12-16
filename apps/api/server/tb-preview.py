@@ -1960,7 +1960,7 @@ class H(BaseHTTPRequestHandler):
             pass
         return self.send(200, body, ct if ct.startswith('image/') else thumb_ctype(body), head)
 
-    def stream_file(self, u, name, download=False):
+    def stream_file(self, u, name, download=False, cookie=''):
         """Файл уходит в браузер сразу, с именем из ответа службы. Небольшие
            файлы — одним потоком; куски — только для больших.
 
@@ -1970,7 +1970,9 @@ class H(BaseHTTPRequestHandler):
         rng = self.headers.get('Range') or ''
         # Печенек браузер может и не прислать (ссылка открывается сама по себе
         # или зовёт наша служба ссылок) — тогда берём набор выбранного аккаунта.
-        ck = self.headers.get('Cookie') or _cloud_cookie('') or _host_cookie()
+        # Готовый набор можно передать и прямо: так ходят просьбы, где адрес
+        # хранилища собираем мы сами (см. /cloud ниже).
+        ck = cookie or self.headers.get('Cookie') or _cloud_cookie('') or _host_cookie()
         # Если файл уже приезжал для просмотра — отдаём его сразу, без нового похода в службу.
         cp = cache_path(u, ck)
         try:
@@ -2205,6 +2207,19 @@ class H(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(sp.query)
         if sp.path.rstrip('/') in ('', '/tbview'):
             return self.js({'ok': True})
+        # Содержимое личного файла облака по его пути внутри хранилища.
+        # Адрес службы хранения собираем здесь, на машине, и ходим по его
+        # переходам сами: в страницу чужие адреса не попадают вовсе, а
+        # браузер не спотыкается о запрет чтения чужого ответа.
+        if sp.path.rstrip('/') in ('/cloud', '/tbview/cloud'):
+            p = q.get('path', [''])[0]
+            nm = q.get('name', [''])[0]
+            if not p:
+                return self.js({'error': 'не указан файл'}, 400)
+            ask = 'https://www.terabox.best/rest/2.0/pcs/file?' + urllib.parse.urlencode(
+                {'method': 'download', 'app_id': 250528, 'path': p})
+            ck = _cloud_cookie(self.headers.get('Cookie')) or _host_cookie()
+            return self.stream_file(ask, nm, True, ck)
         try:
             u = decode(q.get('u', [''])[0])
         except Exception:
