@@ -147,7 +147,21 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       } catch (e) { /* необязательно */ }
     }, 500);
   }
+  /* Набор текста: недописанное кладём в память сразу, а запись на устройство
+     делаем с небольшой задержкой (см. draftWrite) — набор от неё не тормозит.
+     Так черновик остаётся и если страницу перезагрузить, не переключая беседу. */
+  function draftTouch(v) {
+    const k = draftKey();
+    const t = String(v != null ? v : (input || ''));
+    if (t.trim()) { if (drafts[k] !== t) drafts[k] = t; }
+    else if (drafts[k] !== undefined) { delete drafts[k]; }
+    draftWrite();
+  }
   function draftKeep() {
+    /* Заход на страницу: беседы ещё нет, и поле пустое — стирать нечего.
+       Без этой оговорки первый же вызов затирал недописанное, и после
+       перезагрузки черновик пропадал. */
+    if (!input && !curDlg) return;
     const k = draftKey();
     const t = String(input || '');
     if (t.trim()) drafts = Object.assign({}, drafts, { [k]: t });
@@ -565,7 +579,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (!pendingChat) pendingChat = addrChat();
     const back = pendingChat ? null : pickStart();
     if (back) openDialog(back.id);
-    else if (!pendingChat) startChat();
+    else if (!pendingChat) startChat(true);
     refreshHistory();
     if (pendingChat) tryOpenPending();
     /* Адресом владеет сам клиент: на старте он выставляет его заново, поэтому
@@ -976,15 +990,20 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     }
   }
 
-  function startChat() {
+  function startChat(restore) {
     if (demo) return;
     draftKeep();
     histPrefetch = null;
     histFill = Promise.resolve();
     stickBottom = true;
     resetMine();
+    /* Беседа, открытая при заходе на страницу: если в памяти есть недописанное
+       (черновик последней беседы), она продолжает именно его — так набранный
+       текст возвращается и после перезагрузки страницы. */
+    const lastKey = draftLast;
+    const dk = (restore && lastKey && drafts[lastKey] !== undefined) ? lastKey : ('n:' + Date.now() + '-' + (++n));
     const d = { id: 'd' + Date.now() + '-' + (++n), chatId: '', title: 'Новый диалог', at: Date.now(), remote: false, msgs: [],
-                draftKey: 'n:' + Date.now() + '-' + (++n) };
+                draftKey: dk };
     dialogs = [d].concat(dialogs);
     currentId = d.id;
     curDlg = d;
@@ -7998,7 +8017,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           <textarea
             bind:value={input}
             onkeydown={onKey}
-            oninput={grow}
+            oninput={(e) => { draftTouch(e && e.target ? e.target.value : input); grow(); }}
             placeholder={busy ? 'Дождитесь ответа или нажмите «Остановить» (или Esc)…' : 'Напишите вопрос или задачу…'}
             rows="3"
             use:growAction
