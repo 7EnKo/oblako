@@ -85,6 +85,34 @@ export function looksArchive(bytes) {
   return archiveSignature(bytes) !== '';
 }
 
+/* Что умеет сам браузер: zip и его родня, обычный tar, а также gzip
+   (внутри него обычно tar). Остальные упаковки браузер не разберёт. */
+export const BROWSER_PACKS = ['zip', 'cbz', 'jar', 'apk', 'epub', 'xpi', 'vsix', 'whl',
+  'tar', 'gz', 'tgz'];
+/* Упаковок с такими расширениями не разбирает никто: ни браузер, ни служба.
+   Про них честно говорим сразу — качать их в браузер бессмысленно. */
+export const NO_READER_PACKS = ['xz', 'bz2', 'txz', 'tbz2'];
+/* Их перечень бывает виден, а вот запись без всего архива не достать. */
+export const WHOLE_ONLY_PACKS = ['7z', 'rar'];
+
+export function browserPack(name) { return BROWSER_PACKS.indexOf(extOfName(name)) >= 0; }
+export function noReaderPack(name) { return NO_READER_PACKS.indexOf(extOfName(name)) >= 0; }
+export function wholeOnlyPack(name) { return WHOLE_ONLY_PACKS.indexOf(extOfName(name)) >= 0; }
+
+/* Обычный .gz — это один сжатый файл, а не упаковка: браузер разжимает его
+   сам, поэтому содержимое можно показать прямо здесь. */
+export function singleGzName(name) {
+  const s = String(name || '').toLowerCase();
+  return extOfName(s) === 'gz' && !/\.tar\.gz$/.test(s);
+}
+
+/* Разжать gzip-поток прямо в браузере — по явной надобности. */
+export async function gunzipBytes(bytes) {
+  try { return await gunzip(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0)); }
+  catch (e) { return null; }
+}
+
+
 export function textFromBytes(bytes) {
   try { return new TextDecoder('utf-8').decode(bytes); } catch (e) { return ''; }
 }

@@ -35,7 +35,8 @@
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
     previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
-    isMhtmlText, mhtmlToHtml, mhtmlNote, openArcEntry } from '../lib/preview.js';
+    isMhtmlText, mhtmlToHtml, mhtmlNote, openArcEntry, browserPack, noReaderPack,
+    singleGzName, gunzipBytes, textFromBytes, looksBinary } from '../lib/preview.js';
 import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
@@ -6287,7 +6288,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
            иначе нажатие на запись в беседе отвечало «не прочиталась», хотя
            в облаке та же запись открывается. */
         pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries) : null;
-        pvNote = '';
+        pvNote = pvPart && browserPack(fname)
+          ? 'Перечень показан не весь — кнопкой «Скачать архив в браузер» вверху откроются все записи.' : '';
       } else {
         pvEntries = []; pvUnpack = 0; pvPart = false; pvArc = null;
         pvNote = 'Перечень этого архива собрать не удалось — его можно скачать или открыть в официальном клиенте.';
@@ -6318,6 +6320,34 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
          оформление потеряно — говорим об этом прямо. */
       if (pvText && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
     } else {
+      /* Формат, который не разберёт никто: говорим сразу, без попыток. */
+      if (noReaderPack(fname)) {
+        pvText = ''; pvHtml = ''; pvMode = ''; pvEntries = []; pvArc = null; pvDl = null;
+        pvNote = 'Формат ' + String(fname).split('.').pop().toUpperCase()
+          + ' посмотреть нельзя — ни браузер, ни служба его не разбирают. Скачайте файл и откройте на устройстве.';
+        pv = Object.assign({}, pv, { busy: false });
+        return;
+      }
+      /* Обычный .gz — один сжатый файл, а не упаковка: разжимаем его здесь. */
+      if (singleGzName(fname)) {
+        let un = null;
+        try {
+          const r = await fetch(api.blobUrl(raw, fname, '', false), { credentials: 'same-origin' });
+          if (r.ok) un = await gunzipBytes(new Uint8Array(await r.arrayBuffer()));
+        } catch (e) { un = null; }
+        if (pv !== token) return;
+        if (un && !looksBinary(un)) {
+          pvText = textFromBytes(un); pvHtml = ''; pvMode = ''; pvNote = '';
+          pvEntries = []; pvArc = null; pvDl = null;
+          pv = Object.assign({}, pv, { busy: false });
+          return;
+        }
+        pvNote = un
+          ? 'Внутри сжатого файла не текст — скачайте его и откройте на устройстве.'
+          : 'Разжать этот файл здесь не получилось — скачайте его и откройте на устройстве.';
+        pv = Object.assign({}, pv, { busy: false });
+        return;
+      }
       /* Архив разбираем тем же общим разбором, что и в облаке: и перечень
          записей, и показ записи выглядят и работают одинаково. */
       if (isPackageName(fname)) {
@@ -6509,21 +6539,29 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       pvNote = r.kind === 'big'
         ? 'Запись крупная — показывать её здесь не станем. Скачать её можно кнопкой напротив.'
         : (r.kind === 'none'
-          ? (pvArcLocal ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
-            : 'Сначала скачайте архив в браузер — тогда эта запись откроется.')
+          ? (pvArcLocal
+            ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
+            : (browserPack(name)
+              ? 'Сначала скачайте архив в браузер — тогда эта запись откроется.'
+              : 'Эту запись здесь не открыть: скачайте архив и откройте на устройстве.'))
           : 'Внутри записи не текст — её можно скачать кнопкой напротив.');
       pv = Object.assign({}, pv);
       return;
     }
     const text = r.text || '';
-    if (!text || entryMode(name) === 'other') {
+    if (!text) {
       pvText = ''; pvHtml = ''; pvMode = ''; pvNote = '';
-      pvNote = text ? 'Внутри записи не текст — её можно скачать кнопкой напротив.'
-        : (pvArcLocal ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
-          : 'Сначала скачайте архив в браузер — тогда эту запись можно будет скачать.');
+      pvNote = pvArcLocal
+        ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
+        : (browserPack(name)
+          ? 'Сначала скачайте архив в браузер — тогда эту запись можно будет скачать.'
+          : 'Эту запись здесь не открыть: скачайте архив и откройте на устройстве.');
       pv = Object.assign({}, pv);
       return;
     }
+    /* Текст записи уже на руках — показываем его, даже если имя незнакомо
+       (например .js.map): раньше такая запись отвечала «внутри не текст»,
+       хотя содержимое было получено. */
     const m = entryMode(name);
     pvText = text;
     pvNote = '';
@@ -8247,7 +8285,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         {#if pv.items.length > 1}<span class="pv-count">{pv.index + 1} / {pv.items.length}</span>{/if}
         {#if pvMode === 'code' && pvLang()}<span class="pv-pages" title="Язык файла">{pvLang()}</span>{/if}
         {#if pvFileSize()}<span class="pv-pages">{sizeText(pvFileSize())}</span>{/if}
-        {#if pvArc || pvEntries.length || pvDl}
+        {#if (pvArc || pvEntries.length || pvDl) && browserPack(pvName()) && !singleGzName(pvName())}
           <button class="chip small" title={pvArcLocal
             ? 'Архив скачан в браузер: записи читаются здесь же'
             : 'Скачать весь архив в браузер: без этого часть записей не открыть'}

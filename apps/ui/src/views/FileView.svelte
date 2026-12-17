@@ -17,7 +17,7 @@
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
-    isMhtmlText, mhtmlToHtml, mhtmlNote } from '../lib/preview.js';
+    isMhtmlText, mhtmlToHtml, mhtmlNote, browserPack, noReaderPack, singleGzName, gunzipBytes } from '../lib/preview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions, refitDocxTables } from '../lib/docxpage.js';
   /* Ширина и «зажим» боковой панели — те же правила, что и в беседе. */
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
@@ -288,7 +288,9 @@
     if (!text) {
       entryNote = arcLocal
         ? 'Запись не прочиталась — её можно скачать кнопкой напротив.'
-        : 'Сначала скачайте архив в браузер — тогда эта запись откроется.';
+        : (browserPack(name)
+          ? 'Сначала скачайте архив в браузер — тогда эта запись откроется.'
+          : 'Эту запись здесь не открыть: скачайте архив и откройте на устройстве.');
       return;
     }
     entryNote = '';
@@ -338,7 +340,9 @@
       if (!u8) {
         entryNote = arcLocal
           ? 'Запись в архиве не нашлась.'
-          : 'Сначала скачайте архив в браузер — тогда эту запись можно будет скачать.';
+          : (browserPack(name)
+            ? 'Сначала скачайте архив в браузер — тогда эту запись можно будет скачать.'
+            : 'Эту запись здесь не открыть: скачайте архив и откройте на устройстве.');
         return;
       }
       const href = URL.createObjectURL(new Blob([u8], { type: 'application/octet-stream' }));
@@ -453,7 +457,11 @@
     zip = srv; entries = srv.entries; unpacked = srv.unpacked; part = srv.partial;
     zstack = []; zDepth = 0; zipPath = '';
     text = '';
-    note = srv.partial ? 'Часть архива не дошла — часть записей может не читаться.' : '';
+    note = srv.partial
+      ? (browserPack(name)
+        ? 'Перечень показан не весь — кнопкой «Скачать архив в браузер» вверху откроются все записи.'
+        : 'Часть архива не дошла — часть записей может не читаться.')
+      : '';
     busy = false;
   }
 
@@ -475,6 +483,39 @@
         if (full) { link = full; small = false; note = ''; }
         else if (small) note = 'Показана уменьшенная копия: сам файл служба пока не отдаёт.';
         else note = 'Показать файл не получилось — служба не дала ни адреса, ни копии.';
+        busy = false;
+        return;
+      }
+      /* Форматы, которые не разбирает никто: ни браузер, ни служба. Говорим
+         об этом сразу и качать архив в браузер не предлагаем — это не поможет. */
+      if (mode === 'archive' && noReaderPack(name)) {
+        busy = false; canTry = false;
+        note = 'Формат ' + (extOfName(name) || '').toUpperCase()
+          + ' посмотреть нельзя — ни браузер, ни служба его не разбирают. Скачайте файл и откройте на устройстве.';
+        return;
+      }
+      /* Обычный .gz — это один сжатый файл, а не упаковка: разжимаем его
+         прямо здесь и показываем содержимое. */
+      if (mode === 'archive' && singleGzName(name)) {
+        if (size && size > TOO_BIG) {
+          busy = false;
+          note = 'Файл крупный — целиком показывать его не станем. Скачать можно кнопкой вверху.';
+          return;
+        }
+        note = 'Разжимаем сжатый файл…';
+        await tick();
+        const l1 = await linkOf();
+        let un = null;
+        if (l1) {
+          try {
+            const rr = await fetch(l1, { credentials: 'same-origin' });
+            if (rr.ok) un = await gunzipBytes(new Uint8Array(await rr.arrayBuffer()));
+          } catch (e) { un = null; }
+        }
+        if (un && !looksBinary(un)) { text = textFromBytes(un); note = ''; busy = false; return; }
+        note = un
+          ? 'Внутри сжатого файла не текст — скачайте его и откройте на устройстве.'
+          : 'Разжать этот файл здесь не получилось — скачайте его и откройте на устройстве.';
         busy = false;
         return;
       }
@@ -734,7 +775,7 @@
     <span class="pv-name" title={name}>{name}</span>
     {#if mode === 'code' && lang}<span class="pv-pages" title="Язык файла">{lang}</span>{/if}
     {#if size}<span class="pv-pages">{humanSize(size)}</span>{/if}
-    {#if mode === 'archive' || entries.length}
+    {#if (mode === 'archive' || entries.length) && browserPack(name) && !singleGzName(name)}
       <button class="chip small" title={arcLocal
         ? 'Архив скачан в браузер: записи читаются здесь же'
         : 'Скачать весь архив в браузер: без этого часть записей не открыть'}
