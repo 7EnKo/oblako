@@ -99,6 +99,21 @@ export function browserPack(name) { return BROWSER_PACKS.indexOf(extOfName(name)
 export function noReaderPack(name) { return NO_READER_PACKS.indexOf(extOfName(name)) >= 0; }
 export function wholeOnlyPack(name) { return WHOLE_ONLY_PACKS.indexOf(extOfName(name)) >= 0; }
 
+/* Надписи, которые говорят «сейчас работаем». Одно правило на всё приложение:
+   и в облаке, и в беседе, и по публичной ссылке такую надпись показываем с
+   ходом загрузки — тем же крутящимся кольцом. Раньше панели писали просто
+   строку, и казалось, что страница встала. */
+const BUSY_NOTES = [
+  /^Читаем запись/, /^Читаем архив/, /^Читаем файл/, /^Открываем/, /^Смотрим, что в архиве/,
+  /^Собираем перечень/, /^Собираем оглавление/, /^Получаем файл/, /^Скачиваем архив/, /^Разбиваем документ/
+];
+export function busyNote(text) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  for (let i = 0; i < BUSY_NOTES.length; i++) if (BUSY_NOTES[i].test(s)) return true;
+  return false;
+}
+
 /* Обычный .gz — это один сжатый файл, а не упаковка: браузер разжимает его
    сам, поэтому содержимое можно показать прямо здесь. */
 export function singleGzName(name) {

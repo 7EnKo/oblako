@@ -32,6 +32,10 @@
     parseDocxOffThread, mountDocImages, releaseDocImages,
     quickDocText, renderPlain } from '../lib/docview.js';
   import ZipList from '../lib/ZipList.svelte';
+  /* Надпись о ходе работы и кнопка «Скачать архив в браузер» — общие детали
+     с показом в облаке: одна и та же разметка, одно и то же решение. */
+  import Busy from '../lib/Busy.svelte';
+  import ArcChip from '../lib/ArcChip.svelte';
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
     previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
@@ -8334,15 +8338,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         {#if pv.items.length > 1}<span class="pv-count">{pv.index + 1} / {pv.items.length}</span>{/if}
         {#if pvMode === 'code' && pvLang()}<span class="pv-pages" title="Язык файла">{pvLang()}</span>{/if}
         {#if pvFileSize()}<span class="pv-pages">{sizeText(pvFileSize())}</span>{/if}
-        {#if (pvArc || pvEntries.length || pvDl) && browserPack(pvName()) && !singleGzName(pvName())}
-          <button class="chip small" title={pvArcLocal
-            ? 'Архив скачан в браузер: записи читаются здесь же'
-            : 'Скачать весь архив в браузер: без этого часть записей не открыть'}
-                  onclick={grabArchive}>
-            {#if pvArcBusy && pvArcGot}Скачиваем: {pvArcPct ? pvArcPct + '% · ' : ''}{sizeText(pvArcGot)}
-            {:else if pvArcLocal}Архив скачан в браузер{:else}Скачать архив в браузер{/if}
-          </button>
-        {/if}
+        <ArcChip name={pvName()} hasArchive={!!pvArc} hasEntries={pvEntries.length > 0}
+                 local={pvArcLocal} busy={pvArcBusy} got={pvArcGot} pct={pvArcPct}
+                 on={grabArchive} />
         <span class="pv-tools">
           {#if pvHtml && pvMode === 'md'}
             <button class="chip small" title="Показать документ с разметкой или его исходный текст"
@@ -8424,14 +8422,14 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
               {/if}
             {/if}
             {#if !pvText && !pvHtml && pvNote}
-              <div class="mini" style="margin:12px 10px">{pvNote}</div>
+              <div class="mini" style="margin:12px 10px"><Busy text={pvNote} /></div>
             {/if}
           {:else if pvMode === 'docx' && pvBytes}
             {#if pvPageOn}
               <div class="docx-page" bind:this={pvPageEl}></div>
             {:else}
               <div class="doc-view" class:docx={pvMode === 'docx'} class:norev={!pvRevOn} bind:this={pvDocEl} onclick={docLink}>{@html pvHtml}</div>
-              {#if pvNote}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
+              {#if pvNote}<div class="mini" style="margin:8px 10px"><Busy text={pvNote} /></div>{/if}
               {#if pvPageReady && pvPageCount}
                 <div class="mini" style="margin:0 10px 10px">Страницы готовы: открыть их можно кнопкой «Как в Word» вверху.</div>
               {/if}
@@ -8448,7 +8446,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
               {#if pvSnap}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
               <pre class="code-view">{pvText || pvHtml}</pre>
             {/if}
-            {#if pvNote && !pvSnap}<div class="mini" style="margin:8px 10px">{pvNote}</div>{/if}
+            {#if pvNote && !pvSnap}<div class="mini" style="margin:8px 10px"><Busy text={pvNote} /></div>{/if}
             {#if pvMore}
               <div class="mini" style="margin:8px 10px 4px">
                 Прогружено {sizeText(pvMore)}{#if pvSize} из {sizeText(pvSize)}{/if}{#if pv.moreBusy} · догружаем…{:else} · дальше подгрузится само при прокрутке вниз{/if}
@@ -8460,18 +8458,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
               <div class="mini" style="margin:8px 10px 10px">Показан весь файл: {sizeText(pvSize)}{#if pvPageNote}{' · '}{pvPageNote}{/if}{' · '}конец файла</div>
             {/if}
           {:else if pvDl}
-            <div class="pv-note">{pvNote}</div>
+            <div class="pv-note"><Busy text={pvNote} /></div>
             {#if pvDl.busy}
-              <div class="mini" style="margin:10px">Скачиваем архив… {api.bytesText(pvDl.got)}{pvDl.total ? ' из ' + api.bytesText(pvDl.total) : ''}</div>
+              <div class="mini" style="margin:10px"><Busy text="Скачиваем архив…" /> {api.bytesText(pvDl.got)}{pvDl.total ? ' из ' + api.bytesText(pvDl.total) : ''}</div>
               <div style="margin:0 10px 12px;height:8px;border-radius:4px;background:rgba(255,255,255,.12);overflow:hidden">
                 <div style="height:100%;background:#4c9aff;transition:width .3s;width:{pvDl.total ? Math.min(100, Math.round(pvDl.got / pvDl.total * 100)) : 0}%"></div>
               </div>
             {:else}
-              <button class="chip" style="margin:8px 10px" onclick={pvUnpackGo}>Посмотреть со скачиванием</button>
+              <button class="chip" style="margin:8px 10px" onclick={pvUnpackGo}>Скачать архив в браузер</button>
               {#if pvDl.err}<div class="mini" style="margin:0 10px 12px">{pvDl.err}</div>{/if}
             {/if}
           {:else if pvNote}
-            <div class="pv-note">{pvNote}</div>
+            <div class="pv-note"><Busy text={pvNote} /></div>
           {/if}
         {:else if pv.busy}
           <div class="pv-note">Открываем…</div>

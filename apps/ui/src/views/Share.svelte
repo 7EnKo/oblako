@@ -2,6 +2,9 @@
   import { stopPropagation } from 'svelte/legacy';
 
   import { onMount } from 'svelte';
+  /* Надпись о ходе работы берём из общего места: та же анимация, что в
+     облаке и в беседе. */
+  import Busy from '../lib/Busy.svelte';
   import { base } from '$app/paths';
   import * as api from '../lib/api.js';
   import { sizeText } from '../lib/aiAttach.js';
@@ -47,6 +50,7 @@
   let site = $state('');
   let busy = $state(true);
   let inside = $state(false);
+  let tabBusy = $state(false);
   let note = $state('');
   let text = $state('');
   let entries = $state([]);
@@ -146,13 +150,15 @@
   async function openEntry(nm) {
     const entry = entries.filter((x) => x.name === nm)[0] || {};
     tab = nm;
-    if (!entry.text) { tabText = ''; return; }
+    if (!entry.text) { tabText = ''; tabBusy = false; return; }
+    tabBusy = true;
     tabText = 'Открываем…';
     try {
       const res = await fetch(api.pieceUrl(raw, name, nm), { credentials: 'same-origin' });
       const d = await res.json();
       tabText = (d && d.text) || 'Эту запись не покажем — её можно скачать.';
     } catch (e) { tabText = 'Запись не открылась.'; }
+    tabBusy = false;
   }
 
   function entryDownload(nm) {
@@ -184,7 +190,7 @@
 
     <div class="share-body" class:top={kind === 'text' || kind === 'archive'}>
       {#if busy}
-        <div class="share-note">Получаем файл…</div>
+        <div class="share-note"><Busy text="Получаем файл…" /></div>
       {:else if !raw}
         <div class="share-note">{note || 'Файл недоступен.'}</div>
       {:else if kind === 'image'}
@@ -197,7 +203,7 @@
         <iframe class="pdf-frame" src={src} title={name}></iframe>
       {:else if kind === 'text'}
         {#if inside}
-          <div class="share-note">Открываем файл…</div>
+          <div class="share-note"><Busy text="Открываем файл…" /></div>
         {:else if text}
           <pre class="code-view">{text}</pre>
           {#if next}
@@ -216,7 +222,7 @@
       {:else if kind === 'archive'}
         <div class="share-entries">
           {#if inside}
-            <div class="share-note">Смотрим, что в архиве…</div>
+            <div class="share-note"><Busy text="Смотрим, что в архиве…" /></div>
           {:else if entries.length}
             <div class="zip-head">В архиве записей: {entries.length}</div>
             {#each entries as e (e.name)}
@@ -230,7 +236,9 @@
                 </button>
               </div>
             {/each}
-            {#if tabText}<pre class="code-view">{tabText}</pre>{/if}
+            {#if tabText}
+              {#if tabBusy}<div class="share-note"><Busy text={tabText} /></div>{:else}<pre class="code-view">{tabText}</pre>{/if}
+            {/if}
           {:else}
             <div class="share-note">{note || 'Этот архив можно скачать.'}</div>
           {/if}

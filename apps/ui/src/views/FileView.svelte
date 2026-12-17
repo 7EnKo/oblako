@@ -14,6 +14,10 @@
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
     quickDocText, renderPlain } from '../lib/docview.js';
   import ZipList from '../lib/ZipList.svelte';
+  /* Надпись о ходе работы и кнопка «Скачать архив в браузер» — общие детали
+     с показом в беседе: одна и та же разметка, одно и то же решение. */
+  import Busy from '../lib/Busy.svelte';
+  import ArcChip from '../lib/ArcChip.svelte';
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
@@ -777,15 +781,9 @@
     <span class="pv-name" title={name}>{name}</span>
     {#if mode === 'code' && lang}<span class="pv-pages" title="Язык файла">{lang}</span>{/if}
     {#if size}<span class="pv-pages">{humanSize(size)}</span>{/if}
-    {#if (mode === 'archive' || entries.length) && browserPack(name) && !singleGzName(name)}
-      <button class="chip small" title={arcLocal
-        ? 'Архив скачан в браузер: записи читаются здесь же'
-        : 'Скачать весь архив в браузер: без этого часть записей не открыть'}
-              onclick={stopPropagation(grabArchive)}>
-        {#if arcBusy && arcGot}Скачиваем: {arcPct ? arcPct + '% · ' : ''}{humanSize(arcGot)}
-        {:else if arcLocal}Архив скачан в браузер{:else}Скачать архив в браузер{/if}
-      </button>
-    {/if}
+    <ArcChip name={name} hasArchive={mode === 'archive'} hasEntries={entries.length > 0}
+             local={arcLocal} busy={arcBusy} got={arcGot} pct={arcPct}
+             on={stopPropagation(grabArchive)} />
     {#if pageOn && pagesN > 1}<span class="pv-count">{page + 1} / {pagesN}</span>{/if}
     <span class="pv-tools">
       <button class="chip small" title="Поделиться файлом — ссылка открывается без пароля сайта"
@@ -889,9 +887,9 @@
       {:else if html}
         <div class="doc-view docx" class:norev={!revOn} onclick={docLink}>{@html html}</div>
       {:else}
-        <div class="pv-note">{note}</div>
+        <div class="pv-note"><Busy text={note} /></div>
       {/if}
-      {#if note && !pageOn}<div class="mini" style="margin:10px 2px 0">{note}</div>{/if}
+      {#if note && !pageOn}<div class="mini" style="margin:10px 2px 0"><Busy text={note} /></div>{/if}
     {:else if mode === 'md' && html}
       {#if showSrc}<pre class="code-view">{text}</pre>{:else}<div class="doc-view" onclick={docLink}>{@html html}</div>{/if}
     {:else if mode === 'code' && html}
@@ -919,8 +917,8 @@
           {/if}
         </div>
       {/if}
-      {#if note}<div class="mini" style="margin:10px 2px 0">{note}</div>{/if}
-      {#if entryNote}<div class="mini" style="margin:10px 2px 0">{entryNote}</div>{/if}
+      {#if note}<div class="mini" style="margin:10px 2px 0"><Busy text={note} /></div>{/if}
+      {#if entryNote}<div class="mini" style="margin:10px 2px 0"><Busy text={entryNote} /></div>{/if}
       {#if entryName && (entrySrc || entryFull)}
         <pre class="code-view">{entryText}</pre>
       {:else}
