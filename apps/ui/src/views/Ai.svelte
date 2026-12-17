@@ -36,7 +36,7 @@
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
     previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
     isMhtmlText, mhtmlToHtml, mhtmlNote, openArcEntry, browserPack, noReaderPack,
-    singleGzName, gunzipBytes, textFromBytes, looksBinary } from '../lib/preview.js';
+    singleGzName, gunzipBytes, textFromBytes, looksBinary, serverArc } from '../lib/preview.js';
 import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
@@ -5997,23 +5997,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* Перечень записей пришёл от помощника, а самого архива у нас нет: тогда и
      запись берём у него же — по одной, а не весь архив целиком. */
   function serverArcHandle(raw, fname, entries) {
-    return {
-      entries: entries || [], unpacked: 0, partial: false, whole: true, byServer: true,
-      readEntry: async (nm) => {
-        try {
-          const r = await fetch(api.pieceUrl(raw, fname, nm), { credentials: 'same-origin' });
-          const j = await r.json();
-          if (j && j.kind === 'text' && typeof j.text === 'string') return new TextEncoder().encode(j.text);
-        } catch (e) { /* ниже отдадим «не прочиталась» */ }
-        return null;
-      },
-      /* Порядок доводов именно такой: адрес, имя архива, имя записи, признак
-         «это скачивание». Перепутаешь — служба ищет в архиве запись с именем
-         самого архива и отвечает «запись не нашлась». */
-      entryUrl: (nm) => api.blobUrl(raw, fname, nm, true)
-    };
+    /* Запись берём тем же общим устройством, что и в облаке: спросить у
+       помощника про одну запись, а если он не ответил — достать её из самого
+       архива, взятого в браузер. Раньше ожидание ответа не имело предела, и
+       панель навсегда оставалась на «Читаем запись…». */
+    return serverArc({
+      entries: entries || [],
+      pieceUrl: (nm) => api.pieceUrl(raw, fname, nm),
+      entryUrl: (nm) => api.blobUrl(raw, fname, nm, true),
+      selfUrl: api.blobUrl(raw, fname, '', false),
+      maxSelf: ARCH_SELF_MAX
+    });
   }
-
   /* Скачать архив в браузер — по явной просьбе человека и с показом хода,
      как при загрузке файла в облако. Пока архив не скачан, записи, которые
      нельзя выдать по частям, открыть нечем. */
@@ -6521,8 +6516,21 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pvText = ''; pvHtml = ''; pvMode = '';
     pvNote = 'Читаем запись…';
     pv = Object.assign({}, pv);
-    const r = await openArcEntry(pvArc, entry, name).catch(() => ({ kind: 'none' }));
+    const r = await Promise.race([
+      openArcEntry(pvArc, entry, name).catch(() => ({ kind: 'none' })),
+      new Promise((done) => setTimeout(() => done({ kind: 'slow' }), 60000))
+    ]);
     if (token !== pv) return;
+    if (r.kind === 'slow') {
+      /* Ответа нет уже минуту — не держим человека в ожидании: говорим прямо
+         и предлагаем то, что точно сработает. */
+      pvText = ''; pvHtml = ''; pvMode = '';
+      pvNote = browserPack(name)
+        ? 'Запись не открылась — ждём ответа слишком долго. Скачайте архив в браузер: записи откроются здесь же.'
+        : 'Запись не открылась — ждём ответа слишком долго. Скачать её можно кнопкой напротив.';
+      pv = Object.assign({}, pv);
+      return;
+    }
     /* Упаковка внутри упаковки открывается своим перечнем записей — с кнопкой
        возврата к прежнему, — а не разбором её байтов в текст. */
     if (r.kind === 'archive') {

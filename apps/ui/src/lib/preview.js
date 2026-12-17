@@ -306,6 +306,83 @@ export async function entryTextNow(handle, entry, nm, limit) {
   return t;
 }
 
+/* ---------- ответ помощника про одну запись ----------
+
+   Помощник отвечает про запись по-разному: иногда называет вид («text»),
+   иногда просто кладёт текст в поле. Раньше строка вида была обязательной,
+   и на втором ответе запись отвечала «не прочиталась» — хотя текст был на
+   руках. Теперь текст берём в любом виде. */
+export function pieceTextOf(j) {
+  if (!j || typeof j !== 'object') return '';
+  if (typeof j.text === 'string' && j.text) return j.text;
+  if (typeof j.body === 'string' && j.body) return j.body;
+  return '';
+}
+
+/* Помощник отвечает быстро, но бывает и так, что ответа нет вовсе — а панель
+   всё это время стоит на «Читаем запись…». Поэтому у каждого обращения есть
+   отсечка по времени: не дождались — идём другим путём. */
+export async function fetchTimed(url, ms, opts) {
+  const o = opts || {};
+  const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+  const timer = setTimeout(() => { try { if (ctl) ctl.abort(); } catch (e) { } }, Number(ms) || 20000);
+  try {
+    return await fetch(url, Object.assign({ credentials: 'same-origin' }, o, ctl ? { signal: ctl.signal } : {}));
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchJsonTimed(url, ms, opts) {
+  const r = await fetchTimed(url, ms, opts);
+  if (!r || !r.ok) return null;
+  try { return await r.json(); } catch (e) { return null; }
+}
+
+/* Перечень записей пришёл от помощника, а самого архива у нас нет — и запись
+   берём у него же, по одной. Если помощник молчит или отвечает «нельзя»,
+   достаём запись из самого архива, взятого в браузер: тем же общим разбором,
+   что и в облаке. Так запись открывается одинаково везде, а не только по
+   публичной ссылке. */
+export function serverArc(opts) {
+  const o = opts || {};
+  const entries = o.entries || [];
+  const enc = (t) => new TextEncoder().encode(t);
+  let self = null;
+  let selfTried = false;
+  async function selfEntry() {
+    if (self || selfTried || !o.selfUrl) return self;
+    selfTried = true;
+    const r = await fetchTimed(o.selfUrl, Number(o.selfMs) || 30000);
+    if (!r || !r.ok) return null;
+    let buf = null;
+    try { buf = await r.arrayBuffer(); } catch (e) { buf = null; }
+    const max = Number(o.maxSelf) || 64 * 1024 * 1024;
+    if (!buf || !buf.byteLength || buf.byteLength > max || !looksArchive(buf)) return null;
+    try { self = await readArchive(buf, o.arcOpts || {}); } catch (e) { self = null; }
+    return self;
+  }
+  return {
+    entries: entries, unpacked: o.unpacked || 0, partial: !!o.partial,
+    whole: o.whole === undefined ? !o.partial : !!o.whole, byServer: true,
+    readEntry: async (nm) => {
+      const j = await fetchJsonTimed(o.pieceUrl(nm), Number(o.pieceMs) || 20000);
+      const t = pieceTextOf(j);
+      if (t) return enc(t);
+      const mine = await selfEntry();
+      if (mine && mine.readEntry) {
+        try { return await mine.readEntry(nm); } catch (e) { return null; }
+      }
+      return null;
+    },
+    entryUrl: o.entryUrl ? (nm) => o.entryUrl(nm) : undefined,
+    /* Готовый свой разбор архива — снаружи видно, что файл уже взят целиком. */
+    local: () => self
+  };
+}
+
 /* ---------- запись внутри архива ----------
 
    Как показывать запись, решают её собственные байты, а не имя: имя врёт

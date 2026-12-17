@@ -17,7 +17,8 @@
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
-    isMhtmlText, mhtmlToHtml, mhtmlNote, browserPack, noReaderPack, singleGzName, gunzipBytes } from '../lib/preview.js';
+    isMhtmlText, mhtmlToHtml, mhtmlNote, browserPack, noReaderPack, singleGzName, gunzipBytes,
+    serverArc as makeServerArc } from '../lib/preview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions, refitDocxTables } from '../lib/docxpage.js';
   /* Ширина и «зажим» боковой панели — те же правила, что и в беседе. */
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
@@ -263,7 +264,18 @@
        сам текст: убираем её, чтобы за неё не приняли показ записи. */
     if (e.text === true) e.text = '';
     entryNote = 'Читаем запись…';
-    const r = await openArcEntry(zip, e, nm).catch(() => ({ kind: 'none' }));
+    const r = await Promise.race([
+      openArcEntry(zip, e, nm).catch(() => ({ kind: 'none' })),
+      new Promise((done) => setTimeout(() => done({ kind: 'slow' }), 60000))
+    ]);
+    if (entryName !== nm) return;
+    if (r.kind === 'slow') {
+      entryText = '';
+      entryNote = browserPack(name)
+        ? 'Запись не открылась — ждём ответа слишком долго. Скачайте архив в браузер: записи откроются здесь же.'
+        : 'Запись не открылась — ждём ответа слишком долго. Скачать её можно кнопкой напротив.';
+      return;
+    }
     /* Упаковка внутри упаковки: открываем её так же, как отдельный архив, —
        своим перечнем записей и кнопкой «назад» к прежней. */
     if (r.kind === 'archive') {
@@ -430,27 +442,16 @@
       const res = await fetch(api.inspectUrl(raw, name), { credentials: 'same-origin' });
       const d = await res.json();
       if (!d || d.error || d.kind !== 'zip' || !(d.entries || []).length) return null;
-      return {
+      /* Запись читаем тем же общим устройством, что и в беседе: спросить у
+         помощника про одну запись, а если он не ответил вовремя — достать её
+         из самого архива, взятого в браузер. */
+      return makeServerArc({
         entries: d.entries, unpacked: d.unpacked || 0, partial: !!d.partial, whole: !d.partial,
-        byServer: true,
-        /* Байты записи берём у помощника: он читает только нужный кусок, а не
-           весь архив. Не вышло — отдаём «не прочиталась», не выдумываем вид. */
-        readEntry: async (nm) => {
-          try {
-            const r = await fetch(api.pieceUrl(raw, name, nm), { credentials: 'same-origin' });
-            const j = await r.json();
-            if (j && j.kind === 'text' && typeof j.text === 'string') {
-              return new TextEncoder().encode(j.text);
-            }
-          } catch (e) { /* ниже отдадим «не прочиталась» */ }
-          return null;
-        },
-        /* Скачать запись можно и напрямую: помощник сам достанет её из архива.
-           Порядок доводов именно такой: адрес, имя архива, имя записи, признак
-           «это скачивание». Перепутаешь — служба ищет в архиве запись с именем
-           «true» и отвечает «запись не нашлась». */
-        entryUrl: (nm) => api.blobUrl(raw, name, nm, true)
-      };
+        pieceUrl: (nm) => api.pieceUrl(raw, name, nm),
+        entryUrl: (nm) => api.blobUrl(raw, name, nm, true),
+        selfUrl: api.blobUrl(raw, name, '', false),
+        maxSelf: TOO_BIG_ARCHIVE
+      });
     } catch (e) { return null; }
   }
   function showServerArc(srv) {

@@ -193,6 +193,8 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .i-file{background:#6b7688;color:#e8edf5}
 
 /* ---------- низ ---------- */
+.more-bar{display:flex;align-items:center;gap:10px;justify-content:space-between;margin:14px 2px 26px;padding:10px 12px;background:var(--panel-2);border:1px solid var(--line);border-radius:12px}
+.more-bar .mini{color:var(--text-2)}
 .dock{position:fixed;left:50%;transform:translateX(-50%);bottom:20px;display:flex;align-items:center;gap:8px;background:var(--panel-3);border:1px solid var(--line-2);border-radius:14px;padding:8px;box-shadow:var(--shadow);z-index:20;max-width:calc(100vw - 40px)}
 .dock .count{font-size:13px;color:var(--text-2);padding:0 8px;white-space:nowrap}
 .dock .btn{padding:8px 12px;border-radius:9px;background:var(--panel-2);border:1px solid var(--line);font-size:13px}

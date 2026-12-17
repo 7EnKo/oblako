@@ -105,22 +105,67 @@
   /* Какой объект сейчас показывает свои действия (на телефоне — по значку «⋯»). */
   let actOpen = $state(null);
 
+  /* Служба отдаёт объекты папки страницами по двести штук. Раньше мы
+     показывали только первую страницу — из-за этого в папке «не находилось»
+     ничего старше двухсот объектов (например, служебных архивов). Теперь
+     после первой страницы досматриваем следующие сами, а очень большие папки
+     останавливаем и догружаем по кнопке. */
+  const LIST_NUM = 200;
+  const LIST_AUTO_MAX = 4000;
+  let moreBusy = $state(false);
+  let moreLeft = $state(false);
+  let loadToken = 0;
+
+  function fetchPage(p) {
+    const opt = { page: p, num: LIST_NUM };
+    return trash ? api.recycleList(opt) : (favorites ? api.favorites(opt) : api.list(dir, opt));
+  }
+
   async function load() {
     loading = true;
     error = '';
     notice = '';
+    moreLeft = false;
+    moreBusy = false;
+    const my = ++loadToken;
     /* Отметки сохраняются и при переходе между папками: набор можно собрать
        сразу в нескольких папках и закрепить одним действием. Снимает его сам
        человек («Снять выбор»), либо это делают завершённые дела над набором. */
     try {
-      items = trash ? await api.recycleList() : (favorites ? await api.favorites() : await api.list(dir));
+      items = await fetchPage(1);
       markAttached(items);
       pickRemember();
+      /* Первая страница пришла полной — значит, дальше есть ещё. */
+      if (items.length >= LIST_NUM) { moreLeft = true; loadMore(my); }
     } catch (e) {
       error = e && e.message ? e.message : 'Не удалось получить список';
       items = [];
     }
     loading = false;
+  }
+
+  /* Следующие страницы: сначала сами, пока они приходят полными; очень
+     большие папки останавливаем и показываем кнопку «Показать ещё». Заодно
+     следим, что папка не сменилась, — иначе список смешался бы. */
+  async function loadMore(my) {
+    const guard = my || loadToken;
+    if (moreBusy || !moreLeft || guard !== loadToken) return;
+    moreBusy = true;
+    let page = Math.floor(items.length / LIST_NUM) + 1;
+    try {
+      while (moreLeft && guard === loadToken && items.length < LIST_AUTO_MAX) {
+        const got = await fetchPage(page);
+        if (!got.length) { moreLeft = false; break; }
+        const seen = new Set(items.map((i) => String(i.fs_id)));
+        items = items.concat(got.filter((i) => !seen.has(String(i.fs_id))));
+        page += 1;
+        if (got.length < LIST_NUM) moreLeft = false;
+        else await new Promise((r) => setTimeout(r, 80));   /* не частим с запросами */
+      }
+    } catch (e) {
+      notice = 'Дальше список не подгрузился: ' + (e && e.message ? e.message : 'связь оборвалась') + '.';
+    }
+    moreBusy = false;
   }
 
 
@@ -1257,6 +1302,18 @@
           </div>
         </div>
       {/each}
+    </div>
+  {/if}
+
+  {#if !loading && !error && items.length}
+    <div class="more-bar">
+      <span class="mini">
+        Показано объектов: {items.length}{#if moreBusy} · подгружаем остальные…{/if}{#if moreLeft && !moreBusy} · есть ещё{/if}
+      </span>
+      {#if moreLeft && !moreBusy}
+        <button class="chip act-add" onclick={() => loadMore()}
+                title="Показать следующие объекты этой папки">Показать ещё {LIST_NUM}</button>
+      {/if}
     </div>
   {/if}
 
