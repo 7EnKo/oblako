@@ -5348,6 +5348,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let pvSnap = $state(false);   // снимок веб-страницы, у которого не хватает частей
   let pvMhtml = false;  // снимок одним файлом (mhtml), развёрнутый в страницу
   let pvNote = $state('');      // пояснение, если посмотреть нельзя
+  let pvEntry = $state('');     // имя записи, которую сейчас читаем (как в облаке)
   let pvArc = null;     // разбор архива: из него дочитываем запись по требованию
   let pvStack = [];     // раскрытые упаковки: верхняя — открытая сейчас
   let pvDepth = $state(0);   // сколько упаковок раскрыто — для кнопки «назад»
@@ -5601,6 +5602,24 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     }
     if (!raw) raw = src.preview || src.url || '';
     return raw || '';
+  }
+
+  /* Своя ссылка на тот же файл из облака.
+
+     У вложения беседы служба часто не может взять файл по его адресу — её
+     ответ так и звучит: «файл не скачался». Из-за этого архив в беседе не
+     открывался вовсе, хотя в облаке тот же самый файл открывается: там ссылку
+     берут из своего облака, а не из вложения. Берём её так же — и тогда в
+     беседе архив открывается ровно так же, как в облаке. */
+  async function ownRawOf(fn, size) {
+    try {
+      const own = await api.findOwnFile(fn, size || 0);
+      if (own && own.fs_id) {
+        const link = await api.downloadLink(own.fs_id);
+        if (link && link !== '#') return link;
+      }
+    } catch (e) { api.tlog('своё облако для архива не ответило:', String((e && e.message) || e)); }
+    return '';
   }
 
   /* Читаем текст сами — тем же путём, что и сайт. Так открываются файлы,
@@ -5996,13 +6015,14 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
 
   /* Перечень записей пришёл от помощника, а самого архива у нас нет: тогда и
      запись берём у него же — по одной, а не весь архив целиком. */
-  function serverArcHandle(raw, fname, entries) {
+  function serverArcHandle(raw, fname, entries, size) {
     /* Запись берём тем же общим устройством, что и в облаке: спросить у
        помощника про одну запись, а если он не ответил — достать её из самого
        архива, взятого в браузер. Раньше ожидание ответа не имело предела, и
        панель навсегда оставалась на «Читаем запись…». */
     return serverArc({
       entries: entries || [],
+      size: Number(size) || 0,
       pieceUrl: (nm) => api.pieceUrl(raw, fname, nm),
       entryUrl: (nm) => api.blobUrl(raw, fname, nm, true),
       selfUrl: api.blobUrl(raw, fname, '', false),
@@ -6236,6 +6256,22 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       } catch (e) { data = null; }
     }
     if (pv !== token) return;
+    /* Архив открываем по своей ссылке из облака, а не по адресу вложения:
+       адрес вложения служба часто взять не может, и тогда архив в беседе не
+       показывался, хотя в облаке тот же файл открывается. */
+    if (isPackageName(fname)) {
+      const own = await ownRawOf(fname, (f && f.size) || 0);
+      if (pv !== token) return;
+      if (own && own !== raw) {
+        let d2 = null;
+        try {
+          const res2 = await fetch(api.inspectUrl(own, fname), { credentials: 'same-origin' });
+          d2 = await res2.json();
+        } catch (e) { d2 = null; }
+        if (pv !== token) return;
+        if (d2 && !d2.error) { data = d2; raw = own; }
+      }
+    }
     if (!raw) {
       /* Ни адреса, ни ссылки служба не дала — честно говорим об этом. */
       pvNote = 'Онлайн-просмотр такого файла недоступен — скачайте его и откройте на устройстве.';
@@ -6282,7 +6318,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         /* Записи пришли от помощника — и открывать их надо тоже через него:
            иначе нажатие на запись в беседе отвечало «не прочиталась», хотя
            в облаке та же запись открывается. */
-        pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries) : null;
+        pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries, data.size) : null;
         pvNote = pvPart && browserPack(fname)
           ? 'Перечень показан не весь — кнопкой «Скачать архив в браузер» вверху откроются все записи.' : '';
       } else {
@@ -6494,7 +6530,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         pvEntries = s.entries || [];
         pvUnpack = s.unpacked || 0;
         pvPart = false;
-        pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries) : null;
+        pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries, (s && s.total) || 0) : null;
         pvNote = pvEntries.length ? '' : 'Архив пуст.';
         pvDl = null;
         return;
@@ -6508,6 +6544,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const entry = (pvEntries.filter((x) => x.name === name)[0]) || {};
     const token = pv;
     pvTab = name;
+    pvEntry = name;
     /* Запись показываем тем же общим правилом, что и в облаке: вид записи
        решают её собственные байты, а не имя. Мелкие записи прочитаны при
        разборе архива, остальные дочитываем из самого архива — но только
@@ -6518,9 +6555,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pv = Object.assign({}, pv);
     const r = await Promise.race([
       openArcEntry(pvArc, entry, name).catch(() => ({ kind: 'none' })),
-      new Promise((done) => setTimeout(() => done({ kind: 'slow' }), 60000))
+      new Promise((done) => setTimeout(() => done({ kind: 'slow' }), 120000))
     ]);
-    if (token !== pv) return;
+    /* Итог принимаем по имени записи — как это делает показ в облаке. Раньше
+       сверяли «отпечаток» панели: пока запись читалась, панель успевала
+       обновиться, готовый текст выбрасывался, и на экране оставалось
+       «Читаем запись…». */
+    if (pvEntry !== name) return;
     if (r.kind === 'slow') {
       /* Ответа нет уже минуту — не держим человека в ожидании: говорим прямо
          и предлагаем то, что точно сработает. */

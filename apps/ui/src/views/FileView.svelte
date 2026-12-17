@@ -266,7 +266,7 @@
     entryNote = 'Читаем запись…';
     const r = await Promise.race([
       openArcEntry(zip, e, nm).catch(() => ({ kind: 'none' })),
-      new Promise((done) => setTimeout(() => done({ kind: 'slow' }), 60000))
+      new Promise((done) => setTimeout(() => done({ kind: 'slow' }), 120000))
     ]);
     if (entryName !== nm) return;
     if (r.kind === 'slow') {
@@ -447,6 +447,7 @@
          из самого архива, взятого в браузер. */
       return makeServerArc({
         entries: d.entries, unpacked: d.unpacked || 0, partial: !!d.partial, whole: !d.partial,
+        size: Number(d.size) || Number(item && item.size) || 0,
         pieceUrl: (nm) => api.pieceUrl(raw, name, nm),
         entryUrl: (nm) => api.blobUrl(raw, name, nm, true),
         selfUrl: api.blobUrl(raw, name, '', false),

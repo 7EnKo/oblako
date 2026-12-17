@@ -341,6 +341,30 @@ export async function fetchJsonTimed(url, ms, opts) {
   try { return await r.json(); } catch (e) { return null; }
 }
 
+/* Байты по адресу — с отсечкой по времени, которая покрывает и само тело
+   ответа, а не только его начало.
+
+   В этом вся разница с публичной ссылкой: она просто ждёт ответа столько,
+   сколько нужно, и показывает ход загрузки. Панель же раньше обрывала чтение
+   на середине: ответ приходил, начиналось скачивание файла, и оно висело без
+   всякого срока — а на экране так и оставалось «Читаем запись…». Теперь у
+   всего скачивания есть срок, после которого мы честно говорим, что вышло. */
+export async function fetchBytesTimed(url, ms, opts) {
+  const o = opts || {};
+  const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+  const timer = setTimeout(() => { try { if (ctl) ctl.abort(); } catch (e) { } }, Number(ms) || 90000);
+  try {
+    const r = await fetch(url, Object.assign({ credentials: 'same-origin' }, o, ctl ? { signal: ctl.signal } : {}));
+    if (!r || !r.ok) return null;
+    const b = await r.arrayBuffer();
+    return (b && b.byteLength) ? b : null;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* Перечень записей пришёл от помощника, а самого архива у нас нет — и запись
    берём у него же, по одной. Если помощник молчит или отвечает «нельзя»,
    достаём запись из самого архива, взятого в браузер: тем же общим разбором,
@@ -355,13 +379,25 @@ export function serverArc(opts) {
   async function selfEntry() {
     if (self || selfTried || !o.selfUrl) return self;
     selfTried = true;
-    const r = await fetchTimed(o.selfUrl, Number(o.selfMs) || 30000);
-    if (!r || !r.ok) return null;
-    let buf = null;
-    try { buf = await r.arrayBuffer(); } catch (e) { buf = null; }
+    /* Скачиваем архив со сроком, который покрывает и тело ответа: иначе
+       чтение повисает на середине и панель стоит на «Читаем запись…». */
+    const buf = await fetchBytesTimed(o.selfUrl, Number(o.selfMs) || 90000);
     const max = Number(o.maxSelf) || 64 * 1024 * 1024;
-    if (!buf || !buf.byteLength || buf.byteLength > max || !looksArchive(buf)) return null;
-    try { self = await readArchive(buf, o.arcOpts || {}); } catch (e) { self = null; }
+    if (!buf || buf.byteLength > max || !looksArchive(buf)) return null;
+    /* Неполный архив не разбираем: у обрезанной упаковки нет конца, и разбор
+       ждёт остатка вечно — именно из-за этого панель застывала на «Читаем
+       запись…». Знаем заявленный размер — сверяемся с ним. */
+    const want = Number(o.size) || 0;
+    if (want && buf.byteLength < want * 0.98) return null;
+    /* И у самого разбора есть срок: каким бы ни был архив, ждать его вечно
+       в панели нельзя. */
+    try {
+      self = await Promise.race([
+        readArchive(buf, o.arcOpts || {}),
+        new Promise((done) => setTimeout(() => done(null), Number(o.readMs) || 45000))
+      ]);
+    } catch (e) { self = null; }
+    if (!self || !self.entries || !self.entries.length) self = null;
     return self;
   }
   return {
