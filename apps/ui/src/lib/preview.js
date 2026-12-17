@@ -380,6 +380,153 @@ export async function fetchBytesTimed(url, ms, opts) {
   }
 }
 
+/* ---------- чтение записи из упаковки по частям ----------
+
+   Служба умеет отдавать часть файла, а её перечень записей уже говорит, где
+   запись лежит и сколько занимает в сжатом виде. Значит, запись можно взять
+   одну — кусками, с показом хода, — вместо того чтобы тянуть в браузер весь
+   архив (иногда в сотни мегабайт ради файла в несколько мегабайт). */
+
+/* Байты куска файла. Если служба части не умеет (ответ 200 вместо 206),
+   возвращаем ничего: тянуть весь архив ради одной записи мы не станем. */
+async function rangeBytes(url, from, to, ms) {
+  const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+  const timer = setTimeout(() => { try { if (ctl) ctl.abort(); } catch (e) { } }, Number(ms) || 30000);
+  try {
+    const r = await fetch(url, {
+      headers: { Range: 'bytes=' + from + '-' + to },
+      credentials: 'same-origin',
+      ...(ctl ? { signal: ctl.signal } : {})
+    });
+    if (!r || r.status !== 206) {
+      try { if (r && r.body && r.body.cancel) r.body.cancel(); } catch (e) { }
+      return null;
+    }
+    const b = new Uint8Array(await r.arrayBuffer());
+    return b.length ? b : null;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* Разжать запись, сжатую обычным способом (deflate). В браузере для этого
+   есть своё средство — тянет оно быстро и без сторонних библиотек. */
+async function inflateRaw(bytes) {
+  if (typeof DecompressionStream !== 'function') return null;
+  const kinds = ['deflate-raw', 'deflate'];
+  for (let i = 0; i < kinds.length; i++) {
+    try {
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(kinds[i]));
+      const buf = await new Response(stream).arrayBuffer();
+      if (buf && buf.byteLength) return new Uint8Array(buf);
+    } catch (e) { /* пробуем следующий вид */ }
+  }
+  return null;
+}
+
+/* Сколько всего позволено взять одной записью. */
+export const PART_MAX = 48 * 1024 * 1024;
+
+/* Прочитать запись упаковки по частям. Возвращаем её байты или ничего:
+   «ничего» значит, что этим путём запись не взять — пусть решают другие. */
+export async function readZipEntryByParts(url, rec, opts) {
+  const o = opts || {};
+  if (!url || !rec) return null;
+  const off = Number(rec.off) || 0;
+  const csize = Number(rec.csize) || 0;
+  const size = Number(rec.size) || 0;
+  const method = Number(rec.method);
+  const cap = Number(o.maxPart) || PART_MAX;
+  /* Запись должна быть сжата понятным способом и не быть исполинской:
+     7z, rar и прочие упаковки так не читаются, и обещать это не станем. */
+  if (!(csize > 0) || csize > cap) return null;
+  if (size && size > cap) return null;
+  if (method !== 0 && method !== 8) return null;
+  /* Смещение записи в перечне указывает на её заголовок; сами данные идут
+     сразу за ним. Заголовок короткий — берём его отдельно. */
+  const head = await rangeBytes(url, off, off + 29, o.ms || 30000);
+  if (!head || head.length < 30) return null;
+  if (!(head[0] === 0x50 && head[1] === 0x4b && head[2] === 3 && head[3] === 4)) return null;
+  const nl = head[26] | (head[27] << 8);
+  const el = head[28] | (head[29] << 8);
+  const start = off + 30 + nl + el;
+  /* Данные забираем частями: так видно ход, и страница не держит в памяти
+     весь архив. */
+  const chunk = Number(o.chunk) || 4 * 1024 * 1024;
+  const parts = [];
+  let got = 0;
+  while (got < csize) {
+    const a = start + got;
+    const b = Math.min(start + csize - 1, a + chunk - 1);
+    const bit = await rangeBytes(url, a, b, o.ms || 30000);
+    if (!bit || !bit.length) return null;
+    parts.push(bit);
+    got += bit.length;
+    if (o.onPart) { try { o.onPart(got, csize); } catch (e) { } }
+  }
+  const all = new Uint8Array(csize);
+  let at = 0;
+  for (let i = 0; i < parts.length; i++) { all.set(parts[i], at); at += parts[i].length; }
+  if (method === 0) return all;
+  return await inflateRaw(all);
+}
+
+/* ---------- уже загруженная копия записи ----------
+
+   Если запись уже показывали, её содержимое у нас в руках. Скачивание берёт
+   именно эту копию: ходить в службу второй раз и тянуть тот же файл заново
+   незачем — человек уже видел этот файл на экране. */
+const entryCopies = new Map();
+const COPY_KEEP = 4;
+const COPY_MAX = 24 * 1024 * 1024;     /* больше этого копию не держим */
+const copyKey = (nm, size) => String(nm) + '\u0000' + String(size || 0);
+
+export function keepEntryCopy(nm, data, size) {
+  if (!nm || data === null || data === undefined) return;
+  const key = copyKey(nm, size);
+  if (entryCopies.has(key)) entryCopies.delete(key);
+  entryCopies.set(key, data);
+  while (entryCopies.size > COPY_KEEP) {
+    const first = entryCopies.keys().next();
+    if (first.done) break;
+    entryCopies.delete(first.value);
+  }
+}
+
+/* Сохранить уже загруженную копию записи. true — копия была и ушла к человеку. */
+export function saveEntryCopy(nm, fileName, size) {
+  const data = entryCopies.get(copyKey(nm, size));
+  if (data === null || data === undefined) return false;
+  let blob = null;
+  try {
+    blob = (typeof data === 'string')
+      ? new Blob([data], { type: 'text/plain;charset=utf-8' })
+      : new Blob([data], { type: 'application/octet-stream' });
+  } catch (e) { return false; }
+  try {
+    const href = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = fileName || 'запись';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(href); } catch (e) { } }, 8000);
+    return true;
+  } catch (e) { return false; }
+}
+
+/* Запись из перечня по её имени внутри архива. */
+function entryFor(entries, nm) {
+  const list = entries || [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && String(list[i].name) === String(nm)) return list[i];
+  }
+  return null;
+}
+
 /* Перечень записей пришёл от помощника, а самого архива у нас нет — и запись
    берём у него же, по одной. Если помощник молчит или отвечает «нельзя»,
    достаём запись из самого архива, взятого в браузер: тем же общим разбором,
@@ -391,6 +538,9 @@ export function serverArc(opts) {
   const enc = (t) => new TextEncoder().encode(t);
   let self = null;
   let selfTried = false;
+  /* Записи, взятые целиком: так скачивание знает, что у него на руках готовая
+     копия, а не обрывок. */
+  const fullNames = new Set();
   async function selfEntry() {
     if (self || selfTried || !o.selfUrl) return self;
     selfTried = true;
@@ -422,12 +572,29 @@ export function serverArc(opts) {
       const j = await fetchJsonTimed(o.pieceUrl(nm), Number(o.pieceMs) || 20000);
       const t = pieceTextOf(j);
       if (t) return enc(t);
+      /* Помощник читать запись отказался. Тогда берём её из самого архива —
+         но не целиком, а только эту запись, по частям: тот же адрес архива,
+         по которому идёт показ, отдаёт любую его часть. Перечень записей уже
+         содержит всё нужное: где запись лежит и сколько занимает. */
+      const rec = entryFor(o.entries, nm);
+      if (rec && o.selfUrl) {
+        const byParts = await readZipEntryByParts(o.selfUrl, rec, {
+          onPart: o.onPart,
+          maxPart: o.maxPart,
+          ms: Number(o.partMs) || 30000
+        });
+        if (byParts && byParts.length) {
+          fullNames.add(String(nm));
+          return byParts;
+        }
+      }
       const mine = await selfEntry();
       if (mine && mine.readEntry) {
         try { return await mine.readEntry(nm); } catch (e) { return null; }
       }
       return null;
     },
+    full: (nm) => fullNames.has(String(nm)),
     entryUrl: o.entryUrl ? (nm) => o.entryUrl(nm) : undefined,
     /* Готовый свой разбор архива — снаружи видно, что файл уже взят целиком. */
     local: () => self
@@ -483,6 +650,10 @@ export async function openArcEntry(handle, entry, nm, opts) {
   let bytes = null;
   try { bytes = await handle.readEntry(nm); } catch (e) { bytes = null; }
   if (!bytes || !bytes.length) return { kind: 'none', size: size };
+  /* Запись уже у нас в руках — придерживаем её: скачивание возьмёт эту же
+     копию и в службу за тем же файлом больше не пойдёт. Обрывок не держим. */
+  const done = handle.full ? !!handle.full(nm) : true;
+  if (done && bytes.length <= COPY_MAX) keepEntryCopy(nm, bytes, size);
   /* Вид записи виден по самим байтам — разбирать её в строку для этого не надо. */
   const k = entryKind(bytes);
   if (k === 'archive') {
@@ -520,6 +691,26 @@ export function renderEntryHtml(text, name) {
 
 /* Целиком ли архив: проверка по байтам — тем же правилом, что и в службе. */
 export { zipWhole };
+
+/* ---------- надписи про неполный перечень ----------
+
+   Раньше эта надпись была записана в каждой панели своими словами, и по ней
+   было непонятно ни что случилось, ни что делать. Теперь она одна на всех —
+   и в облаке, и в беседе, и на странице ссылки: говорим прямо, чего не хватает,
+   почему и какую кнопку нажать. */
+export function partialListNote(name) {
+  return browserPack(name)
+    ? 'Показаны не все записи: у крупного архива перечень читается не до конца. Нажмите «Скачать архив в браузер» ниже — тогда появятся все записи.'
+    : 'Показаны не все записи: перечень читается не до конца, а тащить такой архив в браузер целиком нельзя. Скачайте файл и откройте его на устройстве.';
+}
+
+/* Архив пришёл не целиком: показываем то, что дочитали, и говорим, как взять
+   его полностью — если такой архив вообще можно взять в браузер. */
+export function partialArchiveNote(name) {
+  return browserPack(name)
+    ? 'Архив пришёл не целиком, поэтому часть записей может не открыться. Нажмите «Скачать архив в браузер» ниже — он заберёт архив полностью.'
+    : 'Архив пришёл не целиком, поэтому часть записей может не открыться. Скачайте файл и откройте его на устройстве.';
+}
 
 /* Единое правило для тела панели предпросмотра — в облаке и в беседе одинаково.
    Посередине показываем только одиночную вещь: картинку, подсказку или надпись

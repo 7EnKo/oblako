@@ -40,7 +40,8 @@
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
     previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
     isMhtmlText, mhtmlToHtml, mhtmlNote, openArcEntry, browserPack, noReaderPack,
-    singleGzName, gunzipBytes, textFromBytes, looksBinary, serverArc } from '../lib/preview.js';
+    singleGzName, gunzipBytes, textFromBytes, looksBinary, serverArc,
+    partialListNote, partialArchiveNote, saveEntryCopy } from '../lib/preview.js';
 import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions } from '../lib/docxpage.js';
@@ -6017,6 +6018,12 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     return true;
   }
 
+  /* Ход чтения записи по частям: видно, сколько уже взято. */
+  function pvPartProgress(got, total) {
+    const p = total ? Math.round((got / total) * 100) : 0;
+    pvNote = 'Читаем запись по частям: ' + p + '%';
+  }
+
   /* Перечень записей пришёл от помощника, а самого архива у нас нет: тогда и
      запись берём у него же — по одной, а не весь архив целиком. */
   function serverArcHandle(raw, fname, entries, size) {
@@ -6030,6 +6037,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       pieceUrl: (nm) => api.pieceUrl(raw, fname, nm),
       entryUrl: (nm) => api.blobUrl(raw, fname, nm, true),
       selfUrl: api.blobUrl(raw, fname, '', false),
+      onPart: pvPartProgress,
       maxSelf: ARCH_SELF_MAX
     });
   }
@@ -6314,7 +6322,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       if (pv !== token) return;
       if (mine && mine.entries.length) {
         pvEntries = mine.entries; pvUnpack = mine.unpacked; pvPart = mine.partial; pvArc = mine;
-        pvNote = mine.whole ? '' : 'Часть архива не дошла — часть записей может не читаться.';
+        pvNote = mine.whole ? '' : partialArchiveNote(fname);
       } else if (srv.length) {
         pvEntries = srv;
         pvUnpack = data.unpacked || 0;
@@ -6323,8 +6331,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
            иначе нажатие на запись в беседе отвечало «не прочиталась», хотя
            в облаке та же запись открывается. */
         pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries, data.size) : null;
-        pvNote = pvPart && browserPack(fname)
-          ? 'Перечень показан не весь — кнопкой «Скачать архив в браузер» вверху откроются все записи.' : '';
+        pvNote = pvPart && browserPack(fname) ? partialListNote(fname) : (pvPart ? partialArchiveNote(fname) : '');
       } else {
         pvEntries = []; pvUnpack = 0; pvPart = false; pvArc = null;
         pvNote = 'Перечень этого архива собрать не удалось — его можно скачать или открыть в официальном клиенте.';
@@ -6395,7 +6402,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             if (pv !== token) return;
             if (z && z.entries.length) {
               pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial; pvArc = z;
-              pvNote = z.whole ? '' : 'Часть архива не дошла — часть записей может не читаться.';
+              pvNote = z.whole ? '' : partialArchiveNote(fname);
               pv = Object.assign({}, pv, { busy: false });
               return;
             }
@@ -6524,7 +6531,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
               const z = await readArchive(got);
               if (z && z.entries.length) {
                 pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial; pvArc = z;
-                pvNote = z.whole ? '' : 'Часть архива не дошла — часть записей может не читаться.';
+                pvNote = z.whole ? '' : partialArchiveNote(fname);
                 pvDl = null;
                 return;
               }
@@ -6735,6 +6742,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     /* Имя берём без папки: у записей архива оно приходит с путём внутри
        архива, и без этого папка попадала в название скачанного файла. */
     const only = String(name || '').split('/').pop() || name;
+    /* Запись уже показывали — её содержимое у нас в руках: отдаём эту же
+       копию, за тем же файлом в службу не ходим. */
+    const rec = (pvEntries || []).filter((x) => x.name === name)[0] || {};
+    if (saveEntryCopy(name, only, Number(rec.size) || 0)) {
+      say('Отдаю уже загруженную копию — заново её не скачиваем.');
+      return;
+    }
     saveHidden(url, only, dlHook).then((ok) => {
       if (!ok) say('Сохранить не получилось — файл не отдался. Попробуйте ещё раз.');
     });
@@ -8403,6 +8417,14 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             {/if}
             <ZipList entries={pvEntries} unpacked={pvUnpack} partial={pvPart} active={pvTab}
                      onOpen={openEntry} onDownload={entryDownload} />
+            {#if pvPart && pvNote}
+              <div class="mini" style="margin:10px 10px 0"><Busy text={pvNote} /></div>
+              <div style="margin:8px 10px 0">
+                <ArcChip name={pvName()} hasArchive={!!pvArc} hasEntries={pvEntries.length > 0}
+                         local={pvArcLocal} busy={pvArcBusy} got={pvArcGot} pct={pvArcPct}
+                         on={grabArchive} />
+              </div>
+            {/if}
             {#if pvMode === 'docx' && pvBytes}
               {#if pvPageOn}
                 <div class="docx-page" bind:this={pvPageEl}></div>
@@ -8421,7 +8443,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                 <pre class="code-view">{pvText}</pre>
               {/if}
             {/if}
-            {#if !pvText && !pvHtml && pvNote}
+            {#if !pvText && !pvHtml && pvNote && !pvPart}
               <div class="mini" style="margin:12px 10px"><Busy text={pvNote} /></div>
             {/if}
           {:else if pvMode === 'docx' && pvBytes}

@@ -22,6 +22,7 @@
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
     isMhtmlText, mhtmlToHtml, mhtmlNote, browserPack, noReaderPack, singleGzName, gunzipBytes,
+    partialListNote, partialArchiveNote, saveEntryCopy,
     serverArc as makeServerArc } from '../lib/preview.js';
   import { renderDocxBody, paginateDocxHost, clearDocxPage, showDocxPage, docxPageAt, setDocxPageRevisions, refitDocxTables } from '../lib/docxpage.js';
   /* Ширина и «зажим» боковой панели — те же правила, что и в беседе. */
@@ -341,6 +342,14 @@
        скачанного файла. */
     const only = String(nm || '').split('/').pop() || 'запись';
     try {
+      /* Запись уже показывали — её содержимое у нас в руках: отдаём эту же
+         копию, за тем же файлом в службу не ходим. Проверяем это первым делом:
+         иначе скачивание пошло бы к службе и тянуло запись заново. */
+      const rec = ((zip && zip.entries) || []).filter((x) => x.name === nm)[0] || {};
+      if (saveEntryCopy(nm, only, Number(rec.size) || 0)) {
+        entryNote = 'Отдаю уже загруженную копию — заново её не скачиваем.';
+        return;
+      }
       /* Запись в архиве скачиваем тем же общим способом, что и в беседе:
          служба достаёт из архива только эту запись и отдаёт её готовым файлом.
          Раньше здесь открывалась новая вкладка, которая потом закрывалась, —
@@ -433,6 +442,12 @@
 
   function tryHardView() { hard = true; load(); }
 
+  /* Ход чтения записи по частям: видно, сколько уже взято. */
+  function partProgress(got, total) {
+    const p = total ? Math.round((got / total) * 100) : 0;
+    entryNote = 'Читаем запись по частям: ' + p + '%';
+  }
+
   /* Перечень упаковки собираем по частям на помощнике: тогда и крупный архив,
      и rar, и 7z открываются перечнем без полной загрузки файла — так же, как
      это делается в беседе. Записи читаются тоже по одной, а не все разом. */
@@ -455,6 +470,7 @@
         pieceUrl: (nm) => api.pieceUrl(raw, name, nm),
         entryUrl: (nm) => api.blobUrl(raw, name, nm, true),
         selfUrl: api.blobUrl(raw, name, '', false),
+        onPart: partProgress,
         maxSelf: TOO_BIG_ARCHIVE
       });
     } catch (e) { return null; }
@@ -464,9 +480,7 @@
     zstack = []; zDepth = 0; zipPath = '';
     text = '';
     note = srv.partial
-      ? (browserPack(name)
-        ? 'Перечень показан не весь — кнопкой «Скачать архив в браузер» вверху откроются все записи.'
-        : 'Часть архива не дошла — часть записей может не читаться.')
+      ? (browserPack(name) ? partialListNote(name) : partialArchiveNote(name))
       : '';
     busy = false;
   }
@@ -918,6 +932,13 @@
         </div>
       {/if}
       {#if note}<div class="mini" style="margin:10px 2px 0"><Busy text={note} /></div>{/if}
+      {#if note && part}
+        <div style="margin:8px 2px 0">
+          <ArcChip name={name} hasArchive={mode === 'archive'} hasEntries={entries.length > 0}
+                   local={arcLocal} busy={arcBusy} got={arcGot} pct={arcPct}
+                   on={stopPropagation(grabArchive)} />
+        </div>
+      {/if}
       {#if entryNote}<div class="mini" style="margin:10px 2px 0"><Busy text={entryNote} /></div>{/if}
       {#if entryName && (entrySrc || entryFull)}
         <pre class="code-view">{entryText}</pre>

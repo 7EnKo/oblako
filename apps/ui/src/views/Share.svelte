@@ -8,6 +8,9 @@
   import { base } from '$app/paths';
   import * as api from '../lib/api.js';
   import { sizeText } from '../lib/aiAttach.js';
+  /* Разбор записи архива — тот же, что в облаке и в беседе: иначе на странице
+     ссылки одна и та же запись ведёт себя иначе, чем в остальных просмотрах. */
+  import { readZipEntryByParts, keepEntryCopy, saveEntryCopy, textFromBytes } from '../lib/preview.js';
 
   /**
    * @typedef {Object} Props
@@ -54,6 +57,7 @@
   let note = $state('');
   let text = $state('');
   let entries = $state([]);
+  let part = $state(false);      // перечень архива показан не весь
   let tab = $state('');
   let tabText = $state('');
   let direct = false;   // (не используется: к службе напрямую не обращаемся)
@@ -140,6 +144,7 @@
       if (d && d.kind === 'text') { text = d.text || ''; next = d.next || null; total = Number(d.size) || 0; }
       else if (d && d.kind === 'zip') {
         entries = d.entries || [];
+        part = !!d.partial;
         const first = entries.filter((x) => x.text)[0] || entries[0];
         if (first) openEntry(first.name);
       } else note = 'Содержимое посмотреть не вышло — файл можно скачать.';
@@ -150,19 +155,39 @@
   async function openEntry(nm) {
     const entry = entries.filter((x) => x.name === nm)[0] || {};
     tab = nm;
-    if (!entry.text) { tabText = ''; tabBusy = false; return; }
     tabBusy = true;
     tabText = 'Открываем…';
-    try {
-      const res = await fetch(api.pieceUrl(raw, name, nm), { credentials: 'same-origin' });
-      const d = await res.json();
-      tabText = (d && d.text) || 'Эту запись не покажем — её можно скачать.';
-    } catch (e) { tabText = 'Запись не открылась.'; }
+    if (entry.text) {
+      try {
+        const res = await fetch(api.pieceUrl(raw, name, nm), { credentials: 'same-origin' });
+        const d = await res.json();
+        const got = (d && d.text) || '';
+        if (got) { tabText = got; tabBusy = false; return; }
+      } catch (e) { /* ниже берём запись прямо из архива */ }
+    }
+    /* Служба запись не отдала — берём её из самого архива, по частям: тем же
+       способом, что и в облаке с беседой. Целиком архив при этом не тянется. */
+    let bytes = null;
+    try { bytes = await readZipEntryByParts(raw, entry, {}); } catch (e) { bytes = null; }
+    if (tab !== nm) return;
+    if (bytes && bytes.length) {
+      /* Копия записи остаётся у нас — скачивание возьмёт именно её. */
+      keepEntryCopy(nm, bytes, Number(entry.size) || 0);
+      tabText = textFromBytes(bytes) || 'Эту запись не покажем — её можно скачать.';
+      tabBusy = false;
+      return;
+    }
+    tabText = 'Эту запись не покажем — её можно скачать.';
     tabBusy = false;
   }
 
   function entryDownload(nm) {
     if (!raw) return;
+    const only = String(nm || '').split('/').pop() || nm;
+    /* Запись уже показывали — её содержимое у нас в руках: отдаём эту же
+       копию, а не тянем тот же файл заново. */
+    const rec = (entries || []).filter((x) => x.name === nm)[0] || {};
+    if (saveEntryCopy(nm, only, Number(rec.size) || 0)) return;
     window.open(api.blobUrl(raw, name, nm, true), '_blank', 'noopener');
   }
 
@@ -225,6 +250,11 @@
             <div class="share-note"><Busy text="Смотрим, что в архиве…" /></div>
           {:else if entries.length}
             <div class="zip-head">В архиве записей: {entries.length}</div>
+            {#if part}
+              <div class="mini" style="margin:0 2px 10px">
+                Показаны не все записи: у крупного архива перечень читается не до конца. Скачайте файл кнопкой «Скачать» вверху — и он откроется целиком на вашем устройстве.
+              </div>
+            {/if}
             {#each entries as e (e.name)}
               <div class="zip-row" class:on={e.name === tab} role="button" tabindex="0"
                    onclick={() => openEntry(e.name)} onkeydown={(ev) => (ev.key === 'Enter' ? openEntry(e.name) : null)}>
