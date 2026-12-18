@@ -512,7 +512,25 @@ def read_span(u, cookie, off, size):
 
 
 DL_PART = 4 * 1024 * 1024     # кусок скачивания — как при загрузке: по 4 МБ
-DL_AT_ONCE = 8                # кусков читаем сразу — как при загрузке: восемь
+
+
+def _parallel_limit():
+    """Ограничить число одновременных range-запросов.
+
+    Один preview создаёт отдельное HTTPS-соединение на каждый кусок; восемь
+    одновременных запросов на каждый из нескольких preview быстро упираются в
+    лимиты Nginx и DNS. Значение можно временно поднять на сервере, но не выше
+    восьми и не ниже одного.
+    """
+    try:
+        value = int(os.environ.get('TB_PREVIEW_PARALLEL', '4'))
+    except (TypeError, ValueError):
+        value = 4
+    return max(1, min(8, value))
+
+
+DL_AT_ONCE = _parallel_limit()
+PARALLEL_PARTS = DL_AT_ONCE
 CACHE_MAX = 64 * 1024 * 1024  # до этого размера держим копию для повторного показа
 
 
@@ -582,7 +600,7 @@ def _parallel_pull(url, cookie, total, first=b''):
     import threading
     have = len(first or b'')
     left = max(0, total - have)
-    parts = max(2, min(8, (left + CHUNK - 1) // CHUNK if left > 0 else 2))
+    parts = max(1, min(PARALLEL_PARTS, (left + CHUNK - 1) // CHUNK if left > 0 else 1))
     if left <= 0:
         return first
     step = max(1, (left + parts - 1) // parts)
