@@ -1308,3 +1308,90 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
   .nav-item.on::before{left:-10px}
   .body{padding-top:18px}
 }
+
+/* ---------- Управление файлами: тёмное матовое стекло ----------
+   Все элементы управления каталогом собраны в одну визуальную систему:
+   тонкая рамка, мягкая внутренняя подсветка и blur без внешнего свечения. */
+.files-view .tools{
+  display:flex;align-items:center;gap:8px;justify-content:space-between;
+  margin:-2px 0 18px;padding:6px;border:1px solid rgba(184,201,228,.14);
+  border-radius:14px;background:rgba(20,27,37,.72);
+  box-shadow:inset 0 1px rgba(255,255,255,.055),0 8px 22px rgba(0,0,0,.12);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)
+}
+.files-view .tools-l,.files-view .tools-r{gap:6px}
+.files-view .seg{
+  gap:2px;padding:3px;border:1px solid rgba(184,201,228,.12);border-radius:10px;
+  background:rgba(7,10,15,.34);box-shadow:inset 0 1px rgba(255,255,255,.035)
+}
+.files-view .seg button,
+.files-view .seg button.icon-only{
+  min-width:34px;height:32px;padding:6px 9px;border:0;border-radius:7px;
+  color:#9daabd;background:transparent;transition:background .16s,color .16s,transform .16s
+}
+.files-view .seg button:hover{background:rgba(255,255,255,.075);color:#e5ebf5;transform:none}
+.files-view .seg button.on{
+  color:#edf3fc;background:rgba(255,255,255,.115);box-shadow:inset 0 1px rgba(255,255,255,.09),0 1px 2px rgba(0,0,0,.18)
+}
+.files-view .seg button.on .dir{color:#b8c7dd}
+.files-view .seg button.danger{color:#c99391}
+.files-view .seg button.danger:hover{background:rgba(190,81,77,.16);color:#efb2ae}
+
+.files-view .bar .act-add,
+.files-view .more-bar .act-add{
+  color:#dbe5f2;background:rgba(30,42,57,.78);border-color:rgba(184,201,228,.18);
+  box-shadow:inset 0 1px rgba(255,255,255,.06),0 3px 10px rgba(0,0,0,.12)
+}
+.files-view .bar .act-add:hover,
+.files-view .more-bar .act-add:hover{color:#fff;background:rgba(43,57,75,.88);border-color:rgba(202,216,238,.3)}
+
+.files-view .t-act{
+  left:6px;right:6px;bottom:6px;gap:5px;padding:5px;
+  border:1px solid rgba(202,216,238,.16);border-radius:12px;
+  background:rgba(8,11,16,.76);box-shadow:0 7px 18px rgba(0,0,0,.28),inset 0 1px rgba(255,255,255,.06);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)
+}
+.files-view .t-btn,.files-view .t-more,
+.files-view .r-act.chip{
+  color:#bdc9d9;background:rgba(35,45,59,.74);border:1px solid rgba(202,216,238,.16);
+  box-shadow:inset 0 1px rgba(255,255,255,.055),0 2px 6px rgba(0,0,0,.16);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)
+}
+.files-view .t-btn:hover,.files-view .t-more:hover,.files-view .r-act.chip:hover{
+  color:#fff;background:rgba(55,68,86,.82);border-color:rgba(220,230,244,.28);transform:none
+}
+.files-view .t-btn.danger,.files-view .r-act.del{color:#d79a96;border-color:rgba(214,126,120,.25)}
+.files-view .t-btn.danger:hover,.files-view .r-act.del:hover{color:#f1b5b0;background:rgba(119,47,46,.42);border-color:rgba(225,143,136,.4)}
+
+.files-view .dock{
+  gap:6px;padding:7px 8px;border:1px solid rgba(202,216,238,.2);border-radius:15px;
+  background:rgba(16,22,31,.84);box-shadow:0 16px 38px rgba(0,0,0,.34),inset 0 1px rgba(255,255,255,.07);
+  backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px)
+}
+.files-view .dock .count{padding:0 10px;color:#c1ccda;font-weight:520}
+.files-view .dock .btn,
+.files-view .dock .btn.primary,
+.files-view .dock .btn.danger{
+  min-height:34px;padding:7px 12px;border-radius:9px;color:#d5dfeb;
+  background:rgba(36,47,62,.78);border:1px solid rgba(202,216,238,.16);
+  box-shadow:inset 0 1px rgba(255,255,255,.06),0 2px 7px rgba(0,0,0,.16)
+}
+.files-view .dock .btn:hover{color:#fff;background:rgba(55,68,86,.86);border-color:rgba(220,230,244,.28);transform:none}
+.files-view .dock .btn.primary{color:#e4ebf5;background:rgba(57,76,103,.86);border-color:rgba(168,193,226,.3)}
+.files-view .dock .btn.primary:hover{background:rgba(69,90,120,.92);box-shadow:inset 0 1px rgba(255,255,255,.08),0 3px 9px rgba(0,0,0,.2)}
+.files-view .dock .btn.danger{color:#dda6a1;background:rgba(73,43,47,.74);border-color:rgba(214,126,120,.23)}
+
+/* Убираем внешние glow-эффекты у кнопок: акцент остаётся только в цвете
+   поверхности и тонком внутреннем блике. */
+.nav-item.on::before{box-shadow:none}
+.btn.primary,.big-btn,.dock .btn.primary,.send-btn,
+.btn.primary:hover,.big-btn:hover,.dock .btn.primary:hover,.send-btn:hover{
+  box-shadow:inset 0 1px rgba(255,255,255,.1),0 3px 9px rgba(0,0,0,.16)
+}
+
+@media(max-width:700px){
+  .files-view .tools{margin-bottom:14px;padding:5px;border-radius:12px}
+  .files-view .tools{overflow-x:auto;justify-content:flex-start}
+  .files-view .tools-r{margin-left:auto}
+  .files-view .dock{border-radius:14px 14px 0 0}
+}
