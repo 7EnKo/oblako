@@ -102,6 +102,26 @@
   /* Отметка для тех значков, что не отдались напрямую с узла раздачи: для
      них повторяем показ через наш путь. */
   let thumbVia = $state({});
+  /* Не создаём сотни <img> при открытии большой папки. loading="lazy" не
+     достаточно надёжен: браузер считает карточки в длинной сетке близкими к
+     viewport и начинает качать их почти одновременно. */
+  let thumbReady = $state({});
+  function lazyThumb(node, id) {
+    let observer = null;
+    const show = () => {
+      if (!thumbReady[id]) thumbReady = { ...thumbReady, [id]: true };
+      if (observer) observer.disconnect();
+    };
+    if (typeof IntersectionObserver !== 'function') {
+      show();
+      return { destroy() {} };
+    }
+    observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) show();
+    }, { root: null, rootMargin: '240px 0px', threshold: 0.01 });
+    observer.observe(node);
+    return { destroy() { if (observer) observer.disconnect(); } };
+  }
   /* Какой объект сейчас показывает свои действия (на телефоне — по значку «⋯»). */
   let actOpen = $state(null);
 
@@ -1217,9 +1237,9 @@
               <input type="checkbox" checked={pickedSet.has(String(item.fs_id))} onchange={() => toggle(item)}
                      aria-label={'Отметить ' + item.server_filename} />
             </label>
-            <button class="thumb" onclick={() => act(item)} title={item.server_filename}>
-            {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id]}
-              <img src={thumbSrc(item)} alt={item.server_filename} loading="lazy" decoding="async" draggable="false"
+            <button class="thumb" use:lazyThumb={item.fs_id} onclick={() => act(item)} title={item.server_filename}>
+            {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id] && thumbReady[item.fs_id]}
+              <img src={thumbSrc(item)} alt={item.server_filename} loading="lazy" fetchpriority="low" decoding="async" draggable="false"
                    onerror={() => thumbErr(item)} />
             {:else}
               <div class="ico-box {k.cls}" style="width:46px;height:46px;font-size:13px;border-radius:12px">
