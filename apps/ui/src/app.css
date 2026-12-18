@@ -1221,3 +1221,90 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .arc-dl-line{display:flex;justify-content:space-between;gap:10px;font-size:12px;opacity:.85}
 .arc-dl-bar{height:6px;border-radius:4px;background:rgba(255,255,255,.14);margin-top:6px;overflow:hidden}
 .arc-dl-bar span{display:block;height:100%;background:linear-gradient(90deg,#6ea8ff,#9b7bff);transition:width .3s ease}
+
+/* ---------- Финальная визуальная полировка ----------
+   Это не копия внешнего клиента: сохраняем собственную тёмную тему, но
+   добавляем глубину, спокойный контраст и более ясную иерархию поверхностей. */
+:root{
+  --bg:#080b10;
+  --panel:#10151d;
+  --panel-2:#151c27;
+  --panel-3:#1b2533;
+  --line:rgba(154,174,207,.13);
+  --line-2:rgba(154,174,207,.24);
+  --shadow:0 18px 45px rgba(0,0,0,.32);
+}
+
+body{
+  background:
+    radial-gradient(900px 520px at 76% -12%,rgba(63,107,196,.13),transparent 68%),
+    radial-gradient(700px 460px at -8% 100%,rgba(54,75,124,.09),transparent 70%),
+    var(--bg);
+}
+
+.side{
+  background:linear-gradient(180deg,rgba(16,21,29,.98),rgba(11,15,22,.98));
+  box-shadow:12px 0 34px rgba(0,0,0,.12),inset -1px 0 rgba(255,255,255,.025);
+}
+.brand{padding:8px 8px 20px}
+.brand-mark{
+  box-shadow:0 8px 22px rgba(55,106,226,.28),inset 0 1px rgba(255,255,255,.28);
+}
+.brand-name{font-size:15px;letter-spacing:.01em}
+.brand-sub{letter-spacing:.02em;color:#77849a}
+.nav-label{margin-top:4px;color:#738097}
+.nav-item{
+  position:relative;min-height:38px;transition:background .16s ease,color .16s ease,transform .16s ease;
+}
+.nav-item:hover{transform:translateX(2px)}
+.nav-item.on{background:linear-gradient(90deg,rgba(77,132,255,.19),rgba(77,132,255,.07));box-shadow:inset 0 0 0 1px rgba(113,157,255,.18)}
+.nav-item.on::before{content:"";position:absolute;left:-14px;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;background:#72a0ff;box-shadow:0 0 14px rgba(77,132,255,.75)}
+
+.top{
+  background:rgba(8,11,16,.72);
+  border-bottom-color:rgba(154,174,207,.12);
+  box-shadow:0 8px 26px rgba(0,0,0,.08);
+}
+.search{background:rgba(21,28,39,.82);box-shadow:inset 0 1px rgba(255,255,255,.025);transition:border-color .16s,box-shadow .16s}
+.search:focus-within{border-color:rgba(105,149,255,.55);box-shadow:0 0 0 3px rgba(77,132,255,.12)}
+.body{padding-top:24px}
+.bar h1{font-size:22px;letter-spacing:-.02em}
+.chip,.btn,.mini-btn{box-shadow:0 1px 0 rgba(255,255,255,.025);transition:border-color .16s,background .16s,transform .16s}
+.chip:hover,.btn:hover,.mini-btn:hover{transform:translateY(-1px)}
+
+.grid{gap:16px}
+.tile{
+  background:linear-gradient(180deg,rgba(19,26,36,.98),rgba(14,19,27,.98));
+  border-color:rgba(154,174,207,.12);
+  box-shadow:0 8px 22px rgba(0,0,0,.13),inset 0 1px rgba(255,255,255,.025);
+  transition:border-color .18s,transform .18s,box-shadow .18s;
+}
+.tile:hover{border-color:rgba(125,159,224,.38);transform:translateY(-3px);box-shadow:0 14px 30px rgba(0,0,0,.24),inset 0 1px rgba(255,255,255,.04)}
+.tile.on{background:linear-gradient(180deg,rgba(40,70,132,.42),rgba(25,43,79,.42));box-shadow:0 10px 28px rgba(22,54,119,.22),0 0 0 2px rgba(77,132,255,.48)}
+.thumb{background:linear-gradient(145deg,#172130,#111822);box-shadow:inset 0 0 0 1px rgba(255,255,255,.025)}
+.f-name{font-weight:520}
+.f-meta{color:#7f8ca2}
+
+.rows{box-shadow:0 10px 28px rgba(0,0,0,.14)}
+.row:hover{background:linear-gradient(90deg,rgba(30,41,57,.7),rgba(21,28,39,.7))}
+.rows-head{background:rgba(21,28,39,.82)}
+
+.btn.primary,.big-btn,.dock .btn.primary,.send-btn{box-shadow:0 8px 18px rgba(44,91,198,.24),inset 0 1px rgba(255,255,255,.22)}
+.btn.primary:hover,.big-btn:hover,.dock .btn.primary:hover,.send-btn:hover{transform:translateY(-1px);box-shadow:0 11px 24px rgba(44,91,198,.34),inset 0 1px rgba(255,255,255,.25)}
+button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid rgba(117,160,255,.9);outline-offset:2px}
+
+.chat{box-shadow:0 18px 45px rgba(0,0,0,.22),inset 0 1px rgba(255,255,255,.025)}
+.chat-head{background:linear-gradient(180deg,rgba(24,33,47,.95),rgba(21,28,39,.92));padding-top:15px;padding-bottom:15px}
+.ai-mark{box-shadow:0 8px 20px rgba(55,106,226,.28),inset 0 1px rgba(255,255,255,.25)}
+.bubble{box-shadow:0 5px 16px rgba(0,0,0,.1)}
+.msg.user .bubble{background:linear-gradient(135deg,#315fca,#4d84ff);box-shadow:0 8px 22px rgba(41,87,185,.22)}
+.composer{background:linear-gradient(180deg,rgba(21,28,39,.92),rgba(16,21,29,.98))}
+.composer textarea{background:rgba(8,11,16,.72);box-shadow:inset 0 1px 3px rgba(0,0,0,.22)}
+
+.pv{box-shadow:-26px 0 70px rgba(0,0,0,.52);background:linear-gradient(180deg,#121923,#0f141b)}
+.pv-bar{background:rgba(21,28,39,.9)}
+
+@media(max-width:900px){
+  .nav-item.on::before{left:-10px}
+  .body{padding-top:18px}
+}
