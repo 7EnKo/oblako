@@ -800,16 +800,31 @@ def zip_tail_index(u, cookie):
 
 
 def zip_tail_entry(u, cookie, name):
-    """Одна запись архива: читаем только её кусок."""
-    _t, items, _s = zip_tail_index(u, cookie)
+    """Одна запись архива: читаем только её кусок.
+
+    Оглавление берём тем же разбором, что и перечень записей на экране.
+    Раньше здесь стоял свой, урезанный разбор хвоста, и у архивов, где имена
+    записаны не в utf-8 (обычное дело для архивов, сделанных на Windows),
+    имена у него выходили другими — запись «не находилась», и её приходилось
+    брать только вместе со всем архивом. Один разбор на всё — и имена
+    совпадают, а заодно сами собой решаются zip64 и большие оглавления."""
+    _kind, _total, items, _unp = archive_index(u, cookie, name)
     it = None
     for x in items:
         if x['name'] == name:
             it = x
             break
-    if not it:
+    if it is None:
+        # Последняя попытка: сверяем по последней части имени в архиве —
+        # папку внутри архива разные упаковщики пишут по-разному.
+        base = str(name).rsplit('/', 1)[-1]
+        for x in items:
+            if str(x['name']).rsplit('/', 1)[-1] == base:
+                it = x
+                break
+    if it is None:
         raise ValueError('запись не найдена')
-    need = it['csize'] or it['size']
+    need = it['csize'] or it['size'] or 0
     if need <= 0 or it['method'] not in (0, 8):
         raise ValueError('запись не читается по частям')
     head, _t2, _s2 = _range(u, cookie, it['off'], it['off'] + 29)
@@ -819,6 +834,8 @@ def zip_tail_entry(u, cookie, name):
     elen = int.from_bytes(head[28:30], 'little')
     start = it['off'] + 30 + nlen + elen
     raw, _t3, _s3 = _range(u, cookie, start, start + need - 1)
+    if len(raw) < need:
+        raise ValueError('байты записи прочитались не целиком')
     if it['method'] == 8:
         raw = zlib.decompress(raw, -15)
     return raw

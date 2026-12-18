@@ -2751,7 +2751,20 @@ export async function shareLink(f, hours) {
   const src = (f && typeof f === 'object') ? f : { doc_id: f };
   const docId = String(src.doc_id || '');
   if (!docId) return null;
-  const raw = await rawUrlOf(f, {
+  /* Адрес файла на сервисе недолговечен, а в памяти браузера старый адрес
+     лежит неделями: если выдать ссылку со старым адресом, через несколько
+     минут после её отправки она перестанет открываться — и целиком, и
+     по частям. Поэтому перед выдачей ссылки спрашиваем свежий адрес заново,
+     а к тому, что уже есть, отступаем только если свежий получить не вышло. */
+  let raw = '';
+  try {
+    raw = await fileDownload({
+      docId: docId, ids: altIdsOf(f), toType: '',
+      filename: String(src.filename || src.title || src.name || ''),
+      chatId: src.chat_id || src.chatId || '', queryId: src.query_id || src.queryId || ''
+    });
+  } catch (e) { raw = ''; }
+  if (!raw) raw = await rawUrlOf(f, {
     chatId: src.chat_id || src.chatId || '',
     queryId: src.query_id || src.queryId || '',
     filename: String(src.filename || src.title || src.name || '')

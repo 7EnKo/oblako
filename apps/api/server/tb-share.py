@@ -28,9 +28,11 @@ import html as _h
 import ipaddress
 import json
 import os
+import quopri
 import re
 import secrets
 import threading
+import zlib
 import time
 import urllib.error
 import urllib.parse
@@ -359,6 +361,140 @@ def _view_json(path, u, name, extra):
         return {}
 
 
+# ---------- снимок веб-страницы одним файлом (mhtml) ----------
+
+# Записи бывают снимками веб-страницы: в файле сама страница лежит под
+# служебной обёрткой письма, а картинки и стили идут отдельными частями. На
+# экране такую запись показывают развёрнутой — и на странице ссылки делаем то
+# же самое: собираем страницу и вшиваем её части внутрь прямо в разметке.
+
+SNAP_EXT = set('mhtml mht'.split())
+PAGE_EXT = set('html htm'.split())
+MEDIA_EXT = IMG | VID | AUD | set(('pdf',))
+ENTRY_TEXT = 400000          # сколько знаков записи показываем страницей
+
+
+def _hdr(head, key):
+    """Значение служебной строки в части снимка."""
+    m = re.search(r'(?im)^%s\s*:\s*([^\r\n]*)' % re.escape(key), head)
+    return m.group(1).strip() if m else ''
+
+
+def _part_bytes(body, cte):
+    """Тело части снимка — байтами, как его записали."""
+    if 'base64' in cte:
+        s = re.sub(r'\s+', '', body)
+        try:
+            return base64.b64decode(s + '=' * (-len(s) % 4))
+        except Exception:
+            return b''
+    if 'quoted-printable' in cte:
+        try:
+            return quopri.decodestring(body.encode('utf-8', 'replace'))
+        except Exception:
+            return b''
+    try:
+        return body.encode('utf-8', 'replace')
+    except Exception:
+        return b''
+
+
+def _norm_loc(s):
+    """Адрес части приводим к одному виду: без схемы, узла, запроса и «./»."""
+    t = str(s or '').strip()
+    t = re.sub(r'^[a-z][a-z0-9+.-]*://[^/]*', '', t, flags=re.I)
+    t = re.sub(r'[?#][\s\S]*$', '', t)
+    t = re.sub(r'^\./', '', t)
+    t = re.sub(r'/{2,}', '/', t).lstrip('/')
+    return t.lower()
+
+
+def _inline_page(page, data):
+    """Вшиваем части внутрь страницы: ссылки на свои же части — готовыми данными."""
+    def look(url):
+        t = str(url or '').strip()
+        if not t or t.startswith('data:'):
+            return ''
+        k = t if t.lower().startswith('cid:') else _norm_loc(t)
+        return (data.get(k) or data.get(k.rsplit('/', 1)[-1])
+                or data.get(_norm_loc(t)) or '')
+
+    def ref(m):
+        name = m.group(1)
+        quoted = m.group(2)
+        url = m.group(3) if m.group(3) is not None else (m.group(4) or '')
+        uri = look(url)
+        if not uri:
+            return m.group(0)
+        q = quoted[0]
+        return '%s=%s%s%s' % (name, q, uri, q)
+
+    page = re.sub(r'(?i)\b(src|href|poster)\s*=\s*("([^"]*)"|\'([^\']*)\')', ref, page)
+
+    def css(m):
+        inner = m.group(1) or m.group(2) or m.group(3) or ''
+        uri = look(inner.strip())
+        return 'url(%s)' % uri if uri else m.group(0)
+
+    return re.sub(r'(?i)url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^)\s]+))\s*\)', css, page)
+
+
+def _mhtml_page(raw):
+    """Снимок страницы — одной самостоятельной страницей. Пусто — не вышло."""
+    try:
+        txt = raw.decode('utf-8', 'replace')
+    except Exception:
+        return ''
+    m = re.search(r'boundary\s*=\s*"?([^";\r\n]+)"?', txt[:8000], re.I)
+    if not m:
+        return ''
+    bm = m.group(1)
+    page = ''
+    data = {}
+    for part in txt.split('--' + bm):
+        he = re.search(r'\r?\n\r?\n', part)
+        if not he:
+            continue
+        head = part[:he.start()]
+        body = part[he.end():]
+        cut = re.search(r'\r?\n--' + re.escape(bm) + r'(--)?[ \t]*\r?\n?[\s\S]*$', body)
+        if cut:
+            body = body[:cut.start()]
+        ct = _hdr(head, 'content-type').split(';')[0].strip().lower()
+        cte = _hdr(head, 'content-transfer-encoding').strip().lower()
+        cs = ''
+        cm = re.search(r'charset\s*=\s*"?([^";\r\n]+)"?', head, re.I)
+        if cm:
+            cs = cm.group(1).strip()
+        cid = _hdr(head, 'content-id').strip().strip('<>')
+        loc = _hdr(head, 'content-location').strip()
+        if not ct:
+            continue
+        if ct in ('text/html', 'application/xhtml+xml') and not page:
+            rb = _part_bytes(body, cte)
+            try:
+                page = rb.decode(cs or 'utf-8', 'replace')
+            except Exception:
+                page = rb.decode('utf-8', 'replace')
+            continue
+        if not (ct.startswith('image/') or ct.startswith('font/') or ct == 'text/css'):
+            continue
+        b = _part_bytes(body, cte)
+        if not b:
+            continue
+        uri = 'data:%s;base64,%s' % (ct, base64.b64encode(b).decode('ascii'))
+        if cid:
+            data['cid:' + cid] = uri
+        if loc:
+            data[_norm_loc(loc)] = uri
+            last = _norm_loc(loc).rsplit('/', 1)[-1]
+            if last:
+                data.setdefault(last, uri)
+    if not page:
+        return ''
+    return _inline_page(page, data)
+
+
 # ---------- служба ----------
 
 def public_host(srv):
@@ -434,7 +570,7 @@ class H(BaseHTTPRequestHandler):
             # корень домена: ?p=<код> — страница файла, ?t=<код> — простой текст
             return self._root(sp.query)
         want_html = bool(re.search(r'\.html?$', urllib.parse.unquote(path), re.I))
-        for pref, act in (('/s/', 'page'), ('/p/', 'page'), ('/v/', 'view'),
+        for pref, act in (('/s/', 'page'), ('/p/', 'page'), ('/pv/', 'entrypage'), ('/v/', 'view'),
                           ('/f/', 'file'), ('/t/', 'text')):
             if not path.startswith(pref):
                 continue
@@ -450,6 +586,8 @@ class H(BaseHTTPRequestHandler):
                                  'text/plain; charset=utf-8')
             if act == 'page':
                 return self._page(ref, p, sp.query)
+            if act == 'entrypage':
+                return self._entry_page(ref, p, sp.query)
             if act == 'text':
                 return self._plain(ref, p, sp.query, want_html)
             return self._relay(ref, p, _q(sp.query, 'entry'), inline=(act == 'view'))
@@ -723,6 +861,97 @@ class H(BaseHTTPRequestHandler):
                          {'X-Content-Type-Options': 'nosniff',
                           'X-Robots-Tag': 'noindex, nofollow'})
 
+    def _direct_span(self, u, first, last, name=''):
+        """Кусок файла прямо у его источника. Просим только часть: без этого
+           тянулся бы весь файл (иногда в сотни мегабайт) ради одной записи.
+           Читает служба показа — та же, что отдаёт файл целиком: у неё есть
+           и доступ к хранилищу, и свежие адреса для старых ссылок."""
+        url = _file_url(u, name or 'file', '', False)
+        r = _hop(url, 'bytes=%d-%d' % (int(first), int(last)), 180)
+        try:
+            code = getattr(r, 'status', None) or getattr(r, 'code', 200) or 200
+            if code != 206:
+                return b''
+            return r.read(int(last) - int(first) + 1)
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+    def _entry_from_list(self, p, nm, it):
+        """Байты записи по данным уже собранного перечня: читаем только
+           заголовок записи и её сжатые байты."""
+        if not it:
+            return b''
+        try:
+            off = int(it.get('off') or 0)
+            csize = int(it.get('csize') or 0) or int(it.get('size') or 0)
+            method = int(it.get('method') or 0)
+        except Exception:
+            return b''
+        if off < 0 or csize <= 0 or csize > 64 * 1024 * 1024 or method not in (0, 8):
+            return b''
+        head = self._direct_span(p.get('u'), off, off + 29, nm)
+        if len(head) < 30 or head[:4] != b'PK\x03\x04':
+            return b''
+        nlen = int.from_bytes(head[26:28], 'little')
+        elen = int.from_bytes(head[28:30], 'little')
+        start = off + 30 + nlen + elen
+        raw = self._direct_span(p.get('u'), start, start + csize - 1, nm)
+        if len(raw) < csize:
+            return b''
+        if method == 8:
+            try:
+                return zlib.decompress(raw, -15)
+            except Exception:
+                return b''
+        return raw
+
+    def _entry_bytes(self, p, nm, entry, cap=64 * 1024 * 1024):
+        """Байты одной записи архива — тем же путём, что и скачивание файла."""
+        url = _file_url(p.get('u'), nm, entry, dl=True)
+        r = _hop(url, None, 300)
+        try:
+            hd = {k.lower(): v for k, v in r.getheaders()}
+            try:
+                n = int(hd.get('content-length') or 0)
+            except Exception:
+                n = 0
+            if n and n > cap:
+                return b''
+            return r.read(cap)
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+    def _entry_page(self, ref, p, query):
+        """Одна запись архива отдельной страницей: снимок страницы — развёрнутым."""
+        nm = str(p.get('name') or 'file')
+        entry = _q(query, 'entry').strip()
+        enc = urllib.parse.quote(entry, safe='')
+        if not entry:
+            return self._out(404, 'Запись не указана.\n', 'text/plain; charset=utf-8')
+        e_ext = _ext(entry)
+        raw = b''
+        if e_ext in SNAP_EXT:
+            try:
+                raw = self._entry_bytes(p, nm, entry)
+            except Exception:
+                raw = b''
+            if raw:
+                page = _mhtml_page(raw)
+                if page:
+                    return self._out(200, page, 'text/html; charset=utf-8',
+                                     {'X-Content-Type-Options': 'nosniff',
+                                      'X-Robots-Tag': 'noindex, nofollow'})
+        # Не снимок — отдаём запись тем же путём, что и весь файл: браузер сам
+        # покажет картинку, страницу или документ.
+        return self._out(302, '', 'text/plain; charset=utf-8',
+                         {'Location': '/v/%s?entry=%s' % (ref, enc)})
+
     # ----- страница предпросмотра -----
 
     def _page(self, ref, p, query):
@@ -784,12 +1013,39 @@ class H(BaseHTTPRequestHandler):
             if len(more) > len(text or ''):
                 text, nxt, note = more, None, ''
 
+        frame = ''
+        frame_html = ''
         if kind == 'archive' and entry:
-            d = _view_json('/piece', p['u'], nm, {'entry': entry})
-            text = (d or {}).get('text') or ''
-            if not text:
-                note = ('Эту запись можно достать только вместе со всем архивом — '
-                        'скачайте архив целиком кнопкой вверху.')
+            e_ext = _ext(entry)
+            enc = urllib.parse.quote(entry, safe='')
+            if e_ext in SNAP_EXT or e_ext in PAGE_EXT:
+                # Снимок страницы (или просто страница): собираем её своими
+                # руками — тем же способом, что и показ в облаке, — и показываем
+                # рамкой прямо здесь. Наполняем рамку сами, а не адресом: адрес
+                # тянул бы запись второй раз и требовал бы ещё одной сборки перечня.
+                it = next((e for e in entries if str(e.get('name')) == entry), None)
+                raw = self._entry_from_list(p, nm, it) if it else b''
+                if raw:
+                    if e_ext in SNAP_EXT:
+                        frame_html = _mhtml_page(raw)
+                    else:
+                        frame_html = raw.decode('utf-8', 'replace')
+                if not frame_html:
+                    note = ('Запись не развернулась — скачайте её кнопкой рядом или можно '
+                            'взять архив целиком кнопкой вверху.')
+            elif e_ext in MEDIA_EXT:
+                # Картинка, звук или видео — их браузер показывает сам: путь тот
+                # же, что и у всего файла, только берём из него одну запись.
+                frame = '/v/%s?entry=%s' % (ref, enc)
+            else:
+                d = _view_json('/piece', p['u'], nm, {'entry': entry})
+                text = (d or {}).get('text') or ''
+                if len(text) > ENTRY_TEXT:
+                    text = text[:ENTRY_TEXT]
+                    note = 'Показано начало записи — целиком её можно скачать кнопкой рядом.'
+                if not text:
+                    note = ('Запись не прочиталась по частям — можно скачать её кнопкой '
+                            'рядом или взять архив целиком кнопкой вверху.')
 
         # ----- что показать -----
         body = ''
@@ -830,9 +1086,17 @@ class H(BaseHTTPRequestHandler):
                                 _sz(e.get('size')), ref, enc))
                 body = ('<div class="ziphead">В архиве записей: %d</div>%s'
                         % (len(entries), rows))
+                if frame_html:
+                    body += ('<iframe class="snap" srcdoc="%s" title="%s"></iframe>'
+                             % (_h.escape(frame_html, True), _h.escape(os.path.basename(entry)))
+                             + '<p class="note">Это запись из архива: снимок страницы показан '
+                               'как есть. Скачать её можно кнопкой рядом.</p>')
+                if frame:
+                    body += ('<iframe class="snap" src="%s" title="%s" loading="lazy"></iframe>'
+                             % (_h.escape(frame), _h.escape(os.path.basename(entry))))
                 if text:
                     body += '<pre class="code">%s</pre>' % _h.escape(text)
-                elif entry:
+                elif entry and note:
                     body += '<p class="note">%s</p>' % _h.escape(note)
             else:
                 body = '<p class="note">%s</p>' % _h.escape(
@@ -942,6 +1206,7 @@ body{{margin:0;background:#12141a;color:#e8eaf0;
 .media{{max-width:100%;display:block;margin:0 auto;border-radius:10px}}
 video.media{{width:100%;max-height:70vh}}
 iframe.pdf{{width:100%;height:72vh;border:0;background:#fff;border-radius:10px}}
+iframe.snap{{width:100%;height:78vh;border:0;background:#fff;border-radius:10px}}
 audio{{width:100%}}
 pre.code{{margin:0;padding:12px;background:#0d0f14;border:1px solid #2a2f3a;border-radius:10px;
   overflow:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}}
