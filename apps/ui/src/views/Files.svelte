@@ -109,21 +109,32 @@
      отслеживает мутации реактивных Set, поэтому готовность одной плитки не
      заставляет создавать новый объект размером со весь каталог. */
   let thumbReady = $state(new Set());
+  let thumbObserver = null;
   function lazyThumb(node, id) {
-    let observer = null;
     const show = () => {
       if (!thumbReady.has(id)) thumbReady.add(id);
-      if (observer) observer.disconnect();
+      if (thumbObserver) thumbObserver.unobserve(node);
     };
     if (typeof IntersectionObserver !== 'function') {
       show();
       return { destroy() {} };
     }
-    observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) show();
-    }, { root: null, rootMargin: '160px 0px', threshold: 0.01 });
-    observer.observe(node);
-    return { destroy() { if (observer) observer.disconnect(); } };
+    /* Один observer на весь каталог вместо отдельного observer на каждую
+       карточку. На длинной странице это заметно уменьшает работу браузера
+       во время прокрутки и не меняет сам принцип отложенной загрузки. */
+    if (!thumbObserver) {
+      thumbObserver = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting && entry.target.__showThumb) entry.target.__showThumb();
+        });
+      }, { root: null, rootMargin: '160px 0px', threshold: 0.01 });
+    }
+    node.__showThumb = show;
+    thumbObserver.observe(node);
+    return { destroy() {
+      if (thumbObserver) thumbObserver.unobserve(node);
+      try { delete node.__showThumb; } catch (e) { node.__showThumb = null; }
+    } };
   }
   /* Какой объект сейчас показывает свои действия (на телефоне — по значку «⋯»). */
   let actOpen = $state(null);
