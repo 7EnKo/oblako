@@ -1418,3 +1418,9 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
    отзывчивым даже на машине, где список файлов прокручивается часто. */
 .nav-item:hover{transform:none}
 .files-view .seg button,.files-view .t-btn,.files-view .t-more,.files-view .r-act.chip{transition:background .12s,color .12s,border-color .12s}
+
+/* Индикатор генерации — функциональный, а не декоративный эффект. Он должен
+   двигаться, чтобы было понятно: ответ ещё формируется. */
+.ai-pane .dots span{animation:bl 1s infinite;transform:none}
+.ai-pane .dots span:nth-child(2){animation-delay:.15s}
+.ai-pane .dots span:nth-child(3){animation-delay:.3s}
