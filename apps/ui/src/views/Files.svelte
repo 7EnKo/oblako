@@ -105,11 +105,14 @@
   /* Не создаём сотни <img> при открытии большой папки. loading="lazy" не
      достаточно надёжен: браузер считает карточки в длинной сетке близкими к
      viewport и начинает качать их почти одновременно. */
-  let thumbReady = $state({});
+  /* Set не копирует весь словарь при каждом пересечении карточки. Svelte 5
+     отслеживает мутации реактивных Set, поэтому готовность одной плитки не
+     заставляет создавать новый объект размером со весь каталог. */
+  let thumbReady = $state(new Set());
   function lazyThumb(node, id) {
     let observer = null;
     const show = () => {
-      if (!thumbReady[id]) thumbReady = { ...thumbReady, [id]: true };
+      if (!thumbReady.has(id)) thumbReady.add(id);
       if (observer) observer.disconnect();
     };
     if (typeof IntersectionObserver !== 'function') {
@@ -118,7 +121,7 @@
     }
     observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) show();
-    }, { root: null, rootMargin: '240px 0px', threshold: 0.01 });
+    }, { root: null, rootMargin: '160px 0px', threshold: 0.01 });
     observer.observe(node);
     return { destroy() { if (observer) observer.disconnect(); } };
   }
@@ -131,7 +134,9 @@
      после первой страницы досматриваем следующие сами, а очень большие папки
      останавливаем и догружаем по кнопке. */
   const LIST_NUM = 200;
-  const LIST_AUTO_MAX = 4000;
+  /* Не создаём тысячи DOM-узлов автоматически: дальше человек догружает
+     список явно, когда действительно дошёл до его конца. */
+  const LIST_AUTO_MAX = 1200;
   let moreBusy = $state(false);
   let moreLeft = $state(false);
   let loadToken = 0;
@@ -145,6 +150,9 @@
     loading = true;
     error = '';
     notice = '';
+    thumbReady = new Set();
+    noThumb = {};
+    thumbVia = {};
     moreLeft = false;
     moreBusy = false;
     const my = ++loadToken;
@@ -1238,7 +1246,7 @@
                      aria-label={'Отметить ' + item.server_filename} />
             </label>
             <button class="thumb" use:lazyThumb={item.fs_id} onclick={() => act(item)} title={item.server_filename}>
-            {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id] && thumbReady[item.fs_id]}
+            {#if item.thumbs && item.thumbs.url1 && !item.isdir && !noThumb[item.fs_id] && thumbReady.has(item.fs_id)}
               <img src={thumbSrc(item)} alt={item.server_filename} loading="lazy" fetchpriority="low" decoding="async" draggable="false"
                    onerror={() => thumbErr(item)} />
             {:else}

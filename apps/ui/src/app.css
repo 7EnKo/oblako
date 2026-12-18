@@ -106,7 +106,10 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(var(--tile-min,178px),1fr))}
 .tile{
   background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);
-  padding:10px;display:flex;flex-direction:column;gap:9px;position:relative;transition:border-color .15s,transform .15s
+  padding:10px;display:flex;flex-direction:column;gap:9px;position:relative;transition:border-color .15s,transform .15s;
+  /* Сетка может содержать сотни карточек. Браузер не тратит время на layout
+     и paint далёких плиток, но сохраняет их место благодаря intrinsic-size. */
+  content-visibility:auto;contain-intrinsic-size:0 218px
 }
 .tile:hover{border-color:var(--line-2);transform:translateY(-1px)}
 .tile.on{border-color:var(--accent);background:rgba(77,132,255,.13);box-shadow:0 0 0 2px rgba(77,132,255,.45)}
@@ -166,7 +169,7 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .r-act.del:hover{background:rgba(224,100,95,.18)}
 
 .rows{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;background:var(--panel)}
-.row{display:grid;grid-template-columns:34px 1fr 110px 124px 236px;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px}
+.row{display:grid;grid-template-columns:34px 1fr 110px 124px 236px;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px;content-visibility:auto;contain-intrinsic-size:0 58px}
 .row:last-child{border-bottom:0}
 .row:hover{background:var(--panel-2)}
 .row.on{background:rgba(77,132,255,.16);box-shadow:inset 3px 0 0 var(--accent)}
