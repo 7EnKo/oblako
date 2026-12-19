@@ -1407,14 +1407,13 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .tile:hover{transform:none;box-shadow:0 8px 22px rgba(0,0,0,.13),inset 0 1px rgba(255,255,255,.025)}
 .chip:hover,.btn:hover,.mini-btn:hover,.btn.primary:hover,.big-btn:hover,.send-btn:hover{transform:none}
 
-/* В AI-разделе декоративные подпрыгивания и пульсации убраны: состояние видно
-   цветом и контрастом. Но крутящееся колесико у сообщения, которое ещё
-   готовится, оставляем — здесь движение означает «идёт работа», а не украшает. */
+/* В AI-разделе декоративные подпрыгивания убраны: состояние видно цветом и
+   контрастом. Но всё, что показывает ход работы — колесико у готовящегося
+   сообщения, пульс шага и точки «Загружаем более старые…» — должно двигаться:
+   здесь движение означает «идёт работа», а не украшает. */
 .ai-pane .ai-mark{box-shadow:none}
 .ai-pane .msg.user .bubble{box-shadow:none}
 .ai-pane .btn,.ai-pane .mini-btn,.ai-pane .chip,.ai-pane .send-btn{transition:none}
-.ai-pane .think-dot.busy,.ai-pane .hist-load .hd{animation:none;transform:none}
-
 /* Остальные декоративные transform-анимации отключены: интерфейс остаётся
    отзывчивым даже на машине, где список файлов прокручивается часто. */
 .nav-item:hover{transform:none}
