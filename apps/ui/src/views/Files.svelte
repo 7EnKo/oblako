@@ -568,8 +568,17 @@
 
   async function downloadPicked() {
     if (demo) { notice = 'В предпросмотре скачивание отключено — здесь только вид интерфейса.'; return; }
-    const first = items.find((i) => i.fs_id === picked[0]);
-    if (first) await download(first);
+    const files = pickedItems().filter((i) => i && !i.isdir);
+    if (!files.length) { notice = 'Скачивать можно только файлы, а не папки.'; return; }
+    for (let n = 0; n < files.length; n += 1) {
+      notice = 'Скачиваем файл ' + (n + 1) + ' из ' + files.length + ': ' + files[n].server_filename;
+      await download(files[n]);
+      /* Для больших файлов downloadOwn запускает скрытый iframe и возвращает
+         управление сразу. Небольшая пауза даёт браузеру зарегистрировать
+         очередной download, не смешивая все запросы в один. */
+      if (n + 1 < files.length) await new Promise((resolve) => setTimeout(resolve, 220));
+    }
+    notice = 'Запущено скачивание файлов: ' + files.length + '.';
     picked = [];
   }
 
