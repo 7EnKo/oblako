@@ -1423,10 +1423,10 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
    открытием файла или папки; панель появляется только после удержания и
    выделения ровно одного объекта. */
 .files-view .tile .t-act{opacity:0;pointer-events:none}
-.files-view .tile.on .t-act{opacity:1;pointer-events:auto}
+.files-view .tile.on .t-act{opacity:0;pointer-events:none}
 .files-view .tile .t-more{display:none}
 .files-view .row .r-act{opacity:0}
-.files-view .row.on .r-act{opacity:1}
+.files-view .row.on .r-act{opacity:0}
 .files-view .row .r-acts.off{visibility:hidden}
 .files-view .f-name{width:100%;padding:0;text-align:left;border:0;background:none;cursor:pointer}
 

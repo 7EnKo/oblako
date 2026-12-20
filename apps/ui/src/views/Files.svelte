@@ -1318,14 +1318,14 @@
             {#if !item.isdir}<span class="badge">{k.label}</span>{/if}
             </button>
 
-            <!-- Действия принадлежат только одному выделенному объекту. Одного
-                 hover недостаточно: обычный клик открывает объект, удержание
-                 выделяет его, а при нескольких объектах работает нижняя панель. -->
-            {#if !selection || (selection && picked.length === 1 && pickedSet.has(String(item.fs_id)))}
+            <!-- Индивидуальные действия доступны только до выделения. После
+                 удержания объектом управляет единая нижняя панель — так кнопки
+                 не дублируются на карточке и внизу окна. -->
+            {#if !selection}
               <button class="t-more" aria-label="Действия с объектом"
                       title="Открыть, переименовать, копировать, переместить, удалить, скачать, поделиться"
                       onclick={() => (actOpen = actOpen === item.fs_id ? null : item.fs_id)}>⋯</button>
-              <div class="t-act" class:on={actOpen === item.fs_id || (selection && picked.length === 1 && pickedSet.has(String(item.fs_id)))}>
+              <div class="t-act" class:on={actOpen === item.fs_id}>
                 {#if trash}
                   <button class="t-btn" title="Вернуть из корзины на прежнее место" onclick={() => doRestore([item])}>↩</button>
                   <button class="t-btn danger" title="Убрать из корзины окончательно — вернуть будет нельзя" onclick={() => openGone([item], false)}>🗑</button>
@@ -1373,7 +1373,7 @@
           </button>
           <span class="r-size">{item.isdir ? 'папка' : (pi ? pi.sizeText : sizeOf(item))}</span>
           <span class="r-date">{trash ? (pi ? pi.leftText : leftText(item)) : (pi ? pi.fullDate : humanDate(item.server_ctime).slice(0, 16))}</span>
-          <div class="r-acts" class:off={selection && picked.length > 1}>
+          <div class="r-acts" class:off={selection}>
             {#if trash}
               <button class="r-act chip" onclick={() => doRestore([item])} title="Вернуть из корзины на прежнее место">↩</button>
               <button class="r-act chip del" onclick={() => openGone([item], false)} title="Убрать из корзины окончательно — вернуть будет нельзя">🗑</button>
