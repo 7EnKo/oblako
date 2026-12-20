@@ -1429,6 +1429,8 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .files-view .row.on .r-act{opacity:0}
 .files-view .row .r-acts.off{visibility:hidden}
 .files-view .f-name{width:100%;padding:0;text-align:left;border:0;background:none;cursor:pointer}
+.files-view .dock .btn.icon-only{width:34px;height:34px;min-width:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-size:17px;line-height:1}
+.files-view .dock .btn.icon-only[title]{cursor:pointer}
 
 /* Индикатор генерации — функциональный, а не декоративный эффект. Он должен
    двигаться, чтобы было понятно: ответ ещё формируется. */

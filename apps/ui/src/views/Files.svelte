@@ -112,7 +112,9 @@
   let thumbObserver = null;
   function lazyThumb(node, id) {
     const show = () => {
-      if (!thumbReady.has(id)) thumbReady.add(id);
+      /* Не мутируем Set на месте: явная замена гарантирует обновление шаблона
+         во всех режимах Svelte 5 и возвращает превью сразу после пересечения. */
+      if (!thumbReady.has(id)) thumbReady = new Set(thumbReady).add(id);
       if (thumbObserver) thumbObserver.unobserve(node);
     };
     if (typeof IntersectionObserver !== 'function') {
@@ -569,6 +571,12 @@
     const first = items.find((i) => i.fs_id === picked[0]);
     if (first) await download(first);
     picked = [];
+  }
+
+  async function sharePicked() {
+    const item = pickedItems().find((i) => i && !i.isdir);
+    if (!item) { notice = 'Поделиться можно только файлом.'; return; }
+    await share(item);
   }
 
   /* «Поделиться»: наш сервер выдаёт публичную ссылку, а открывается она уже
@@ -1409,16 +1417,19 @@
     <div class="dock">
       <span class="count">Выбрано: {picked.length}</span>
       {#if trash}
-        <button class="btn primary" onclick={() => doRestore(pickedItems())}>Вернуть на место</button>
-        <button class="btn danger" onclick={() => openGone(pickedItems(), false)}>Убрать навсегда</button>
+        <button class="btn primary icon-only" title="Вернуть на место" aria-label="Вернуть на место" onclick={() => doRestore(pickedItems())}>↩</button>
+        <button class="btn danger icon-only" title="Убрать навсегда" aria-label="Убрать навсегда" onclick={() => openGone(pickedItems(), false)}>🗑</button>
       {:else}
-        <button class="btn primary" onclick={downloadPicked}>Скачать</button>
-        <button class="btn" onclick={() => pickPicked('copy')}>Копировать в…</button>
-        <button class="btn" onclick={() => pickPicked('move')}>Переместить в…</button>
-        <button class="btn danger" onclick={() => openDelete(pickedItems())}>Удалить</button>
-        <button class="btn" class:primary={$chatPick.on} onclick={attachPicked}>Закрепить в беседе</button>
+        <button class="btn primary icon-only" title="Скачать" aria-label="Скачать" onclick={downloadPicked}>↓</button>
+        {#if picked.length === 1 && pickedItems()[0] && !pickedItems()[0].isdir}
+          <button class="btn icon-only" title="Поделиться" aria-label="Поделиться" onclick={sharePicked}>⇪</button>
+        {/if}
+        <button class="btn icon-only" title="Копировать в другую папку" aria-label="Копировать в другую папку" onclick={() => pickPicked('copy')}>⧉</button>
+        <button class="btn icon-only" title="Переместить в другую папку" aria-label="Переместить в другую папку" onclick={() => pickPicked('move')}>⇄</button>
+        <button class="btn danger icon-only" title="Удалить" aria-label="Удалить" onclick={() => openDelete(pickedItems())}>🗑</button>
+        <button class="btn icon-only" class:primary={$chatPick.on} title="Закрепить в беседе" aria-label="Закрепить в беседе" onclick={attachPicked}>📌</button>
       {/if}
-      <button class="btn" onclick={() => (picked = [])}>Снять выбор</button>
+      <button class="btn icon-only" title="Снять выбор" aria-label="Снять выбор" onclick={() => (picked = [])}>×</button>
     </div>
   {/if}
 
