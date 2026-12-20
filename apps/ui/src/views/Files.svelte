@@ -298,6 +298,10 @@
   let bandDir = 0;      /* куда подматывать список: -1 вверх, 1 вниз, 0 — стоим */
   let bandSpeed = 0;    /* сколько точек за шаг */
   let bandFrame = 0;    /* отметка шага подмотки */
+  let holdTimer = 0;    /* удержание объекта превращает клик в выделение */
+  let holdId = null;
+  let holdPoint = null;
+  let holdTriggered = false;
   const BAND_MIN = 6;   /* меньше этого — это щелчок, а не рамка */
   const BAND_ZONE = 64; /* у самого края списка начинаем подматывать */
   const BAND_STEP = 16; /* сколько точек за один шаг подмотки */
@@ -307,6 +311,21 @@
      тяга выйдет за порог, кнопка не сработает (см. bandEnd), а простой щелчок
      по ней работает как раньше. */
   const BAND_SKIP = 'a, input, label, .tick, .dlg, .dock, .bar, .tools, .crumbs, .up-flag, .put-mask, .rows-head, .share-qr';
+  const HOLD_SKIP = 'input, label, a, .t-act, .t-more, .t-btn, .r-act';
+
+  function clearHold() {
+    if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; }
+    holdId = null;
+    holdPoint = null;
+  }
+
+  function holdPick(id) {
+    const item = items.find((i) => String(i.fs_id) === String(id));
+    if (!item || isPicked(item)) return;
+    picked = picked.concat(item.fs_id);
+    pickedInfo = Object.assign({}, pickedInfo, { [String(item.fs_id)]: tileSnap(item) });
+    holdTriggered = true;
+  }
 
   /* Ближайший предок, который прокручивается: список тянется за курсором,
      когда тот уходит за верхний или нижний край видимой части. */
@@ -414,6 +433,14 @@
     if (!viewEl || e.button !== 0 || e.pointerType === 'touch') return;
     const t = e.target;
     if (t && t.closest && t.closest(BAND_SKIP)) return;
+    clearHold();
+    holdTriggered = false;
+    const objectNode = t && t.closest ? t.closest('.tile, .row') : null;
+    if (objectNode && !(t.closest && t.closest(HOLD_SKIP))) {
+      holdId = objectNode.getAttribute('data-id');
+      holdPoint = { x: e.clientX, y: e.clientY };
+      holdTimer = setTimeout(() => { holdTimer = 0; holdPick(holdId); }, 460);
+    }
     bandMoved = false;
     bandBase = picked.slice();
     bandScroll = bandScrollBox();
@@ -426,6 +453,7 @@
   }
   function bandMove(e) {
     if (!bandC) return;
+    if (holdPoint && (Math.abs(e.clientX - holdPoint.x) + Math.abs(e.clientY - holdPoint.y) >= BAND_MIN)) clearHold();
     bandPtr = { x: e.clientX, y: e.clientY };
     if (!bandScroll) bandScroll = bandScrollBox();
     const c = bandToContent(e.clientX, e.clientY);
@@ -438,7 +466,10 @@
   }
   function bandEnd() {
     if (!bandC) return;
+    clearHold();
     const moved = bandMoved;
+    const held = holdTriggered;
+    holdTriggered = false;
     bandRollStop();
     bandScroll = null;
     band = null;
@@ -446,7 +477,7 @@
     bandPtr = null;
     bandMoved = false;
     if (document.body && document.body.style) document.body.style.userSelect = '';
-    if (moved) {
+    if (moved || held) {
       /* Рамка уже отметила объекты. Гасим одиночный щелчок, который браузер
          шлёт после отпускания: иначе открылся бы файл под курсором. */
       const stop = (ev) => {
@@ -857,7 +888,16 @@
     if (!p) return;
     p.busy = true; p.err = '';
     pk = pk;
-    try { p.list = (await api.list(p.dir, { num: 300 })).filter((i) => i && i.isdir); }
+    try {
+      const sourcePaths = p.items.map((it) => regularDir(it.path || joinPath(dir, it.server_filename)));
+      p.list = (await api.list(p.dir, { num: 300 })).filter((i) => {
+        if (!i || !i.isdir) return false;
+        const candidate = regularDir(joinPath(p.dir, i.server_filename));
+        /* Нельзя выбрать саму выделенную папку или её вложенную папку:
+           иначе перенос папки внутрь себя завершится ошибкой сервиса. */
+        return !sourcePaths.some((src) => candidate === src || candidate.indexOf(src + '/') === 0);
+      });
+    }
     catch (e) { p.err = (e && e.message) || 'Папку открыть не вышло.'; p.list = []; }
     p.busy = false; pk = pk;
   }
@@ -876,6 +916,11 @@
     pickLoad();
   }
   function closePick() { pk = null; }
+  function transferBlocked(p) {
+    if (!p || p.mode !== 'move') return false;
+    const dest = regularDir(p.dir);
+    return p.items.some((it) => dirOf(it.path || joinPath(dir, it.server_filename)) === dest);
+  }
 
   /* Служебные мелочи путей: полный путь, папка объекта, папка без хвостовой
      черты и хвост имени без расширения — чтобы собрать имя копии. */
@@ -906,6 +951,11 @@
     const p = pk;
     if (!p || p.busy) return;
     const dest = regularDir(p.dir);
+    if (mode === 'move' && transferBlocked(p)) {
+      p.err = 'Эти объекты уже находятся в выбранной папке.';
+      pk = pk;
+      return;
+    }
     const opera = mode === 'copy' ? 'copy' : 'move';
     p.busy = true; p.err = ''; pk = pk;
     const list = p.items.map((it) => {
@@ -1268,15 +1318,14 @@
             {#if !item.isdir}<span class="badge">{k.label}</span>{/if}
             </button>
 
-            <!-- Кнопки лежат на самом превью и появляются при наведении — как в
-                 беседе: только знак, без подписи, полупрозрачный фон. Пока идёт
-                 отметка объектов, они убраны: работа идёт сразу с набором, а
-                 отметка ставится флажком в углу. -->
-            {#if !selection}
+            <!-- Действия принадлежат только одному выделенному объекту. Одного
+                 hover недостаточно: обычный клик открывает объект, удержание
+                 выделяет его, а при нескольких объектах работает нижняя панель. -->
+            {#if !selection || (selection && picked.length === 1 && pickedSet.has(String(item.fs_id)))}
               <button class="t-more" aria-label="Действия с объектом"
                       title="Открыть, переименовать, копировать, переместить, удалить, скачать, поделиться"
                       onclick={() => (actOpen = actOpen === item.fs_id ? null : item.fs_id)}>⋯</button>
-              <div class="t-act" class:on={actOpen === item.fs_id}>
+              <div class="t-act" class:on={actOpen === item.fs_id || (selection && picked.length === 1 && pickedSet.has(String(item.fs_id)))}>
                 {#if trash}
                   <button class="t-btn" title="Вернуть из корзины на прежнее место" onclick={() => doRestore([item])}>↩</button>
                   <button class="t-btn danger" title="Убрать из корзины окончательно — вернуть будет нельзя" onclick={() => openGone([item], false)}>🗑</button>
@@ -1295,7 +1344,7 @@
             {/if}
           </div>
 
-          <div class="f-name">{item.server_filename}</div>
+          <button class="f-name" onclick={() => act(item)} title={item.server_filename}>{item.server_filename}</button>
 
           <div class="f-meta">
             <span>{item.isdir ? 'папка' : (pi ? pi.sizeText : sizeOf(item))}</span>
@@ -1324,7 +1373,7 @@
           </button>
           <span class="r-size">{item.isdir ? 'папка' : (pi ? pi.sizeText : sizeOf(item))}</span>
           <span class="r-date">{trash ? (pi ? pi.leftText : leftText(item)) : (pi ? pi.fullDate : humanDate(item.server_ctime).slice(0, 16))}</span>
-          <div class="r-acts" class:off={selection}>
+          <div class="r-acts" class:off={selection && picked.length > 1}>
             {#if trash}
               <button class="r-act chip" onclick={() => doRestore([item])} title="Вернуть из корзины на прежнее место">↩</button>
               <button class="r-act chip del" onclick={() => openGone([item], false)} title="Убрать из корзины окончательно — вернуть будет нельзя">🗑</button>
@@ -1453,9 +1502,12 @@
           {/if}
         </div>
         {#if pk.err}<div class="dlg-e">{pk.err}</div>{/if}
+        {#if !pk.busy && transferBlocked(pk)}
+          <div class="dlg-h">Выбранные объекты уже находятся в этой папке — выберите другую папку.</div>
+        {/if}
         <div class="dlg-b">
           <button class="btn" onclick={closePick} disabled={pk.busy}>Отмена</button>
-          <button class="btn primary" onclick={() => runTransfer(pk.mode)} disabled={pk.busy}>
+          <button class="btn primary" onclick={() => runTransfer(pk.mode)} disabled={pk.busy || transferBlocked(pk)}>
             Положить сюда {pk.dir === '/' ? '(в «Мои файлы»)' : ''}
           </button>
         </div>

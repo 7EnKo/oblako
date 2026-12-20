@@ -1419,6 +1419,17 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .nav-item:hover{transform:none}
 .files-view .seg button,.files-view .t-btn,.files-view .t-more,.files-view .r-act.chip{transition:background .12s,color .12s,border-color .12s}
 
+/* Действия объекта не всплывают от одного наведения. Обычный клик остаётся
+   открытием файла или папки; панель появляется только после удержания и
+   выделения ровно одного объекта. */
+.files-view .tile .t-act{opacity:0;pointer-events:none}
+.files-view .tile.on .t-act{opacity:1;pointer-events:auto}
+.files-view .tile .t-more{display:none}
+.files-view .row .r-act{opacity:0}
+.files-view .row.on .r-act{opacity:1}
+.files-view .row .r-acts.off{visibility:hidden}
+.files-view .f-name{width:100%;padding:0;text-align:left;border:0;background:none;cursor:pointer}
+
 /* Индикатор генерации — функциональный, а не декоративный эффект. Он должен
    двигаться, чтобы было понятно: ответ ещё формируется. */
 .ai-pane .dots span{animation:bl 1s infinite;transform:none}
