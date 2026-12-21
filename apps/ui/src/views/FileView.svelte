@@ -159,7 +159,14 @@
     if (!item) return;
     const k = histKey(item, name);
     const pic = mode === 'pic' && !!imgEl && imgEl.complete && imgEl.naturalWidth > 0;
-    const thumb = pic ? histImageThumb(imgEl) : '';
+    let thumb = pic ? histImageThumb(imgEl) : '';
+    /* Снимок из списка файлов: его копию держит наша служба, поэтому у записи
+       в истории картинка остаётся и тогда, когда снимок с самого файла взять
+       не выходит (файл отдан узлом хранилища — чужой источник). */
+    if (!thumb && (mode === 'pic' || mode === 'video') && item.thumbs) {
+      const th = item.thumbs.url1 || item.thumbs.url2 || '';
+      if (th) thumb = api.toLocalMedia(th);
+    }
     if (remembered === k && (rememberedThumb || !pic)) return;
     const t = text || entryText || (html ? histTextFromHtml(html) : '');
     const snip = thumb ? null : histSnip(t);
@@ -170,7 +177,7 @@
     if (mode !== 'archive') pvCacheSet(k, { mode, text, html, entryText, link, note, small, at: Date.now() });
     histAdd({
       key: k, name, ext: (extOfName(name) || '').toLowerCase(), at: Date.now(),
-      thumb, snip, src: pic && link ? link : '', item: histItemOf(item, name)
+      thumb, snip, src: !thumb && pic && link ? link : '', item: histItemOf(item, name)
     });
   }
   /* Картинка доехала — теперь с неё можно сделать миниатюру. */

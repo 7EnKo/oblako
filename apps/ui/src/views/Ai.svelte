@@ -5603,6 +5603,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let histImg = $state(null);
   let histDone = '';
   let histDonePic = false;
+  /* История в боковой панели: тот же список недавних, только без окна показа
+     файла. Так она доступна всегда — даже когда ни один файл не открыт. */
+  let histSide = $state(false);
+  let histPanelEl = $state(null);
 
   function histRemember() {
     const f = pvCur();
@@ -5655,6 +5659,39 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     } else done();
   }
 
+  /* ---------- история как боковая панель ----------
+
+     Список недавних можно открыть и без файла: он встаёт в ту же боковую
+     панель, что и окно показа, и остаётся доступным кнопкой в шапке. */
+  function toggleHistSide() {
+    histSide = !histSide;
+    if (histSide) histOn = false;
+  }
+  function closeHistSide() { histSide = false; }
+
+  function sideGripDown(e) {
+    if (e.button !== undefined && e.button !== 0) return;
+    const box = histPanelEl ? histPanelEl.getBoundingClientRect() : null;
+    pvGrip = { x: e.clientX, startW: box ? box.width : (pvWidth || 600) };
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* необязательно */ }
+    e.preventDefault();
+  }
+  function sideGripMove(e) {
+    if (!pvGrip) return;
+    pvWidth = pvClampWidth(pvGrip.startW + (pvGrip.x - e.clientX));
+  }
+
+  /* Выбрали запись в списке: файл беседы показываем здесь же, файл облака —
+     тем же путём, что и из списка файлов. */
+  function histPickSide(e) {
+    const h = (e && e.detail) || {};
+    if (!h.item) return;
+    histSide = false;
+    if (h.chatKind) { openPreview(h.chatKind, [h.item], 0, {}); return; }
+    if (h.item.fs_id) { openItem(h.item, h.dir || ''); return; }
+    histSide = true;
+  }
+
   /* Выбрали карточку: знакомый файл беседы показываем здесь же, а файл облака
      открываем тем же путём, что и из списка файлов. */
   function histPick(e) {
@@ -5666,6 +5703,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   }
 
   function openPreview(kind, items, index, ctx) {
+    if (histSide) histSide = false;
     pvWatchOn();
     const src = items || [];
     const c = ctx || {};
@@ -7841,6 +7879,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         <button class="chip icon-only" title="Как показывать файлы ответа: без повторов или ровно как перечисляет служба" aria-label="Вид списка файлов" onclick={toggleFileView}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.8h7L18 8.6v11.6H6V3.8Z"/><path d="M13 3.8v4.8h5"/></svg>
         </button>
+        <button class="chip icon-only" class:on={histSide}
+                title="Недавние файлы: то, что уже смотрели, с миниатюрами — к любому можно вернуться"
+                aria-label="История просмотра" onclick={toggleHistSide}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.2v5l3.4 2"></path></svg>
+        </button>
         {#if pv && !pvOpen}
           <button class="icon-btn" title="Показать просмотр" onclick={showPreview}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10 3.5 5.5 8l4.5 4.5" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"></path></svg>
@@ -8647,6 +8690,26 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       {/if}
     </aside>
     {/key}
+  {/if}
+
+  {#if histSide}
+    <aside class="pv open" style={pvWidthStyleNow} bind:this={histPanelEl} aria-label="История просмотра">
+      <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
+           title="Потяните, чтобы изменить ширину. Двойной щелчок — вернуть прежнюю"
+           onpointerdown={sideGripDown} onpointermove={sideGripMove} onpointerup={pvGripUp}
+           onpointercancel={pvGripUp} ondblclick={pvGripReset}></div>
+      <div class="pv-bar">
+        <span class="pv-name">История просмотра</span>
+        <span class="pv-tools">
+          <button class="icon-btn" title="Закрыть" onclick={closeHistSide} aria-label="Закрыть историю">
+            <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
+          </button>
+        </span>
+      </div>
+      <div class="pv-body hist-body">
+        <PvHistory compact head={false} on:pick={histPickSide} on:close={closeHistSide} />
+      </div>
+    </aside>
   {/if}
 
   {#if svOpen}

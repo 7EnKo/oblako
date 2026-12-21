@@ -56,6 +56,6 @@
     </span>
   </div>
   <div class="pv-body hist-body">
-    <PvHistory compact on:pick={pick} on:close={() => dispatch('close')} />
+    <PvHistory compact head={false} on:pick={pick} on:close={() => dispatch('close')} />
   </div>
 </aside>

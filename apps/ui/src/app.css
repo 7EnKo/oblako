@@ -1505,39 +1505,44 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .jr-down{color:var(--warn)}
 .jr-up{color:var(--ok)}
 
-/* ---------- История просмотра: лента недавних файлов ----------
-   Как список недавних приложений в телефоне: карточки листаются влево-вправо,
-   у каждой — миниатюра (у картинки сама картинка, у документа и текста —
-   начало первой страницы). Окно показа при открытии ленты уменьшается
-   и встаёт в неё своей карточкой — переход вида pv-morph. */
+/* ---------- История просмотра: список недавних файлов ----------
+   Столбиком, во всю ширину боковой панели: у каждой записи снимок
+   (у картинки сама картинка, у документа и текста — начало первой страницы).
+   Список прокручивается вверх и вниз. Окно показа при открытии истории
+   уменьшается и встаёт в неё своей записью — переход вида pv-morph. */
 .hist{display:flex;flex-direction:column;gap:10px;min-height:0;height:100%}
 .hist-head{display:flex;align-items:center;gap:8px;flex:0 0 auto}
 .hist-title{font-size:13px;color:var(--text)}
 .hist-n{font-size:11.5px;color:var(--muted)}
 .hist-nav{display:flex;gap:4px;margin-left:auto}
 .hist-nav .chip{padding:2px 10px;font-size:15px;line-height:1.2}
-.hist-strip{display:flex;gap:12px;align-items:flex-start;overflow-x:auto;overflow-y:hidden;
-  scroll-snap-type:x mandatory;padding:2px 2px 10px;min-height:0;outline:none}
+.hist-strip{display:flex;flex-direction:column;gap:12px;align-items:stretch;flex:1 1 auto;
+  overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:2px 2px 10px;min-height:0;outline:none}
 .hist-strip:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
-.hist-card{position:relative;flex:0 0 auto;width:170px;scroll-snap-align:start;display:flex;
+.hist-card{position:relative;flex:0 0 auto;width:100%;display:flex;
   flex-direction:column;gap:6px;background:var(--panel-2);border:1px solid var(--line);
-  padding:8px;cursor:pointer;color:var(--text);text-align:left;user-select:none}
+  border-radius:var(--r-md);padding:8px;cursor:pointer;color:var(--text);text-align:left;user-select:none}
 .hist-card:hover{border-color:var(--line-2)}
 .hist-card.cur{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .hist-card:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
-.hist-pic{position:relative;display:block;width:100%;height:112px;overflow:hidden;
-  background:var(--panel);border:1px solid var(--line)}
-/* Снимок не режем по краям: карточка маленькая, важно узнать картинку целиком. */
+.hist-pic{position:relative;display:block;width:100%;height:150px;overflow:hidden;
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r-sm)}
+/* Снимок не режем по краям: важно узнать картинку целиком. */
 .hist-pic img{display:block;width:100%;height:100%;object-fit:contain;background:#0b0f15}
 /* Начало первой страницы должно читаться: строки крупнее и светлее. */
 .hist-snip{display:block;padding:7px 8px;color:var(--text);
   font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre;overflow:hidden;height:100%}
+/* У записи без картинки окно снимка подстраивается под начало страницы:
+   короткий текст не оставляет пустого места, длинный — обрезается. */
+.hist-pic.snip-only{height:auto;min-height:56px;max-height:150px}
+.hist-pic.snip-only .hist-snip{height:auto}
 .hist-snip i{display:block;font-style:normal;overflow:hidden;text-overflow:ellipsis}
 .hist-ext{position:absolute;inset:0;display:grid;place-items:center;font-size:12px;
   letter-spacing:.08em;color:var(--muted)}
-.hist-name{font-size:12px;line-height:1.3;overflow:hidden;text-overflow:ellipsis;
+.hist-line{display:flex;align-items:baseline;gap:8px;min-width:0}
+.hist-name{font-size:13px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
-.hist-at{font-size:10.5px;color:var(--muted)}
+.hist-at{font-size:11px;color:var(--muted);margin-left:auto;white-space:nowrap}
 .hist-x{position:absolute;top:4px;right:4px;width:20px;height:20px;display:grid;place-items:center;
   background:rgba(0,0,0,.6);border:1px solid var(--line);color:#fff;font-size:13px;line-height:1;
   opacity:0;transition:opacity .15s}
