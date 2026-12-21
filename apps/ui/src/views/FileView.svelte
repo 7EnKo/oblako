@@ -34,6 +34,8 @@
   /* Общая рамка боковой панели — одна на облако и беседу. */
   import PvPanel from '../lib/PvPanel.svelte';
   import { fileSnap } from '../lib/snap.js';
+  /* Страницы PDF — только листы, без полосы инструментов просмотрщика. */
+  import PdfPages from '../lib/PdfPages.svelte';
   pvUseScope('cloud');
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
@@ -158,6 +160,11 @@
   let imgEl = $state(null);        /* показанная картинка: с неё делаем миниатюру */
   let remembered = '';             /* какой файл уже записали в историю */
   let rememberedThumb = false;     /* была ли у него миниатюра-картинка */
+  /* Документ PDF: первая страница, нарисованная при показе, — она и станет
+     снимком в истории вместо пустого белого листа. pdfFail — документ не
+     поддался разбору, тогда показываем его прежней рамкой браузера. */
+  let pdfThumb = $state('');
+  let pdfFail = $state(false);
   let rememberedList = false;      /* был ли у него перечень упаковки */
   /* Что сейчас показано как код: выбранная запись архива или сам файл. */
   const shownCode = $derived(entryName && entryText ? entryText : text);
@@ -179,6 +186,9 @@
       const th = item.thumbs.url1 || item.thumbs.url2 || '';
       if (th) thumb = api.toLocalMedia(th);
     }
+    /* Начало документа PDF: страницу нарисовали при показе — её и кладём
+       в историю, чтобы документ узнавался по первой странице. */
+    if (!thumb && mode === 'pdf' && pdfThumb) thumb = pdfThumb;
     /* Упаковка: перечень её записей — он нужен и для снимка, и для
        припомненного содержимого (чтобы перечень появлялся сразу). */
     const list = mode === 'archive' && entries.length
@@ -217,6 +227,13 @@
   }
   /* Картинка доехала — теперь с неё можно сделать миниатюру. */
   function picLoaded() { remembered = ''; rememberedThumb = false; remember(); }
+  /* Первая страница PDF нарисована — она становится снимком в истории. */
+  function pdfFirst(url) {
+    if (!url) return;
+    pdfThumb = url;
+    remembered = ''; rememberedThumb = false;
+    remember();
+  }
 
   /* Открыть или закрыть историю. Как в телефоне: текущее окно уменьшается и
      встаёт в список недавних, а при выборе файла — разворачивается обратно.
@@ -1079,7 +1096,13 @@
     {:else if mode === 'audio' && link}
       <audio class="pv-audio" src={link} controls></audio>
     {:else if mode === 'pdf' && link}
-      <iframe class="pv-doc" src={link} title={name}></iframe>
+      {#if pdfFail}
+        <!-- Разбор не поддался: показываем прежней рамкой браузера, но без
+             полосы инструментов и правки. -->
+        <iframe class="pv-doc" src={link + '#toolbar=0&navpanes=0&view=FitH'} title={name}></iframe>
+      {:else}
+        <PdfPages src={link} onfirst={pdfFirst} onfail={() => (pdfFail = true)} />
+      {/if}
     {:else if mode === 'docx' && buf}
       {#if pageOn}
         <div class="docx-page" bind:this={pageEl}></div>

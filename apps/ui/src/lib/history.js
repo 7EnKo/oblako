@@ -149,7 +149,8 @@ export function histWord(mode) {
    качестве; иначе обычный JPEG. */
 export function histImageThumb(img, max) {
   try {
-    const w = img.naturalWidth, h = img.naturalHeight;
+    /* Годится и картинка, и готовый холст (страница документа). */
+    const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
     if (!w || !h) return '';
     const lim = max || 760;
     const k = Math.min(1, lim / Math.max(w, h));

@@ -52,6 +52,8 @@
   import { fileSnap } from '../lib/snap.js';
   /* Общая рамка боковой панели — одна на облако и беседу. */
   import PvPanel from '../lib/PvPanel.svelte';
+  /* Страницы PDF — только листы, без полосы инструментов просмотрщика. */
+  import PdfPages from '../lib/PdfPages.svelte';
   pvUseScope('chat');
   import { isJsName } from '../lib/jsrun.js';
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
@@ -5615,6 +5617,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let histDone = '';
   let histDonePic = false;
   let histDoneList = false;
+  /* Документ PDF: первая страница, нарисованная при показе, становится
+     снимком в истории. pdfFail — разбор не поддался, тогда показываем
+     документ прежней рамкой браузера (но без полосы инструментов).
+     pdfAlt — запасной адрес файла через нашу службу. */
+  let pvPdfThumb = $state('');
+  let pvPdfFail = $state(false);
+  let pvAlt = $state('');
   /* История в боковой панели: тот же список недавних, только без окна показа
      файла. Так она доступна всегда — даже когда ни один файл не открыт. */
   let histSide = $state(false);
@@ -5634,6 +5643,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       const th = f.thumbs.url1 || f.thumbs.url2 || '';
       if (th) thumb = api.toLocalMedia(th);
     }
+    /* Начало документа PDF: страницу нарисовали при показе — её и кладём
+       в историю, чтобы документ узнавался по первой странице. */
+    if (!thumb && pv.kind === 'pdf' && pvPdfThumb) thumb = pvPdfThumb;
     /* Упаковка: перечень её записей — он нужен и для снимка записи. */
     const list = pvEntries.length ? histListLines(pvEntries, sizeText, 60) : null;
     const hasList = !!(list && list.length);
@@ -5661,6 +5673,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     });
   }
   function histPicLoaded() { histDone = ''; histDonePic = false; histRemember(); }
+  /* Первая страница PDF нарисована — она становится снимком в истории. */
+  function pvPdfFirst(url) {
+    if (!url) return;
+    pvPdfThumb = url;
+    histDone = ''; histDonePic = false;
+    histRemember();
+  }
 
   /* Открыть или закрыть историю: панель уменьшается и встаёт в ленту недавних,
      при выборе файла — разворачивается обратно. Где переходы вида не
@@ -5762,6 +5781,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        самому снимку. */
     pvNav = true;
     pv = null;
+    pvPdfThumb = ''; pvPdfFail = false; pvAlt = '';
     pv = { kind: show, base: kind, items: list, index: i, cur: cur, link: '', busy: true, failed: false, viaHelper: false, stage: 0 };
     pvOpen = true;
     const gen = ++pvGen;
@@ -6308,7 +6328,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        открываются и ваши файлы, и файлы ответа. */
     let raw = await pvUrl(cur);
     if (pv !== token || !pv) return;
-    if (raw) { pv = Object.assign({}, pv, { link: api.directBlobKind(raw, name, '', false, pv.kind), busy: false, failed: false, viaHelper: true }); return; }
+    if (raw) {
+      /* Запасной адрес — через нашу службу: прямой адрес хранилища иногда
+         закрыт чужим правилом, и разбор документа по нему не идёт. */
+      pvAlt = pv.kind === 'pdf' ? api.blobUrl(raw, name, '', false) : '';
+      pv = Object.assign({}, pv, { link: api.directBlobKind(raw, name, '', false, pv.kind), busy: false, failed: false, viaHelper: true });
+      return;
+    }
     pv = Object.assign({}, pv, { link: direct, busy: false, failed: !direct, viaHelper: false });
   }
 
@@ -6327,7 +6353,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       if (pv !== token) return;
       pvRaw = raw || pvRaw;
       api.tlog('предпросмотр:', name, '| адрес:', String(raw || '').slice(0, 90) || '(нет)');
-      if (raw) { pv = Object.assign({}, pv, { link: api.directBlobKind(raw, name, '', false, pv.kind), viaHelper: true, stage: 1 }); return; }
+      if (raw) {
+        pvAlt = pv.kind === 'pdf' ? api.blobUrl(raw, name, '', false) : '';
+        pv = Object.assign({}, pv, { link: api.directBlobKind(raw, name, '', false, pv.kind), viaHelper: true, stage: 1 });
+        return;
+      }
     } else if (stage === 1 && direct) {
       pv = Object.assign({}, pv, { link: direct, viaHelper: false, stage: 2 });
       return;
@@ -6899,6 +6929,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     }
     const cur = pv.items[i] || {};
     const show = previewKind(cur, pv.base || 'file');
+    pvPdfThumb = ''; pvPdfFail = false; pvAlt = '';
     pv = Object.assign({}, pv, { index: i, cur: cur, kind: show, link: '', failed: false, viaHelper: false, stage: 0 });
     const gen = ++pvGen;
     if (show === 'file') loadFileView(gen); else loadPreview();
@@ -8742,7 +8773,13 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         {:else if !pv.link}
           <div class="pv-note">{pvNote || 'Служба не дала предпросмотр для этого файла. Скачать его можно кнопкой вверху.'}</div>
         {:else if pv.kind === 'pdf'}
-          <iframe class="pv-doc" src={pv.link} title={pvName()}></iframe>
+          {#if pvPdfFail}
+            <!-- Разбор не поддался: показываем прежней рамкой браузера, но
+                 без полосы инструментов и правки. -->
+            <iframe class="pv-doc" src={pv.link + '#toolbar=0&navpanes=0&view=FitH'} title={pvName()}></iframe>
+          {:else}
+            <PdfPages src={pv.link} alt={pvAlt} onfirst={pvPdfFirst} onfail={() => (pvPdfFail = true)} />
+          {/if}
         {:else if pv.kind === 'video'}
           <video class="pv-media" src={pv.link} controls autoplay playsinline></video>
         {:else if pv.kind === 'audio'}
