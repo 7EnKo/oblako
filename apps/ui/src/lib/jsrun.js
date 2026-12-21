@@ -12,20 +12,111 @@
    Почему кадр, а не страница: код из чужого набора по публичной ссылке не
    должен дотянуться до куки и ключей нашего облака. Кадр без права на своё
    происхождение их не видит.
+
+   Передатчик. Браузеру читать ответ чужого сайта запрещено правилом «чужой
+   источник»: запрос уходит, а тело показывать нельзя. Поэтому сниппет в
+   песочнице может ходить по любому адресу через probe(...) — просьба уходит
+   наверх, в панель, а панель спрашивает нашу службу, которая читает чужой
+   ответ сама. Так работают и те сайты, которые обычному fetch не отдают
+   ничего. Ключи и печеньки облака при этом остаются наверху: в песочнице их
+   нет.
    ============================================================ */
 
-export const RUN_MS = 20 * 1000;   /* предел на один запуск */
-export const RUN_LINES = 500;      /* больше этого вывода не показываем */
+export const RUN_MS = 10 * 60 * 1000;   /* предел на один запуск: 10 минут */
+export const RUN_LINES = 20000;         /* столько строк вывода держим в памяти */
 
-const JS_EXT = /\.(?:js|mjs|cjs)$/i;
+const JS_EXT = /\.(?:js|mjs|cjs|jsx)$/i;
 
 /** Можно ли выполнить этот файл как код. */
 export function isJsName(name) {
   return JS_EXT.test(String(name || '').trim());
 }
 
-/* Кадр-песочница. Наружу отдаёт только строки вывода; внутрь принимает
-   «выполнить» и «остановить». Всё остальное — обвязка вокруг кода файла. */
+/* Мост к передатчику. Живёт и в исполнителе, и в кадре: код в песочнице не
+   может сам прочитать чужой ответ, поэтому просьба уходит наверх, а ответ
+   возвращается сюда же и превращается в привычный Response.
+
+   UP — «на ступень выше»: у исполнителя это кадр, у кадра — панель. */
+const BRIDGE_BODY = [
+  'var WAIT = {}, PN = 0;',
+  'function askP(req) {',
+  '  return new Promise(function (res, rej) {',
+  '    var pid = ++PN;',
+  '    var killer = setTimeout(function () {',
+  '      if (WAIT[pid]) { delete WAIT[pid]; rej(new Error("\\u043f\\u0435\\u0440\\u0435\\u0434\\u0430\\u0442\\u0447\\u0438\\u043a \\u043d\\u0435 \\u043e\\u0442\\u0432\\u0435\\u0442\\u0438\\u043b \\u0437\\u0430 90 \\u0441")); }',
+  '    }, 90000);',
+  '    WAIT[pid] = { res: res, rej: rej, kill: killer };',
+  '    UP({ k: "probe", pid: pid, req: req });',
+  '  });',
+  '}',
+  'addEventListener("message", function (e) {',
+  '  var d = e.data || {};',
+  '  if (d.jr !== "pb") return;',
+  '  var w = WAIT[d.pid];',
+  '  if (!w) return;',
+  '  delete WAIT[d.pid];',
+  '  clearTimeout(w.kill);',
+  '  if (d.ok) w.res(d); else w.rej(new Error(d.error || "\\u043f\\u0435\\u0440\\u0435\\u0434\\u0430\\u0442\\u0447\\u0438\\u043a \\u043e\\u0442\\u043a\\u0430\\u0437\\u0430\\u043b"));',
+  '});',
+  'function b64toBytes(s) {',
+  '  try {',
+  '    var bin = atob(s), out = new Uint8Array(bin.length);',
+  '    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);',
+  '    return out;',
+  '  } catch (e) { return ""; }',
+  '}',
+  'function mkResp(d) {',
+  '  var body = d.body_b64 ? b64toBytes(d.body_b64) : (d.body == null ? "" : String(d.body));',
+  '  var pod = (d.status === 204 || d.status === 304) ? null : body;',
+  '  try { return new Response(pod, { status: d.status, statusText: d.status_text || "" }); } catch (e) {}',
+  '  var text = typeof body === "string" ? body : "";',
+  '  return {',
+  '    ok: d.status >= 200 && d.status < 300,',
+  '    status: d.status,',
+  '    statusText: d.status_text || "",',
+  '    url: d.final_url || "",',
+  '    headers: { get: function (n) { return (d.headers && d.headers[String(n)]) || null; } },',
+  '    text: function () { return Promise.resolve(text); },',
+  '    json: function () { return Promise.resolve(JSON.parse(text)); }',
+  '  };',
+  '}',
+  'function probe(url, opts) {',
+  '  opts = opts || {};',
+  '  var req = { url: String(url), method: String(opts.method || "GET").toUpperCase() };',
+  '  var h = {}, k0;',
+  '  for (k0 in (opts.headers || {})) { if (opts.headers[k0] != null) h[k0] = String(opts.headers[k0]); }',
+  '  var b = opts.body;',
+  '  if (typeof b === "string") { req.body = b; }',
+  '  else if (b != null) {',
+  '    req.body = j(b);',
+  '    if (!h["Content-Type"] && !h["content-type"]) h["Content-Type"] = "application/json";',
+  '  }',
+  '  if (Object.keys(h).length) req.headers = h;',
+  '  if (opts.timeout) req.timeout = opts.timeout;',
+  '  OUT("net", "\\u2192 " + req.method + " " + req.url + "  (\\u0447\\u0435\\u0440\\u0435\\u0437 \\u043d\\u0430\\u0448 \\u0441\\u0435\\u0440\\u0432\\u0435\\u0440" + (opts.note ? ": " + opts.note : "") + ")");',
+  '  var t0 = Date.now();',
+  '  return askP(req).then(function (d) {',
+  '    OUT("net", "\\u2190 " + d.status + " " + (d.status_text || "") + " (" + (Date.now() - t0) + " \\u043c\\u0441, " + d.size + " \\u0431\\u0430\\u0439\\u0442) " + (d.final_url || req.url) + (d.cut ? "  [\\u043e\\u0442\\u0432\\u0435\\u0442 \\u0443\\u043a\\u043e\\u0440\\u043e\\u0447\\u0435\\u043d]" : ""));',
+  '    return mkResp(d);',
+  '  });',
+  '}',
+  'function probeJson(url, opts) { return probe(url, opts).then(function (r) { return r.json(); }); }',
+  'function probeText(url, opts) { return probe(url, opts).then(function (r) { return r.text(); }); }',
+  'function save(name, text) {',
+  '  UP({ k: "save", name: String(name || "\\u0432\\u044b\\u0432\\u043e\\u0434.txt"), text: String(text == null ? "" : text) });',
+  '  return "\\u0441\\u043e\\u0445\\u0440\\u0430\\u043d\\u0435\\u043d\\u043e: " + name;',
+  '}'
+].join('\n');
+
+const UP_WORKER = 'function (m) { try { postMessage(m); } catch (e) {} }';
+const UP_FRAME = "function (m) { try { parent.postMessage(m, '*'); } catch (e) {} }";
+
+function bridge(up) {
+  return 'var UP = ' + up + ';\n' + BRIDGE_BODY;
+}
+
+/* Кадр-песочница. Наружу отдаёт только строки вывода и просьбы к передатчику;
+   внутрь принимает «выполнить», «остановить» и ответы передатчика. */
 export const RUNNER_HTML = `<!doctype html><html lang="ru"><head><meta charset="utf-8"></head><body>
 <script>
 var W = null, CUR = 0;
@@ -61,13 +152,13 @@ function head() {
     '  self.fetch = function () {',
     '    var a = arguments, u = "";',
     '    try { u = (typeof a[0] === "string") ? a[0] : (a[0] && a[0].url) || ""; } catch (e) {}',
-    '    OUT("net", "\u2192 " + u);',
+    '    OUT("net", "\\u2192 " + u);',
     '    var t0 = Date.now();',
     '    return OF.apply(self, a).then(function (r) {',
-    '      OUT("net", "\u2190 " + r.status + " " + (r.statusText || "") + " (" + (Date.now() - t0) + " мс) " + u);',
+    '      OUT("net", "\\u2190 " + r.status + " " + (r.statusText || "") + " (" + (Date.now() - t0) + " \\u043c\\u0441) " + u);',
     '      return r;',
     '    }, function (e) {',
-    '      OUT("net", "\u2717 " + u + " \u2014 " + ((e && e.message) || e));',
+    '      OUT("net", "\\u2717 " + u + " \\u2014 " + ((e && e.message) || e));',
     '      throw e;',
     '    });',
     '  };',
@@ -83,7 +174,7 @@ function head() {
    номера строк в ошибках указывали на настоящие места в файле. Верхний
    await работает: обёртка асинхронная. */
 function wrap(code) {
-  return head() + '\\n' +
+  return head() + '\\n' + ${JSON.stringify(bridge(UP_WORKER))} + '\\n' +
     '(async function () {\\n' +
     'try {\\n' +
     'var R = await (async function () {\\n' + code + '\\n})();\\n' +
@@ -129,11 +220,19 @@ function run(d) {
   };
 }
 
+${bridge(UP_FRAME)}
+
 addEventListener('message', function (e) {
   var d = e.data || {};
   if (d.jr === 'run') { run(d); return; }
   if (d.jr === 'stop') { stopW('остановлено'); return; }
+  /* Ответ передатчика: исполнителю, а если его нет — мосту выше (он в этом же
+     кадре и уже разберёт ответ сам). */
+  if (d.jr === 'pb') { if (W) { try { W.postMessage(d); } catch (err) {} } return; }
   if (d.jr === 1) return;
+  /* Просьбы исполнителя наверх: к передатчику и на сохранение файлом. */
+  if (d.k === 'probe') { toP({ jr: 'probe', pid: d.pid, req: d.req }); return; }
+  if (d.k === 'save') { toP({ jr: 'save', name: d.name, text: d.text }); return; }
   if (d.k) toP({ jr: 1, k: d.k, id: CUR, text: d.text, why: d.why });
 });
 

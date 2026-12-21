@@ -2,20 +2,25 @@
   /* Запуск кода файла прямо в панели предпросмотра.
 
      Человек открывает сценарий, при необходимости правит его здесь же, жмёт
-     «Запустить» и рядом видит вывод: строки консоли, запросы в сеть, ответы и
+     «Выполнить» и рядом видит вывод: строки консоли, запросы в сеть, ответы и
      ошибки. Это нужно, чтобы разбирать чужие API: сниппет можно получить,
      поправить и выполнить, не выходя из предпросмотра.
 
      Код живёт в отдельной песочнице (см. jsrun.js): сети не лишён, но до
-     нашего облака, бесед и ключей не дотянется. Про интернет говорим прямо —
-     один раз перед первым запуском и значком рядом с кнопками. */
+     нашего облака, бесед и ключей не дотянется.
+
+     Передатчик. Чужой сайт не отдаёт свой ответ браузеру (правило «чужой
+     источник»), поэтому походы по адресам идут через probe(...) — просьба
+     уходит сюда, в панель, а панель спрашивает нашу службу, которая читает
+     ответ сама. Ключ передатчика в песочницу не попадает: он остаётся
+     здесь. */
   import { onMount, onDestroy } from 'svelte';
   import { RUNNER_HTML, RUN_MS, RUN_LINES } from './jsrun.js';
 
   let { code = '', name = '' } = $props();
 
   let src = $state(code);      /* то, что человек видит в редакторе */
-  let lines = $state([]);      /* вывод: { k, text } */
+  let lines = $state([]);      /* вывод: { id, k, text } */
   let running = $state(false);
   let ms = $state(0);
   let ask = $state(false);     /* спрашиваем про интернет перед первым запуском */
@@ -24,10 +29,17 @@
   let ready = $state(false);   /* песочница готова принимать код */
   let nonce = $state('1');     /* меняем — кадр перезагружается вместе с исполнителем */
   let outEl = $state(null);
+  let left = $state(0);        /* сколько минут осталось до конца запуска */
+  let bridge = $state(0);      /* 0 — не знаем, 1 — передатчик готов, 2 — нет */
+  let bridgeWhy = $state('');
+  let lineId = 0;
   let rid = 0;
   let timer = 0;
   let stopTimer = 0;
   let t0 = 0;
+  let keyWord = '';
+
+  const LIMIT_MIN = Math.round(RUN_MS / 60000);
 
   /* В панели открыли другой файл — показываем его код, а прежний вывод убираем. */
   $effect(() => {
@@ -45,9 +57,14 @@
   const PREF = { log: '', warn: 'предупреждение: ', error: 'ошибка: ', net: 'сеть: ',
     result: 'результат: ', note: 'заметка: ', done: '' };
 
+  function allOut() {
+    return lines.map((l) => (PREF[l.k] || '') + l.text).join('\n');
+  }
+
   function push(k, text) {
     if (lines.length >= RUN_LINES) return;
-    lines = lines.concat([{ k, text: text == null ? '' : String(text) }]);
+    lineId += 1;
+    lines.push({ id: lineId, k, text: text == null ? '' : String(text) });
     if (outEl) outEl.scrollTop = outEl.scrollHeight;
   }
 
@@ -61,13 +78,14 @@
     seen = true;
     lines = [];
     ms = 0;
+    left = LIMIT_MIN;
     rid += 1;
     t0 = Date.now();
     running = true;
     send();
     clearTimeout(timer);
     timer = setTimeout(() => {
-      push('warn', 'выполнение идёт дольше ' + RUN_MS / 1000 + ' с — остановил');
+      push('warn', 'выполнение идёт дольше ' + LIMIT_MIN + ' мин — остановил');
       kill();
     }, RUN_MS);
   }
@@ -99,9 +117,75 @@
     if (running) send();   /* запуск попросили раньше, чем песочница проснулась */
   }
 
+  /* ---------- передатчик: слово-ключ и один поход ---------- */
+
+  async function loadKey() {
+    if (keyWord) return keyWord;
+    if (bridge === 2) return '';
+    try {
+      const r = await fetch('/tbview/perenos/klyuch', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      if (!r.ok) throw new Error('служба ответила кодом ' + r.status);
+      const d = await r.json();
+      if (!d || !d.ok || !d.key) throw new Error('служба не отдала слово-ключ');
+      keyWord = d.key;
+      bridge = 1;
+      return keyWord;
+    } catch (e) {
+      bridge = 2;
+      bridgeWhy = (e && e.message) || String(e);
+      return '';
+    }
+  }
+
+  async function probeOnParent(pid, req) {
+    const w = frame && frame.contentWindow;
+    if (!w) return;
+    let out = { jr: 'pb', pid: pid, ok: false, error: 'передатчик недоступен' };
+    try {
+      const key = await loadKey();
+      if (!key) {
+        throw new Error('передатчик недоступен: на сервере ещё прежняя сборка службы (' + bridgeWhy + ')');
+      }
+      const r = await fetch('/tbview/perenos', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Tb-Perenos': key },
+        body: JSON.stringify(req || {}),
+      });
+      let d = null;
+      try { d = await r.json(); } catch (e) { d = null; }
+      if (!d) throw new Error('служба ответила кодом ' + r.status);
+      if (d.ok) out = Object.assign({ jr: 'pb', pid: pid }, d);
+      else out = { jr: 'pb', pid: pid, ok: false, error: d.error || 'передатчик отказал' };
+    } catch (e) {
+      out = { jr: 'pb', pid: pid, ok: false, error: (e && e.message) || String(e) };
+    }
+    try { w.postMessage(out, '*'); } catch (e) { /* кадр мог уже уйти */ }
+  }
+
+  /* Сохранить что-нибудь файлом: и вывод целиком, и то, что попросил код. */
+  function saveFile(fileName, text) {
+    const clean = String(fileName || 'вывод.txt').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 120) || 'вывод.txt';
+    try {
+      const b = new Blob([text == null ? '' : String(text)], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(b);
+      a.download = clean;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      push('note', 'сохранено файлом: ' + clean);
+    } catch (e) {
+      push('warn', 'сохранить файлом не вышло');
+    }
+  }
+
   function onMsg(e) {
     if (!frame || e.source !== frame.contentWindow) return;
     const d = e.data || {};
+    if (d.jr === 'probe') { probeOnParent(d.pid, d.req); return; }
+    if (d.jr === 'save') { saveFile(d.name, d.text); return; }
     if (d.jr !== 1 || d.k === 'ready') return;
     if (d.id !== rid) return;
     if (d.k === 'done') {
@@ -115,7 +199,7 @@
   }
 
   async function copyOut() {
-    const t = lines.map((l) => (PREF[l.k] || '') + l.text).join('\n');
+    const t = allOut();
     try {
       await navigator.clipboard.writeText(t);
       push('note', 'вывод скопирован');
@@ -167,15 +251,24 @@
             title="Прервать выполнение">Остановить</button>
     <button class="chip small" onclick={copyOut} disabled={!lines.length}
             title="Скопировать весь вывод — удобно отправить его дальше">Скопировать вывод</button>
+    <button class="chip small" onclick={() => saveFile('вывод-' + (name || 'код').replace(/\.[^.]+$/, '') + '.txt', allOut())}
+            disabled={!lines.length}
+            title="Сохранить весь вывод файлом — удобно приложить к письму или отправить в беседу">Скачать вывод</button>
     <button class="chip small" onclick={() => (lines = [])} disabled={!lines.length}
             title="Убрать строки вывода">Очистить</button>
     {#if ms}<span class="jr-ms">{ms} мс</span>{/if}
     <span class="jr-badge" title="Код в песочнице может обращаться в интернет, но не видит наше облако, беседы и ключи">интернет: включён</span>
   </div>
 
+  <div class="jr-hint">
+    чужой сайт браузеру своего ответа не отдаёт — такие адреса читает <b>probe(адрес, {{ method, headers, body }})</b>
+    через наш сервер; вывод можно отдать файлом через <b>save(имя, текст)</b>; предел одного запуска — {LIMIT_MIN} мин
+    {#if bridge === 2}<span class="jr-down"> · передатчик недоступен: на сервере ещё прежняя сборка службы</span>{:else if bridge === 1}<span class="jr-up"> · передатчик готов</span>{/if}
+  </div>
+
   {#if ask}
     <div class="jr-ask">
-      <span>Код выполнится в отдельной песочнице: нашего облака и бесед он не видит, зато <b>имеет доступ в интернет</b>.</span>
+      <span>Код выполнится в отдельной песочнице: нашего облака и бесед он не видит, зато <b>имеет доступ в интернет</b> и может ходить по чужим адресам через наш сервер.</span>
       <span class="jr-ask-b">
         <button class="chip small" onclick={run}>Выполнить</button>
         <button class="chip small" onclick={() => (ask = false)}>Отмена</button>
@@ -190,7 +283,7 @@
     {#if !lines.length}
       <div class="jr-empty">Вывод появится здесь: строки консоли, запросы в сеть и ошибки.</div>
     {/if}
-    {#each lines as l, i (i)}
+    {#each lines as l (l.id)}
       <div class="jr-line jr-{l.k}">{l.text}</div>
     {/each}
   </div>

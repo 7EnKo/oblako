@@ -1462,3 +1462,10 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 /* Песочницу держим рядом, но вне глаза: display:none у кадров иногда мешает
    запуску, поэтому просто уводим её за край панели. */
 .jr-frame{position:absolute;left:-9999px;top:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none}
+
+/* Подсказка про передатчик: чужой сайт не отдаёт браузеру свой ответ, поэтому
+   такие походы идут через наш сервер (probe), а вывод можно сохранить файлом. */
+.jr-hint{font-size:11px;line-height:1.5;color:var(--muted);border:1px solid var(--line-2);background:var(--panel-2);border-radius:var(--r-md);padding:6px 9px}
+.jr-hint b{color:var(--text-2);font-weight:600}
+.jr-down{color:var(--warn)}
+.jr-up{color:var(--ok)}

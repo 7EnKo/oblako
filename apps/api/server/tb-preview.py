@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 """Локальный помощник просмотра: скачивает файл беседы по внутренней ссылке службы,
    разбирает архив или отдаёт текст. Слушает только 127.0.0.1."""
-import base64, hashlib, io, json, os, re, subprocess, sys, threading, time, zipfile, zlib
+import base64, hashlib, io, json, os, re, secrets, socket, subprocess, sys, threading, time, zipfile, zlib
 import hmac
 import ipaddress
-import urllib.parse, urllib.request
+import urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Разбор оглавлений zip (включая zip64), rar4/5 и 7z лежит отдельным модулем
@@ -231,6 +231,235 @@ def allowed(url):
         if host == d[1:] or host.endswith(d):
             return True
     return False
+
+
+# ---------- Передатчик: поход на чужие адреса по просьбе нашей страницы ----------
+# Зачем он нужен. Браузеру читать ответ чужого сайта запрещено правилом
+# «чужой источник»: запрос уходит, а тело показывать нельзя. Поэтому разбирать
+# чужие API прямо из песочницы страницы не выходит — а нам это нужно. Служба
+# ходит по адресу сама, здесь ответ читается и отдаётся странице как обычный
+# набор полей.
+#
+# Что закрыто. Внутренние и местные адреса, наши собственные узлы, имена без
+# точки, ссылки с ключом внутри. Проверяются и сами буквы адреса, и все
+# адреса, в которые разрешается имя. Переходы по перенаправлениям проверяются
+# теми же правилами — иначе правило обходится одной ссылкой на себя же.
+
+PERENOS_TOKEN_FILE = '/etc/tb-perenos.token'   # слово-ключ передатчика
+PERENOS_TIMEOUT = 25            # обычный предел ожидания ответа, с
+PERENOS_TIMEOUT_MAX = 60        # дольше этого не ждём (веб-сервер ждёт 120 с)
+PERENOS_OUT_MAX = 8 * 1024 * 1024    # сколько байт ответа принимаем
+PERENOS_IN_MAX = 4 * 1024 * 1024     # сколько байт тела принимаем от страницы
+PERENOS_PER_MIN = 120           # просьб в минуту — мягкий предел
+PERENOS_OWN = ('konstant.tech', 'oblako.local')   # наши узлы: сюда нельзя
+PERENOS_HITS = {}
+PERENOS_LOCK = threading.Lock()
+
+
+def _perenos_dns_ok(host):
+    """Имя годится, только если ВСЕ его адреса наружные: иначе запись вида
+       «сайт наружу, а внутри себя» увела бы поход в местную сеть."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for _fam, _kind, _proto, _name, sa in infos:
+        try:
+            if _internal_host(str(sa[0])):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _perenos_url_ok(url):
+    """Адрес, по которому передатчику ходить можно: любой наружный узел,
+       кроме внутренних, местных и наших собственных."""
+    try:
+        sp = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+    if sp.scheme not in ('http', 'https'):
+        return False
+    if sp.username or sp.password:
+        return False                    # ключ внутри ссылки не пропускаем
+    host = (sp.hostname or '').strip().strip('[]').rstrip('.').lower()
+    if not host or _internal_host(host):
+        return False
+    if host == 'localhost' or host.endswith('.localhost'):
+        return False
+    if host.endswith('.local') or host.endswith('.internal') or host.endswith('.lan'):
+        return False
+    for d in PERENOS_OWN:
+        if host == d or host.endswith('.' + d):
+            return False                # наши же службы: иначе поход вернётся к нам
+    try:
+        ipaddress.ip_address(host)
+        return True                     # числовой наружный адрес
+    except ValueError:
+        pass
+    if '.' not in host:
+        return False                    # имя без точки — почти всегда внутреннее
+    return _perenos_dns_ok(host)
+
+
+def _perenos_token():
+    """Слово-ключ передатчика. Заводим сами при первом обращении: так выкладка
+       обходится без правки файлов на сервере руками."""
+    try:
+        with open(PERENOS_TOKEN_FILE, 'r', encoding='utf-8') as fh:
+            got = fh.read().strip()
+        if got:
+            return got
+    except Exception:
+        pass
+    fresh = secrets.token_urlsafe(24)
+    try:
+        fd = os.open(PERENOS_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(fresh + '\n')
+    except Exception as e:
+        _log('слово-ключ передатчика не сохранить:', type(e).__name__, str(e)[:60])
+    return fresh
+
+
+def _perenos_key_ok(srv):
+    """Через передатчик ходит только наша страница: слово-ключ она берёт у
+       службы, а снаружи взять его неоткуда. Сравниваем байты, а не знаки:
+       слово с чужими знаками иначе вызвало бы срыв, а не отказ."""
+    want = _perenos_token()
+    got = (srv.headers.get('X-Tb-Perenos') or '').strip()
+    if not want or not got:
+        return False
+    try:
+        return hmac.compare_digest(got.encode('utf-8'), want.encode('utf-8'))
+    except Exception:
+        return False
+
+
+def _perenos_rate_ok(who):
+    """Мягкий предел: одна страница не должна забивать выход в интернет."""
+    now = time.time()
+    with PERENOS_LOCK:
+        q = PERENOS_HITS.setdefault(who, [])
+        while q and now - q[0] > 60:
+            q.pop(0)
+        if len(q) >= PERENOS_PER_MIN:
+            return False
+        q.append(now)
+        if len(PERENOS_HITS) > 100:
+            for k in [k for k in PERENOS_HITS if not PERENOS_HITS[k]]:
+                PERENOS_HITS.pop(k, None)
+    return True
+
+
+class _PerenosJump(urllib.request.HTTPRedirectHandler):
+    """Переход по перенаправлению — только на разрешённый адрес: без этого
+       правило обходится одной ссылкой на себя же."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _perenos_url_ok(newurl):
+            raise ValueError('переход на недопустимый адрес: ' + str(newurl)[:80])
+        return urllib.request.HTTPRedirectHandler.redirect_request(
+            self, req, fp, code, msg, headers, newurl)
+
+
+_PERENOS_OPENER = urllib.request.build_opener(_PerenosJump)
+
+
+def _perenos_ask(req):
+    """Один поход на чужой адрес. Отдаём ответ как есть: код, заголовки, тело.
+       Ничего своего (наши ключи, печеньки, пометки) к чужому сайту не
+       прикладываем — только то, что дал человек."""
+    url = str(req.get('url') or '').strip()
+    if not _perenos_url_ok(url):
+        raise ValueError('этот адрес не пропускаем: внутренние и наши узлы закрыты')
+    method = str(req.get('method') or 'GET').strip().upper()
+    if method not in ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'):
+        raise ValueError('такой способ не поддерживаем: ' + method[:12])
+    body = b''
+    if req.get('body_b64'):
+        try:
+            body = base64.b64decode(str(req['body_b64']))
+        except Exception:
+            raise ValueError('тело не разобрать')
+    elif isinstance(req.get('body'), str):
+        body = req['body'].encode('utf-8')
+    if len(body) > PERENOS_IN_MAX:
+        raise ValueError('тело больше допустимого')
+    try:
+        wait = float(req.get('timeout') or PERENOS_TIMEOUT)
+    except Exception:
+        wait = float(PERENOS_TIMEOUT)
+    wait = max(1.0, min(float(PERENOS_TIMEOUT_MAX), wait))
+    send = {}
+    for k, v in (req.get('headers') or {}).items():
+        k = str(k).strip()
+        if not k or '\n' in k or '\r' in k:
+            continue
+        if k.lower() in ('host', 'content-length', 'connection', 'accept-encoding'):
+            continue                    # эти собираем сами
+        send[k] = str(v)[:4000]
+    if body and not any(k.lower() == 'content-type' for k in send):
+        send['Content-Type'] = 'application/x-www-form-urlencoded'
+    send.setdefault('Accept', '*/*')
+    send['Accept-Encoding'] = 'identity'    # сжатие не нужно: качаем как есть
+    ask = urllib.request.Request(url, data=body if method not in ('GET', 'HEAD') else None,
+                                 headers=send, method=method)
+    t0 = time.time()
+    try:
+        conn = _PERENOS_OPENER.open(ask, timeout=wait)
+    except urllib.error.HTTPError as e:
+        conn = e                        # отказ чужого сайта — тоже ответ
+    try:
+        code = int(getattr(conn, 'status', None) or getattr(conn, 'code', 0) or 0)
+        reason = str(getattr(conn, 'reason', '') or '')
+        final = str(getattr(conn, 'url', url) or url)
+        head = list(conn.headers.items())
+        raw = conn.read(PERENOS_OUT_MAX + 1)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    cut = len(raw) > PERENOS_OUT_MAX
+    if cut:
+        raw = raw[:PERENOS_OUT_MAX]
+    enc = ''
+    ctype = ''
+    for k, v in head:
+        low = k.lower()
+        if low == 'content-encoding':
+            enc = v.lower()
+        elif low == 'content-type':
+            ctype = v
+    if 'gzip' in enc:
+        try:
+            raw = zlib.decompress(raw, 16 + zlib.MAX_WBITS)
+        except Exception:
+            pass
+    ctype = ctype.split(';')[0].strip().lower()
+    texty = (ctype.startswith('text/') or ctype.endswith('+json') or ctype in (
+        'application/json', 'application/xml', 'application/javascript',
+        'application/x-www-form-urlencoded'))
+    out = {
+        'ok': True,
+        'status': code,
+        'status_text': reason,
+        'final_url': final,
+        'headers': dict((k, v) for k, v in head[:60]),
+        'ms': int((time.time() - t0) * 1000),
+        'size': len(raw),
+        'cut': cut,
+    }
+    if texty:
+        out['body'] = raw.decode('utf-8', 'replace')
+    else:
+        out['body_b64'] = base64.b64encode(raw).decode('ascii')
+    _log('передатчик:', method, url[:120], '→', code, len(raw), 'байт за', out['ms'], 'мс')
+    return out
 
 
 LOG_PATH = "/var/log/tb-view.log"
@@ -484,7 +713,13 @@ def _purge_allowed(srv):
     except Exception:
         return False
     got = (srv.headers.get('X-Tb-Purge') or '').strip()
-    return bool(want) and hmac.compare_digest(got, want)
+    if not want or not got:
+        return False
+    # Сравниваем байты: слово с чужими знаками иначе вызвало бы срыв, а не отказ.
+    try:
+        return hmac.compare_digest(got.encode('utf-8'), want.encode('utf-8'))
+    except Exception:
+        return False
 
 
 CHUNK = 1024 * 1024          # обычный размер куска при чтении по частям
@@ -1890,6 +2125,39 @@ class H(BaseHTTPRequestHandler):
     def js(self, obj, code=200):
         self.send(code, json.dumps(obj, ensure_ascii=False))
 
+    def _from_here(self):
+        """Служба слушает только свою машину, а наружу её выводит веб-сервер.
+           Значит, любая просьба приходит от него — извне сюда не постучать."""
+        try:
+            return self.client_address[0] in ('127.0.0.1', '::1', 'localhost')
+        except Exception:
+            return False
+
+    def _perenos_key(self):
+        """Слово-ключ передатчика для нашей же страницы."""
+        if not self._from_here():
+            return self.js({'ok': False, 'error': 'только с самой машины'}, 403)
+        return self.js({'ok': True, 'key': _perenos_token()})
+
+    def _perenos(self, d):
+        """Поход на чужой адрес по просьбе страницы: браузер сам прочитать
+           чужой ответ не может, а служба может."""
+        if not self._from_here():
+            return self.js({'ok': False, 'error': 'только с самой машины'}, 403)
+        if not _perenos_key_ok(self):
+            return self.js({'ok': False, 'error': 'передатчик: нет доступа'}, 403)
+        who = self.client_address[0] if self.client_address else '?'
+        if not _perenos_rate_ok(who):
+            return self.js({'ok': False, 'error': 'слишком много просьб — подождите минуту'}, 429)
+        try:
+            out = _perenos_ask(d if isinstance(d, dict) else {})
+        except ValueError as e:
+            return self.js({'ok': False, 'error': str(e)}, 400)
+        except Exception as e:
+            _log('передатчик не смог:', type(e).__name__, str(e)[:120])
+            return self.js({'ok': False, 'error': 'не дошло: ' + type(e).__name__ + ' — ' + str(e)[:120]}, 502)
+        return self.js(out)
+
     def _ai_chat(self, act, d=None):
         """Занятость беседы. Слушаем только через веб-сервер: он же
            подставляет номер аккаунта, поэтому беседы разных аккаунтов не
@@ -2190,6 +2458,8 @@ class H(BaseHTTPRequestHandler):
             return self._ai_chat('free', _ai_body(self))
         if sp.path.rstrip('/') in ("/purge", "/tbview/purge"):
             return self._purge(sp)
+        if sp.path.rstrip('/') in ("/perenos", "/tbview/perenos"):
+            return self._perenos(_ai_body(self))
         if sp.path.rstrip('/') in ("/job/start", "/tbjob/start"):
             return self._job_start(_ai_body(self))
         if sp.path.rstrip('/') in ("/job/stop", "/tbjob/stop"):
@@ -2271,6 +2541,8 @@ class H(BaseHTTPRequestHandler):
                                            'who': (_q.get('who') or [''])[0]})
         if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/chats", "/tbview/chats"):
             return self._chats_get()
+        if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/perenos/klyuch", "/tbview/perenos/klyuch"):
+            return self._perenos_key()
         if urllib.parse.urlsplit(self.path).path.rstrip('/') in ("/job/state", "/tbjob/state"):
             _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self._job_state({'chat': (_q.get('chat') or [''])[0]})
