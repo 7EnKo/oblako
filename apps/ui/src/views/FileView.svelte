@@ -29,6 +29,8 @@
   /* Своя область: история и припомненное содержимое облака не смешиваются
      с историей беседы — обе панели пользуются одной кладкой. */
   import { pvUseScope } from '../lib/pvscope.js';
+  /* Запоминание упаковок — из общей кладки, что и у панели беседы. */
+  import { withRememberArc, rememberedArc } from '../lib/pvremember.js';
   import { fileSnap } from '../lib/snap.js';
   pvUseScope('cloud');
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
@@ -557,7 +559,7 @@
       buf = all;
       const z = await readArchive(all);
       if (z && z.entries.length) {
-        zip = withRemember(z); entries = z.entries; unpacked = z.unpacked; part = z.partial;
+        zip = withRememberArc(z, histKey(item, name)); entries = z.entries; unpacked = z.unpacked; part = z.partial;
         zstack = []; zDepth = 0; zipPath = ''; text = ''; html = '';
         arcLocal = true; arcPct = 100; arcSpeed = ''; arcLeft = ''; note = '';
       } else {
@@ -593,7 +595,7 @@
       /* Запись читаем тем же общим устройством, что и в беседе: спросить у
          помощника про одну запись, а если он не ответил вовремя — достать её
          из самого архива, взятого в браузер. */
-      return withRemember(makeServerArc({
+      return withRememberArc(makeServerArc({
         entries: d.entries, unpacked: d.unpacked || 0, partial: !!d.partial, whole: !d.partial,
         size: Number(d.size) || Number(item && item.size) || 0,
         pieceUrl: (nm) => api.pieceUrl(raw, name, nm),
@@ -601,7 +603,7 @@
         selfUrl: api.blobUrl(raw, name, '', false),
         onPart: partProgress,
         maxSelf: TOO_BIG_ARCHIVE
-      }));
+      }), histKey(item, name));
     } catch (e) { return null; }
   }
   async function serverArc() {
@@ -610,48 +612,8 @@
     await tick();
     return buildArc();
   }
-  /* Открытые записи упаковки запоминаем сразу, как их прочитали: вернувшись
-     к архиву, человек увидит их без новой загрузки. */
-  function withRemember(srv) {
-    if (!srv || !srv.readEntry || srv.__remembered) return srv;
-    const orig = srv.readEntry.bind(srv);
-    const k = histKey(item, name);
-    srv.readEntry = async (nm) => {
-      const b = await orig(nm);
-      if (b && b.length) pvArcAdd(k, String(nm), b);
-      return b;
-    };
-    srv.__remembered = true;
-    return srv;
-  }
-  /* Упаковка из памяти: перечень уже есть, открытые прежде записи тоже.
-     Службу спрашиваем только за ту запись, которой у нас ещё нет. */
-  function rememberedArc(c) {
-    const store = Object.assign({}, c.bytes || {});
-    const k = histKey(item, name);
-    let liveP = null;
-    const live = () => {
-      if (!liveP) liveP = buildArc().then((s) => s || null).catch(() => null);
-      return liveP;
-    };
-    return {
-      entries: (c.list || []).map((x) => Object.assign({}, x)),
-      unpacked: c.unpacked || 0, partial: !!c.part, whole: !c.part,
-      byServer: true, remembered: true,
-      readEntry: async (nm) => {
-        const n = String(nm);
-        if (store[n]) return store[n];
-        const lr = await live();
-        if (!lr || !lr.readEntry) return null;
-        let b = null;
-        try { b = await lr.readEntry(nm); } catch (e) { b = null; }
-        if (b && b.length) { store[n] = b; pvArcAdd(k, n, b); }
-        return b;
-      }
-    };
-  }
   function showServerArc(srv) {
-    zip = withRemember(srv); entries = srv.entries; unpacked = srv.unpacked; part = srv.partial;
+    zip = withRememberArc(srv, histKey(item, name)); entries = srv.entries; unpacked = srv.unpacked; part = srv.partial;
     zstack = []; zDepth = 0; zipPath = '';
     text = '';
     note = srv.partial
@@ -682,7 +644,7 @@
           entries = cached.list.map((x) => Object.assign({}, x));
           unpacked = cached.unpacked || 0;
           part = !!cached.part;
-          zip = rememberedArc(cached);
+          zip = rememberedArc(cached, histKey(item, name), () => buildArc());
           zstack = []; zDepth = 0; zipPath = '';
           busy = false;
           note = '';
@@ -812,7 +774,7 @@
         const sig = archiveSignature(buf);
         const z = looksArchive(buf) ? await readArchive(buf) : null;
         if (z && z.entries.length) {
-          zip = withRemember(z); entries = z.entries; unpacked = z.unpacked; part = z.partial;
+          zip = withRememberArc(z, histKey(item, name)); entries = z.entries; unpacked = z.unpacked; part = z.partial;
           zstack = []; zDepth = 0; zipPath = '';
           text = '';
           if (!z.whole) note = 'Часть архива не дошла — часть записей может не читаться.';

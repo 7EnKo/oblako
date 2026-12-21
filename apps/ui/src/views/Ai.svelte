@@ -45,6 +45,8 @@
   /* Своя область: у беседы свой список недавних и своё припомненное
      содержимое — история облака от неё не зависит, и наоборот. */
   import { pvUseScope } from '../lib/pvscope.js';
+  /* Припомненное содержимое: та же память, что и у панели облака. */
+  import { pvGet, pvPut } from '../lib/pvstore.js';
   import { fileSnap } from '../lib/snap.js';
   pvUseScope('chat');
   import { isJsName } from '../lib/jsrun.js';
@@ -6371,6 +6373,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const token = pv;
     pvTok = token;
     const fname = docNameFor(f);
+    /* Уже смотрели этот файл в беседе? Текст помним целиком — показываем
+       сразу, не спрашивая службу заново. */
+    const memKey = histKey(f, fname);
+    const mem = await pvGet(memKey);
+    if (pv !== token) return;
+    if (mem && mem.mode === 'text' && mem.text && !mem.html && !mem.entryText) {
+      pvText = mem.text;
+      pvHtml = ''; pvMode = ''; pvSnap = false; pvMhtml = false;
+      pvMore = null; pvSize = mem.text.length; pvNote = '';
+      pv = Object.assign({}, pv, { busy: false });
+      return;
+    }
     /* Адрес, который уже лежит во вложении, ничего не стоит. Если его нет,
        смотрим, не отдала ли служба сам файл вместе со сведениями о нём:
        у ваших вложений это единственный путь — ссылок на них она не даёт. */
@@ -6525,6 +6539,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
          так разметка и код выглядят одинаково на любом пути. */
       if (pvText && (docKind(fname) !== 'text' || isHtmlName(fname) || isCodeName(fname))) formText(fname, pvText); else { pvHtml = ''; pvMode = ''; pvSnap = false; pvMhtml = false; }
       if (pvMore && pvHtml) { pvMore = null; }      /* разметить можно только целый текст */
+      /* Текст помним целиком: в следующий раз он откроется сразу. */
+      if (pvText && !pvHtml && !pvMore) {
+        pvPut(memKey, { mode: 'text', at: Date.now(), note: '', small: false, text: pvText,
+          html: '', entryText: '', link: '', lines: histSnip(pvText), list: null, unpacked: 0, part: false });
+      }
       pvNote = pvText ? htmlNote() : 'Пустой файл.';
       /* Документ Word так показывать не годится: если он дошёл только текстом,
          оформление потеряно — говорим об этом прямо. */
@@ -6583,6 +6602,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       if (pv !== token) return;
       if (text !== null) {
         pvText = text;
+        if (text && !pvEntry && docKind(fname) === 'text' && !isHtmlName(fname) && !isCodeName(fname)) {
+          pvPut(memKey, { mode: 'text', at: Date.now(), note: '', small: false, text,
+            html: '', entryText: '', link: '', lines: histSnip(text), list: null, unpacked: 0, part: false });
+        }
         if (docKind(fname) !== 'text' || isHtmlName(fname) || isCodeName(fname)) formText(fname, text); else { pvSnap = false; pvMhtml = false; }
         pvNote = text ? htmlNote() : 'Пустой файл.';
         if (text && docKind(fname) === 'docx') pvNote = 'Сам документ открыть не удалось — показан только его текст, без оформления.';
