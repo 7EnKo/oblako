@@ -207,6 +207,11 @@ function run(d) {
   W = w;
   w.onmessage = function (ev) {
     var m = ev.data || {};
+    /* Просьбы исполнителя идут наверх: к передатчику и на сохранение файлом.
+       Проверяем их здесь, а не только в слушателе окна: от исполнителя вести
+       приходят именно сюда. */
+    if (m.k === 'probe') { toP({ jr: 'probe', pid: m.pid, req: m.req }); return; }
+    if (m.k === 'save') { toP({ jr: 'save', name: m.name, text: m.text }); return; }
     m.jr = 1; m.id = CUR;
     toP(m);
     if (m.k === 'done') { try { w.terminate(); } catch (e) {} if (W === w) W = null; }
@@ -230,9 +235,6 @@ addEventListener('message', function (e) {
      кадре и уже разберёт ответ сам). */
   if (d.jr === 'pb') { if (W) { try { W.postMessage(d); } catch (err) {} } return; }
   if (d.jr === 1) return;
-  /* Просьбы исполнителя наверх: к передатчику и на сохранение файлом. */
-  if (d.k === 'probe') { toP({ jr: 'probe', pid: d.pid, req: d.req }); return; }
-  if (d.k === 'save') { toP({ jr: 'save', name: d.name, text: d.text }); return; }
   if (d.k) toP({ jr: 1, k: d.k, id: CUR, text: d.text, why: d.why });
 });
 

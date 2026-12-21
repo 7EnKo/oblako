@@ -123,7 +123,9 @@
     if (keyWord) return keyWord;
     if (bridge === 2) return '';
     try {
-      const r = await fetch('/tbview/perenos/klyuch', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      /* Адрес собираем полным, без короткой записи: короткая перенимает вход из
+         строки браузера, и обращение тогда срывается ещё до отправки. */
+      const r = await fetch(location.origin + '/tbview/perenos/klyuch', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
       if (!r.ok) throw new Error('служба ответила кодом ' + r.status);
       const d = await r.json();
       if (!d || !d.ok || !d.key) throw new Error('служба не отдала слово-ключ');
@@ -144,9 +146,9 @@
     try {
       const key = await loadKey();
       if (!key) {
-        throw new Error('передатчик недоступен: на сервере ещё прежняя сборка службы (' + bridgeWhy + ')');
+        throw new Error('передатчик недоступен (' + bridgeWhy + ')');
       }
-      const r = await fetch('/tbview/perenos', {
+      const r = await fetch(location.origin + '/tbview/perenos', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Tb-Perenos': key },
@@ -184,8 +186,10 @@
   function onMsg(e) {
     if (!frame || e.source !== frame.contentWindow) return;
     const d = e.data || {};
-    if (d.jr === 'probe') { probeOnParent(d.pid, d.req); return; }
-    if (d.jr === 'save') { saveFile(d.name, d.text); return; }
+    /* Просьбы приходят двумя путями: из песочницы через кадр (jr) и прямо
+       (k) — когда песочница работает без отдельного исполнителя. */
+    if (d.jr === 'probe' || d.k === 'probe') { probeOnParent(d.pid, d.req); return; }
+    if (d.jr === 'save' || d.k === 'save') { saveFile(d.name, d.text); return; }
     if (d.jr !== 1 || d.k === 'ready') return;
     if (d.id !== rid) return;
     if (d.k === 'done') {
@@ -261,7 +265,7 @@
   </div>
 
   <div class="jr-hint">
-    чужой сайт браузеру своего ответа не отдаёт — такие адреса читает <b>probe(адрес, {{ method, headers, body }})</b>
+    чужой сайт браузеру своего ответа не отдаёт — такие адреса читает <b>probe(адрес, &#123;method, headers, body&#125;)</b>
     через наш сервер; вывод можно отдать файлом через <b>save(имя, текст)</b>; предел одного запуска — {LIMIT_MIN} мин
     {#if bridge === 2}<span class="jr-down"> · передатчик недоступен: на сервере ещё прежняя сборка службы</span>{:else if bridge === 1}<span class="jr-up"> · передатчик готов</span>{/if}
   </div>
