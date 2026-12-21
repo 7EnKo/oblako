@@ -5591,6 +5591,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const show = previewKind(cur, kind);
     pvText = ''; pvNote = ''; pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
     pvRun = false;
+    /* Имя записи архива — тоже память о прошлом файле: без этой очистки имя
+       прежней записи оставалось и решало за новый файл, поэтому у сценария
+       после открытия архива пропадала кнопка «Выполнить код». */
+    pvEntry = '';
     pvArc = null;
     pvStack = []; pvDepth = 0; pvPath = '';
     pvPage = 0;
@@ -6116,6 +6120,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const cur = pv.cur || pv.items[pv.index];
     if (!cur) return;
     const token = pv;
+    /* Выбрали другой снимок или запись — имя записи архива отпускаем: иначе
+       оно осталось бы от прежнего файла и решало бы за новый. */
+    pvEntry = '';
     const shown = pv.kind === 'image' ? shownImg.get(shownKeyOf(cur)) : '';
     /* Берём тот же адрес, по которому снимок уже показан в беседе, — тот же
        порядок полей: сперва сам файл, потом его уменьшенная копия. Лишний раз
@@ -6202,6 +6209,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (!f) return;
     pvText = ''; pvHtml = ''; pvMode = ''; pvFull = false; pvSnap = false; pvMhtml = false;
     pvRun = false;
+    /* Показываем новый файл — имя прежней записи архива больше ни при чём. */
+    pvEntry = '';
     releaseDocImages(docUrls); docImgs = []; pvDocEl = null;
     dropWord();
     pvBytes = null; pvPageEl = null;
@@ -6662,7 +6671,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pvDepth = pvStack.length;
     const cut = pvPath.lastIndexOf(' \u203a ');
     pvPath = cut > 0 ? pvPath.slice(0, cut) : '';
-    pvTab = ''; pvText = ''; pvHtml = ''; pvMode = ''; pvNote = '';
+    pvTab = ''; pvText = ''; pvHtml = ''; pvMode = ''; pvNote = ''; pvEntry = '';
     if (pv) pv = Object.assign({}, pv);
   }
   function pvStep(d) {
