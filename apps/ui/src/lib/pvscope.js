@@ -6,28 +6,52 @@
    словом-областью, и всё, что лежит в памяти браузера, получает его в
    начале ключа. Так обе панели пользуются одной и той же кладкой, но не
    заглядывают друг к другу.
+
+   Область берётся по адресу страницы, а не по одному лишь слову панели:
+   при переходе между разделами страница не пересобирается заново, и
+   прежнее слово оставалось бы в силе — от этого истории и смешивались.
    ============================================================ */
 
-let SCOPE = 'cloud';
+/* Что панель попросила для своей страницы: слово и адрес, на котором
+   оно сказано. Как только адрес сменился, смотрим на сам адрес. */
+let asked = null;
+
+function curPath() {
+  if (typeof location === 'undefined') return '';
+  return String(location.pathname || '');
+}
+
+/* Беседа — это её собственные страницы (адрес со словом «ai»); всё
+   остальное — облако. */
+function fromPath(p) {
+  return /(^|\/)ai(\/|$)/.test(String(p || '')) ? 'chat' : 'cloud';
+}
 
 /* Какая область сейчас в деле: 'cloud' (облако) или 'chat' (беседа). */
 export function pvUseScope(s) {
-  SCOPE = (String(s || '') === 'chat') ? 'chat' : 'cloud';
-  return SCOPE;
+  asked = { scope: String(s || '') === 'chat' ? 'chat' : 'cloud', path: curPath() };
+  return asked.scope;
 }
 
-export function pvScope() { return SCOPE; }
+export function pvScope() {
+  const p = curPath();
+  /* Адрес страницы решает всё: панели обеих частей живут в одной оболочке
+     и не пересобираются при переходах, поэтому их слово могло остаться от
+     прежней страницы — от этого истории и смешивались. */
+  if (p) return fromPath(p);
+  return (asked && asked.scope) ? asked.scope : 'cloud';
+}
 
 /* Ключ с областью впереди. У облака ключ остаётся прежним — его записи
    никуда не пропадают; у беседы начинается со слова «chat». */
 export function pvKeyIn(key) {
   const k = String(key || '');
-  return SCOPE === 'chat' ? 'chat:' + k : k;
+  return pvScope() === 'chat' ? 'chat:' + k : k;
 }
 
 /* Лежит ли ключ в нынешней области. У облака ключи без пометки, у беседы —
    со словом «chat» впереди. */
 export function pvHasScope(key) {
   const k = String(key || '');
-  return SCOPE === 'chat' ? k.indexOf('chat:') === 0 : k.indexOf('chat:') !== 0;
+  return pvScope() === 'chat' ? k.indexOf('chat:') === 0 : k.indexOf('chat:') !== 0;
 }

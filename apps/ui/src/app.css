@@ -453,7 +453,9 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
     transform:translateX(102%);transition:transform .22s ease}
 .pv.open{transform:none}
 /* Левый край панели просмотра: потянуть — чтобы изменить ширину. */
-.pv-grip{position:absolute;left:0;top:0;bottom:0;width:10px;z-index:3;cursor:col-resize;touch-action:none}
+/* Ручку ширины держим выше всякого содержимого панели — иначе в истории
+   она оказывается под ним, и панель нельзя ни расширить, ни сузить. */
+.pv-grip{position:absolute;left:0;top:0;bottom:0;width:10px;z-index:8;cursor:col-resize;touch-action:none}
 .pv-grip::after{content:"";position:absolute;left:3px;top:50%;transform:translateY(-50%);width:4px;height:40px;
     border-radius:3px;background:var(--line-2);opacity:.45;transition:opacity .15s ease}
 .pv-grip:hover::after,.pv-grip.on::after{opacity:1;background:var(--accent)}
@@ -1525,10 +1527,12 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .hist-card:hover{border-color:var(--line-2)}
 .hist-card.cur{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .hist-card:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
-.hist-pic{position:relative;display:block;width:100%;height:150px;overflow:hidden;
+.hist-pic{position:relative;display:block;width:100%;height:auto;overflow:hidden;
   background:var(--panel);border:1px solid var(--line);border-radius:var(--r-sm)}
-/* Снимок не режем по краям: важно узнать картинку целиком. */
-.hist-pic img{display:block;width:100%;height:100%;object-fit:contain;background:#0b0f15}
+/* Снимок показываем во всю ширину панели, а высота растёт по нему самому —
+   так карточка выглядит как уменьшенная панель, а не как узкая полоска.
+   Совсем высокие снимки ограничиваем, чтобы список оставался списком. */
+.hist-pic img{display:block;width:100%;height:auto;max-height:70vh;object-fit:cover;background:#0b0f15}
 /* Начало первой страницы должно читаться: строки крупнее и светлее. */
 .hist-snip{display:block;padding:7px 8px;color:var(--text);
   font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre;overflow:hidden;height:100%}
