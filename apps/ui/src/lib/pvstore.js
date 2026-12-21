@@ -10,25 +10,33 @@
    2) постоянное хранилище браузера (IndexedDB) — переживает перезагрузку и
       закрытие страницы, в отличие от обычных настроек-строк.
 
-   Что кладём: мелкие тексты и документы целиком; крупные — только первые
-   строки (их видно в истории, а сам файл читается заново); у упаковок —
-   перечень записей (сам архив не тянем). Картинки, звук и видео содержимым
-   не помним: их адреса коротко живут, зато у записи в истории есть снимок.
+   Что кладём: тексты и документы целиком — крупные сжимаем, чтобы не занимать
+   место; у упаковок — перечень записей и те записи, что уже открывали (их и
+   показываем без новой загрузки); сам архив целиком не тянем. Картинки, звук
+   и видео содержимым не помним: их адреса коротко живут, зато у записи в
+   истории есть снимок.
 
    Хранилище не даёт разрастись: не больше KEEP_MAX записей, старые уходят,
-   а слишком крупная запись ложится урезанной. Любая ошибка хранилища
-   (места нет, закрыто правилом) просто означает «не помним» — открытие
-   файла от этого не ломается.
+   у упаковки — не больше ARC_MAX записей и ARC_SUM места всего. Любая ошибка
+   хранилища (места нет, закрыто правилом) просто означает «не помним» —
+   открытие файла от этого не ломается.
    ============================================================ */
 
 const DB_NAME = 'oblako-pv';
 const DB_STORE = 'pv';
 const MEM_MAX = 24;        /* сколько записей держим в памяти страницы */
 const KEEP_MAX = 40;       /* сколько записей держим в постоянном хранилище */
-const FULL_MAX = 400000;   /* знаков: больше — содержимое целиком не кладём */
+const BIG_MAX = 16000000;  /* знаков: больше — содержимое целиком не кладём */
+const ZIP_AT = 60000;      /* знаков: с этого размера текст кладём сжатым */
 const LIST_MAX = 300;      /* сколько записей перечня упаковки кладём */
+const ARC_MAX = 12;        /* сколько открытых записей упаковки помним */
+const ARC_ONE = 4 * 1024 * 1024;  /* байт: запись крупнее не помним */
+const ARC_SUM = 24 * 1024 * 1024; /* байт: всего на записи одной упаковки */
 
 const MEM = new Map();
+/* Открытые записи упаковки, прочитанные раньше, чем сама запись архива легла
+   в историю: придерживаем их и подложим в ту же минуту. */
+const PEND = new Map();
 let dbPromise = null;
 
 function openDb() {
@@ -66,10 +74,46 @@ function withStore(mode, job) {
   }).catch(() => null);
 }
 
+function idbGet(key) {
+  return withStore('readonly', (store, done) => {
+    const rq = store.get(key);
+    rq.onsuccess = () => { done((rq.result && !rq.result.dropped) ? rq.result : null); };
+  });
+}
+
 function memPut(key, rec) {
   MEM.delete(key);
   MEM.set(key, rec);
   while (MEM.size > MEM_MAX) MEM.delete(MEM.keys().next().value);
+}
+
+/* Сжатие и разжатие: крупный текст в хранилище лежит запакованным, а на
+   странице снова становится текстом. Нет такого устройство в браузере —
+   просто кладём как есть. */
+async function packStr(text) {
+  const t = String(text || '');
+  if (!t) return null;
+  try {
+    if (typeof CompressionStream === 'undefined') return null;
+    const cs = new CompressionStream('gzip');
+    const w = cs.writable.getWriter();
+    w.write(new TextEncoder().encode(t));
+    w.close();
+    const ab = await new Response(cs.readable).arrayBuffer();
+    return new Uint8Array(ab);
+  } catch (e) { return null; }
+}
+
+async function unpackStr(u8) {
+  try {
+    if (!u8 || typeof DecompressionStream === 'undefined') return '';
+    const ds = new DecompressionStream('gzip');
+    const w = ds.writable.getWriter();
+    w.write(u8);
+    w.close();
+    const ab = await new Response(ds.readable).arrayBuffer();
+    return new TextDecoder().decode(ab);
+  } catch (e) { return ''; }
 }
 
 /* Быстрая проверка памяти страницы — без ожидания хранилища. */
@@ -84,21 +128,29 @@ export async function pvGet(key) {
   if (!k) return null;
   const inMem = MEM.get(k);
   if (inMem) return inMem;
-  const got = await withStore('readonly', (store, done) => {
-    const rq = store.get(k);
-    rq.onsuccess = () => { const v = (rq.result && !rq.result.dropped) ? rq.result : null; done(v); };
-  });
-  if (got) memPut(k, got);
-  return got || null;
+  const got = await idbGet(k);
+  if (!got) return null;
+  let rec = got;
+  /* Содержимое лежало сжатым — разжимаем, чтобы окно показало его как обычно. */
+  if (rec.packed) {
+    rec = Object.assign({}, rec, {
+      text: await unpackStr(rec.ztext),
+      html: await unpackStr(rec.zhtml),
+      entryText: await unpackStr(rec.zent),
+      packed: false, ztext: null, zhtml: null, zent: null
+    });
+  }
+  memPut(k, rec);
+  return rec || null;
 }
 
-/* Как запись ляжет в хранилище: крупное содержимое отбрасываем,
-   оставляя строки для показа и адрес для повторного открытия. */
+/* Как запись ляжет в хранилище: слишком длинное содержимое не кладём целиком,
+   оставляя строки для показа. */
 function fit(rec) {
   const r = Object.assign({}, rec);
   const weight = String(r.text || '').length + String(r.html || '').length +
     String(r.entryText || '').length;
-  if (weight > FULL_MAX) {
+  if (r.mode !== 'archive' && weight > BIG_MAX) {
     r.full = false;
     r.html = '';
     r.text = '';
@@ -113,14 +165,57 @@ function fit(rec) {
   return r;
 }
 
-/* Положить припомненное: в память страницы и в постоянное хранилище. */
+/* Укладываем запись так, как её потом проще всего достать: крупные тексты —
+   сжатыми, а открытые записи упаковки — как есть. */
+async function settle(r) {
+  const weight = String(r.text || '').length + String(r.html || '').length +
+    String(r.entryText || '').length;
+  if (weight >= ZIP_AT) {
+    const zt = r.text ? await packStr(r.text) : null;
+    const zh = r.html ? await packStr(r.html) : null;
+    const ze = r.entryText ? await packStr(r.entryText) : null;
+    if (zt || zh || ze) {
+      r.packed = true;
+      r.ztext = zt; r.zhtml = zh; r.zent = ze;
+      r.text = ''; r.html = ''; r.entryText = '';
+      r.full = true;
+    }
+  }
+  return r;
+}
+
+/* Положить припомненное: в память страницы и в постоянное хранилище.
+   Открытые ранее записи упаковки при этом не теряются. */
+function addBytes(all, nm, bytes) {
+  const cur = Object.assign({}, all || {});
+  if (!nm || !bytes || !bytes.length || bytes.length > ARC_ONE) return cur;
+  const names = Object.keys(cur);
+  if (!cur[nm] && names.length >= ARC_MAX) return cur;
+  let sum = 0;
+  for (const x of names) sum += (cur[x] && cur[x].length) || 0;
+  if (sum + (cur[nm] ? 0 : bytes.length) > ARC_SUM) return cur;
+  cur[nm] = bytes;
+  return cur;
+}
+
 export async function pvPut(key, rec) {
   const k = String(key || '');
   if (!k || !rec || !rec.mode) return;
-  const r = fit(Object.assign({ key: k, at: Date.now() }, rec));
+  let r = fit(Object.assign({ key: k, at: Date.now() }, rec));
+  if (!r.bytes) {
+    const prev = MEM.get(k) || await idbGet(k);
+    if (prev && prev.bytes) r.bytes = prev.bytes;
+  }
+  if (r.mode === 'archive' && PEND.has(k)) {
+    let all = r.bytes || {};
+    for (const nm of Object.keys(PEND.get(k))) all = addBytes(all, nm, PEND.get(k)[nm]);
+    r.bytes = all;
+    PEND.delete(k);
+  }
   memPut(k, r);
+  const out = await settle(Object.assign({}, r));
   await withStore('readwrite', (store, done) => {
-    const put = store.put(r);
+    const put = store.put(out);
     put.onsuccess = () => done(r);
     /* Свои пределы разрастанию: лишние записи убираем по времени. */
     const all = store.getAllKeys();
@@ -139,6 +234,25 @@ export async function pvPut(key, rec) {
       };
     };
   });
+}
+
+/* Запомнить открытую запись упаковки: в следующий раз она откроется сразу,
+   без новой загрузки. Крупные и сверхпереполняющие — не помним. */
+export async function pvArcAdd(key, nm, bytes) {
+  const k = String(key || '');
+  const n = String(nm || '');
+  if (!k || !n || !bytes || !bytes.length) return;
+  if (bytes.length > ARC_ONE) return;
+  const rec = await pvGet(k);
+  if (!rec || rec.mode !== 'archive') {
+    /* Запись архива ещё не легла в историю — придержим до неё. */
+    const pend = PEND.get(k) || {};
+    pend[n] = bytes;
+    PEND.set(k, pend);
+    return;
+  }
+  rec.bytes = addBytes(rec.bytes, n, bytes);
+  await pvPut(k, rec);
 }
 
 export function pvDrop(key) {

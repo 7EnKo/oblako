@@ -25,7 +25,7 @@
   import PvHistory from '../lib/PvHistory.svelte';
   import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml, histListLines, histWord } from '../lib/history.js';
   /* Припомненное содержимое: память страницы и постоянное хранилище браузера. */
-  import { pvGet, pvPut } from '../lib/pvstore.js';
+  import { pvGet, pvPut, pvArcAdd } from '../lib/pvstore.js';
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
@@ -548,7 +548,7 @@
       buf = all;
       const z = await readArchive(all);
       if (z && z.entries.length) {
-        zip = z; entries = z.entries; unpacked = z.unpacked; part = z.partial;
+        zip = withRemember(z); entries = z.entries; unpacked = z.unpacked; part = z.partial;
         zstack = []; zDepth = 0; zipPath = ''; text = ''; html = '';
         arcLocal = true; arcPct = 100; arcSpeed = ''; arcLeft = ''; note = '';
       } else {
@@ -571,10 +571,10 @@
   /* Перечень упаковки собираем по частям на помощнике: тогда и крупный архив,
      и rar, и 7z открываются перечнем без полной загрузки файла — так же, как
      это делается в беседе. Записи читаются тоже по одной, а не все разом. */
-  const SRV_ARC_MIN = 1.5 * 1024 * 1024;  async function serverArc() {
-    /* Пока перечень собирается, человек видит, что именно мы сейчас делаем. */
-    note = 'Собираем перечень записей архива…';
-    await tick();
+  const SRV_ARC_MIN = 1.5 * 1024 * 1024;
+  /* Сбор перечня и чтение записей у помощника — без надписей: этим пользуются
+     и при первом открытии, и по нужде из припомненного. */
+  async function buildArc() {
     try {
       const raw = await api.downloadLink(item.fs_id);
       if (!raw || raw === '#') return null;
@@ -584,7 +584,7 @@
       /* Запись читаем тем же общим устройством, что и в беседе: спросить у
          помощника про одну запись, а если он не ответил вовремя — достать её
          из самого архива, взятого в браузер. */
-      return makeServerArc({
+      return withRemember(makeServerArc({
         entries: d.entries, unpacked: d.unpacked || 0, partial: !!d.partial, whole: !d.partial,
         size: Number(d.size) || Number(item && item.size) || 0,
         pieceUrl: (nm) => api.pieceUrl(raw, name, nm),
@@ -592,11 +592,57 @@
         selfUrl: api.blobUrl(raw, name, '', false),
         onPart: partProgress,
         maxSelf: TOO_BIG_ARCHIVE
-      });
+      }));
     } catch (e) { return null; }
   }
+  async function serverArc() {
+    /* Пока перечень собирается, человек видит, что именно мы сейчас делаем. */
+    note = 'Собираем перечень записей архива…';
+    await tick();
+    return buildArc();
+  }
+  /* Открытые записи упаковки запоминаем сразу, как их прочитали: вернувшись
+     к архиву, человек увидит их без новой загрузки. */
+  function withRemember(srv) {
+    if (!srv || !srv.readEntry || srv.__remembered) return srv;
+    const orig = srv.readEntry.bind(srv);
+    const k = histKey(item, name);
+    srv.readEntry = async (nm) => {
+      const b = await orig(nm);
+      if (b && b.length) pvArcAdd(k, String(nm), b);
+      return b;
+    };
+    srv.__remembered = true;
+    return srv;
+  }
+  /* Упаковка из памяти: перечень уже есть, открытые прежде записи тоже.
+     Службу спрашиваем только за ту запись, которой у нас ещё нет. */
+  function rememberedArc(c) {
+    const store = Object.assign({}, c.bytes || {});
+    const k = histKey(item, name);
+    let liveP = null;
+    const live = () => {
+      if (!liveP) liveP = buildArc().then((s) => s || null).catch(() => null);
+      return liveP;
+    };
+    return {
+      entries: (c.list || []).map((x) => Object.assign({}, x)),
+      unpacked: c.unpacked || 0, partial: !!c.part, whole: !c.part,
+      byServer: true, remembered: true,
+      readEntry: async (nm) => {
+        const n = String(nm);
+        if (store[n]) return store[n];
+        const lr = await live();
+        if (!lr || !lr.readEntry) return null;
+        let b = null;
+        try { b = await lr.readEntry(nm); } catch (e) { b = null; }
+        if (b && b.length) { store[n] = b; pvArcAdd(k, n, b); }
+        return b;
+      }
+    };
+  }
   function showServerArc(srv) {
-    zip = srv; entries = srv.entries; unpacked = srv.unpacked; part = srv.partial;
+    zip = withRemember(srv); entries = srv.entries; unpacked = srv.unpacked; part = srv.partial;
     zstack = []; zDepth = 0; zipPath = '';
     text = '';
     note = srv.partial
@@ -620,12 +666,18 @@
       if (mode === 'archive') {
         /* У упаковки помним только перечень: показываем его сразу, а сам
            архив всё равно читаем следом, иначе записи открыть нечем. */
+        /* Перечень и открытые прежде записи уже есть — архив заново не
+           загружаем: показываем, что помним, а службу спросим только за ту
+           запись, которой у нас ещё нет. */
         if (cached.list && cached.list.length) {
           entries = cached.list.map((x) => Object.assign({}, x));
           unpacked = cached.unpacked || 0;
           part = !!cached.part;
-          note = 'Перечень из памяти — показываю его сразу, а сам архив читаю, чтобы открывать записи…';
-          await tick();
+          zip = rememberedArc(cached);
+          zstack = []; zDepth = 0; zipPath = '';
+          busy = false;
+          note = '';
+          return;
         }
       } else if (cached.full) {
         text = cached.text || '';
@@ -751,7 +803,7 @@
         const sig = archiveSignature(buf);
         const z = looksArchive(buf) ? await readArchive(buf) : null;
         if (z && z.entries.length) {
-          zip = z; entries = z.entries; unpacked = z.unpacked; part = z.partial;
+          zip = withRemember(z); entries = z.entries; unpacked = z.unpacked; part = z.partial;
           zstack = []; zDepth = 0; zipPath = '';
           text = '';
           if (!z.whole) note = 'Часть архива не дошла — часть записей может не читаться.';
