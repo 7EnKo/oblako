@@ -16,7 +16,9 @@
     "vite": "^6.2.0"
   },
   "dependencies": {
+    "@codemirror/lang-javascript": "^6.2.5",
     "@tanstack/svelte-virtual": "^3.13.57",
+    "codemirror": "^6.0.2",
     "docx-preview": "^0.4.1",
     "highlight.js": "^11.10.0",
     "jszip": "^3.10.1",

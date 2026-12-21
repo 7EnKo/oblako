@@ -23,8 +23,8 @@
   let lines = $state([]);      /* вывод: { id, k, text } */
   let running = $state(false);
   let ms = $state(0);
-  let ask = $state(false);     /* спрашиваем про интернет перед первым запуском */
-  let seen = $state(false);    /* уже спросили */
+  let editEl = $state(null);   /* место, где живёт редактор */
+  let plain = $state(false);   /* редактор не доехал — оставляем простое поле */
   let frame = $state(null);    /* кадр-песочница */
   let ready = $state(false);   /* песочница готова принимать код */
   let nonce = $state('1');     /* меняем — кадр перезагружается вместе с исполнителем */
@@ -38,8 +38,20 @@
   let stopTimer = 0;
   let t0 = 0;
   let keyWord = '';
+  let view = null;             /* сам редактор */
 
   const LIMIT_MIN = Math.round(RUN_MS / 60000);
+  const lineCount = $derived(src ? src.split('\n').length : 0);
+
+  /* Отступы в выводе показываем знаками: пробел — точка, табуляция — стрелка.
+     Без этого два разных отступа выглядят одинаково. */
+  function lead(t) {
+    const m = /^[ \t]+/.exec(t || '');
+    return m ? m[0].replace(/ /g, '·').replace(/\t/g, '→') : '';
+  }
+  function otst(t) {
+    return String(t || '').replace(/^[ \t]+/, '');
+  }
 
   /* В панели открыли другой файл — показываем его код, а прежний вывод убираем. */
   $effect(() => {
@@ -48,8 +60,11 @@
     lines = [];
     ms = 0;
     running = false;
-    ask = false;
     clearTimeout(timer);
+    /* В панели открыли другой файл — меняем и то, что в редакторе. */
+    if (view && view.state.doc.toString() !== c) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: c } });
+    }
   });
 
   /* Как вывод будет выглядеть при копировании — чтобы результат можно было
@@ -69,13 +84,12 @@
   }
 
   function start() {
-    if (!seen) { ask = true; return; }
+    if (running) return;
     run();
   }
 
   function run() {
-    ask = false;
-    seen = true;
+    if (running) return;
     lines = [];
     ms = 0;
     left = LIMIT_MIN;
@@ -225,25 +239,77 @@
     }
   }
 
-  /* Tab в редакторе ставит отступ, а не уводит фокус на другое поле. */
-  function onTab(e) {
-    if (e.key !== 'Tab') return;
-    e.preventDefault();
-    const el = e.currentTarget;
-    const s = el.selectionStart;
-    const t = el.selectionEnd;
-    src = src.slice(0, s) + '  ' + src.slice(t);
-    requestAnimationFrame(() => {
-      try { el.selectionStart = el.selectionEnd = s + 2; } catch (err) {}
-    });
+  /* Собираем редактор: нумерация строк слева, отметки пробелов и табуляций,
+     подсветка разбора, история правок. Tab ставит отступ, а не уводит фокус.
+     Редактор — готовый, CodeMirror, и приезжает только когда панель открыта:
+     остальные разделы эти килобайты не тянут. */
+  let gone = false;
+
+  async function makeEditor(el) {
+    let m;
+    try {
+      m = await Promise.all([
+        import('@codemirror/view'), import('@codemirror/state'), import('@codemirror/commands'),
+        import('@codemirror/language'), import('@codemirror/lang-javascript')
+      ]);
+    } catch (e) {
+      plain = true;
+      return null;
+    }
+    const [vw, st, cm, lg, js] = m;
+    const ext = [
+      vw.lineNumbers(), vw.highlightActiveLineGutter(), vw.highlightActiveLine(),
+      cm.history(), vw.drawSelection(), vw.dropCursor(), vw.rectangularSelection(), vw.crosshairCursor(),
+      vw.highlightWhitespace(), lg.bracketMatching(), lg.indentOnInput(),
+      lg.syntaxHighlighting(lg.defaultHighlightStyle, { fallback: true }),
+      js.javascript(),
+      lg.indentUnit.of('  '),
+      st.EditorState.tabSize.of(2),
+      vw.keymap.of([cm.indentWithTab, ...cm.defaultKeymap, ...cm.historyKeymap]),
+      vw.EditorView.updateListener.of((u) => { if (u.docChanged) src = u.state.doc.toString(); }),
+      vw.EditorView.theme({
+        '&': { height: '100%', fontSize: '12.5px', color: 'var(--text)' },
+        '.cm-scroller': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace', lineHeight: '1.6', overflow: 'auto' },
+        '.cm-content': { padding: '8px 0', tabSize: '2', fontVariantLigatures: 'none', caretColor: 'var(--accent)' },
+        '.cm-line': { padding: '0 10px' },
+        '.cm-gutters': { backgroundColor: 'var(--panel-2)', color: 'var(--muted)', border: 'none', borderRight: '1px solid var(--line)' },
+        '.cm-lineNumbers .cm-gutterElement': { padding: '0 8px 0 6px', minWidth: '30px' },
+        '.cm-activeLine': { backgroundColor: 'rgba(127,127,127,.08)' },
+        '.cm-activeLineGutter': { backgroundColor: 'rgba(127,127,127,.12)' },
+        '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--accent)' },
+        '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: 'rgba(96,165,250,.28)' },
+        '.cm-highlightSpace': { backgroundImage: 'radial-gradient(circle at 50% 60%, rgba(148,163,184,.85) .7px, transparent 1px)' },
+        '.cm-highlightTab': { borderBottom: '1px dashed rgba(148,163,184,.85)' }
+      })
+    ];
+    if (gone) return null;
+    return new vw.EditorView({ parent: el, state: st.EditorState.create({ doc: src, extensions: ext }) });
+  }
+
+  /* Ctrl+Enter (или ⌘+Enter) — выполнить, не уходя с клавиатуры. */
+  function onKey(e) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!running) start();
+    }
   }
 
   onMount(() => {
     window.addEventListener('message', onMsg);
-    return () => window.removeEventListener('message', onMsg);
+    makeEditor(editEl).then((v) => {
+      if (!gone) view = v;
+      else if (v) v.destroy();
+    });
+    return () => {
+      gone = true;
+      window.removeEventListener('message', onMsg);
+      if (view) { view.destroy(); view = null; }
+    };
   });
   onDestroy(() => { clearTimeout(timer); clearTimeout(stopTimer); });
 </script>
+
+<svelte:window onkeydown={onKey} />
 
 <div class="jr">
   <div class="jr-bar">
@@ -265,31 +331,44 @@
   </div>
 
   <div class="jr-hint">
-    чужой сайт браузеру своего ответа не отдаёт — такие адреса читает <b>probe(адрес, &#123;method, headers, body&#125;)</b>
-    через наш сервер; вывод можно отдать файлом через <b>save(имя, текст)</b>; предел одного запуска — {LIMIT_MIN} мин
+    код идёт в отдельную песочницу: нашего облака и бесед он не видит, зато <b>имеет доступ в интернет</b>
+    и читает чужие адреса через <b>probe(адрес, &#123;method, headers, body&#125;)</b>; вывод можно отдать файлом
+    через <b>save(имя, текст)</b>; предел одного запуска — {LIMIT_MIN} мин; запуск ещё и по <b>Ctrl+Enter</b>
     {#if bridge === 2}<span class="jr-down"> · передатчик недоступен: на сервере ещё прежняя сборка службы</span>{:else if bridge === 1}<span class="jr-up"> · передатчик готов</span>{/if}
   </div>
 
-  {#if ask}
-    <div class="jr-ask">
-      <span>Код выполнится в отдельной песочнице: нашего облака и бесед он не видит, зато <b>имеет доступ в интернет</b> и может ходить по чужим адресам через наш сервер.</span>
-      <span class="jr-ask-b">
-        <button class="chip small" onclick={run}>Выполнить</button>
-        <button class="chip small" onclick={() => (ask = false)}>Отмена</button>
-      </span>
+  <div class="jr-pane">
+    <div class="jr-pane-head">
+      <span class="jr-pane-t">Код файла</span>
+      <span class="jr-pane-n">{name || 'без имени'} · строк: {lineCount}</span>
+      <span class="jr-pane-h">пробелы — точки, табуляция — штрих</span>
     </div>
-  {/if}
+    <div class="jr-box">
+      {#if plain}
+        <textarea class="jr-plain" bind:value={src} spellcheck="false"
+                  aria-label="Код файла {name}"></textarea>
+      {:else}
+        <div class="jr-edit" bind:this={editEl} aria-label="Код файла {name}"></div>
+      {/if}
+    </div>
+  </div>
 
-  <textarea class="jr-edit" bind:value={src} spellcheck="false" onkeydown={onTab}
-            aria-label="Код файла {name}"></textarea>
-
-  <div class="jr-out" bind:this={outEl} aria-live="polite">
-    {#if !lines.length}
-      <div class="jr-empty">Вывод появится здесь: строки консоли, запросы в сеть и ошибки.</div>
-    {/if}
-    {#each lines as l (l.id)}
-      <div class="jr-line jr-{l.k}">{l.text}</div>
-    {/each}
+  <div class="jr-pane">
+    <div class="jr-pane-head">
+      <span class="jr-pane-t">Вывод</span>
+      <span class="jr-pane-n">строк: {lines.length}{ms ? ' · ' + ms + ' мс' : ''}</span>
+      <span class="jr-pane-h">отступы — точки и стрелки</span>
+    </div>
+    <div class="jr-box jr-box-out">
+      <div class="jr-out" bind:this={outEl} aria-live="polite">
+        {#if !lines.length}
+          <div class="jr-empty">Вывод появится здесь: строки консоли, запросы в сеть и ошибки.</div>
+        {/if}
+        {#each lines as l (l.id)}
+          <div class="jr-line jr-{l.k}"><span class="jr-ws">{lead(l.text)}</span>{otst(l.text)}</div>
+        {/each}
+      </div>
+    </div>
   </div>
 
   <iframe class="jr-frame" bind:this={frame} srcdoc={RUNNER_HTML + '<!--' + nonce + '-->'}
