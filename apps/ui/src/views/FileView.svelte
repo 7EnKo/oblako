@@ -23,7 +23,9 @@
   import { isJsName } from '../lib/jsrun.js';
   /* История просмотра: недавние файлы с миниатюрами. */
   import PvHistory from '../lib/PvHistory.svelte';
-  import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml, pvCacheGet, pvCacheSet } from '../lib/history.js';
+  import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml, histListLines, histWord } from '../lib/history.js';
+  /* Припомненное содержимое: память страницы и постоянное хранилище браузера. */
+  import { pvGet, pvPut } from '../lib/pvstore.js';
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
@@ -147,6 +149,7 @@
   let imgEl = $state(null);        /* показанная картинка: с неё делаем миниатюру */
   let remembered = '';             /* какой файл уже записали в историю */
   let rememberedThumb = false;     /* была ли у него миниатюра-картинка */
+  let rememberedList = false;      /* был ли у него перечень упаковки */
   /* Что сейчас показано как код: выбранная запись архива или сам файл. */
   const shownCode = $derived(entryName && entryText ? entryText : text);
   const shownName = $derived(entryName && entryText ? entryName : name);
@@ -167,17 +170,36 @@
       const th = item.thumbs.url1 || item.thumbs.url2 || '';
       if (th) thumb = api.toLocalMedia(th);
     }
-    if (remembered === k && (rememberedThumb || !pic)) return;
+    /* Упаковка: перечень её записей. Он идёт и в саму запись истории (чтобы
+       внутри было видно, что за файл), и в припомненное содержимое (чтобы
+       перечень появлялся сразу при следующем открытии). */
+    const list = mode === 'archive' && entries.length
+      ? histListLines(entries, humanSize, 60)
+      : null;
+    const hasList = !!(list && list.length);
+    if (remembered === k && (rememberedThumb || !pic) && (rememberedList || !hasList)) return;
     const t = text || entryText || (html ? histTextFromHtml(html) : '');
-    const snip = thumb ? null : histSnip(t);
-    remembered = k; rememberedThumb = !!thumb;
-    /* Припоминаем и содержимое: вернувшись к файлу из истории, покажем его
-       сразу, не спрашивая службу заново. Упаковки в память не кладём — у них
-       своё устройство разбора. */
-    if (mode !== 'archive') pvCacheSet(k, { mode, text, html, entryText, link, note, small, at: Date.now() });
+    const snip = thumb || hasList ? null : histSnip(t);
+    const lines = snip || (thumb || hasList ? null : histSnip(t));
+    remembered = k; rememberedThumb = !!thumb; rememberedList = hasList;
+    /* Содержимое помним по размеру: мелкое — целиком, крупное — первыми
+       строками (их видно и в истории, а сам файл читается заново). Картинки,
+       звук и видео содержимым не помним: их адреса коротко живут, а для
+       узнавания у записи есть снимок. */
+    if (!(mode === 'pic' || mode === 'video' || mode === 'audio' || mode === 'pdf')) {
+      pvPut(k, {
+        mode, at: Date.now(), note, small,
+        text: mode === 'archive' ? '' : text,
+        html, entryText, link,
+        lines,
+        list: mode === 'archive' ? entries.map((e) => ({ name: e.name, size: e.size || 0, dir: !!e.dir })) : null,
+        unpacked, part
+      });
+    }
     histAdd({
       key: k, name, ext: (extOfName(name) || '').toLowerCase(), at: Date.now(),
-      thumb, snip, src: !thumb && pic && link ? link : '', item: histItemOf(item, name)
+      thumb, snip, list, word: histWord(mode),
+      src: !thumb && pic && link ? link : '', item: histItemOf(item, name)
     });
   }
   /* Картинка доехала — теперь с неё можно сделать миниатюру. */
@@ -588,18 +610,38 @@
     note = 'Открываем файл…';
     canTry = false;
     runOn = false;
-    /* Уже смотрели этот файл в этой же поездке? Показываем припомненное
-       и не спрашиваем службу заново. */
-    const mem = mode === 'archive' ? null : pvCacheGet(histKey(item, name));
-    if (mem && mem.mode === mode) {
-      text = mem.text || '';
-      html = mem.html || '';
-      entryText = mem.entryText || '';
-      link = mem.link || '';
-      small = !!mem.small;
-      note = mem.note || '';
-      busy = false;
-      return;
+    /* Уже смотрели этот файл? Показываем припомненное и не спрашиваем службу
+       заново. Мелкий текст и документ лежат целиком — их показываем сразу.
+       Крупный текст лежит первыми строками: их показываем сразу, а сам файл
+       читаем следом. У упаковки лежит только перечень записей — он появляется
+       сразу, а архив читаем следом, чтобы можно было открывать записи. */
+    const cached = await pvGet(histKey(item, name));
+    if (cached && cached.mode === mode) {
+      if (mode === 'archive') {
+        /* У упаковки помним только перечень: показываем его сразу, а сам
+           архив всё равно читаем следом, иначе записи открыть нечем. */
+        if (cached.list && cached.list.length) {
+          entries = cached.list.map((x) => Object.assign({}, x));
+          unpacked = cached.unpacked || 0;
+          part = !!cached.part;
+          note = 'Перечень из памяти — показываю его сразу, а сам архив читаю, чтобы открывать записи…';
+          await tick();
+        }
+      } else if (cached.full) {
+        text = cached.text || '';
+        html = cached.html || '';
+        entryText = cached.entryText || '';
+        link = cached.link || '';
+        small = !!cached.small;
+        /* Содержимое лежит целиком — показываем его молча, без надписей. */
+        note = '';
+        busy = false;
+        return;
+      } else if (cached.lines && cached.lines.length) {
+        text = cached.lines.join('\n');
+        note = 'Показываю первые строки из памяти — читаю файл целиком…';
+        await tick();
+      }
     }
     try {
       if (mode === 'pic' || mode === 'video' || mode === 'audio' || mode === 'pdf') {
@@ -756,6 +798,8 @@
       if (!html && !text && note === 'Открываем файл…')
         note = 'Файл пуст или содержимое прочитать не удалось. Скачать его можно кнопкой вверху.';
       else if (note === 'Открываем файл…') note = '';
+      /* Файл дочитан — надпись «показываю из памяти» убираем: она своё дело сделала. */
+      if ((text || html) && note.indexOf('из памяти') >= 0) note = '';
       busy = false;
     } catch (e) {
       note = 'Открыть файл не удалось: ' + String((e && e.message) || e);
@@ -1002,7 +1046,7 @@
   {/if}
 
   <div class="pv-body" class:jr-fill={runOn && canRun} class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 }) && !pvFillNow} class:fill={pvFillNow} bind:this={bodyEl} onscroll={onScroll}>
-    {#if busy}
+    {#if busy && !text && !(mode === 'archive' && entries.length)}
       <div class="pv-note">Открываем файл…</div>
     {:else if runOn && canRun}
       <JsRun code={shownCode} name={shownName} />
@@ -1067,6 +1111,7 @@
         {#if entryHtml}<div class="doc-view" onclick={docLink}>{@html entryHtml}</div>{/if}
       {/if}
     {:else if text}
+      {#if note}<div class="mini" style="margin:0 2px 8px"><Busy text={note} /></div>{/if}
       <pre class="code-view">{text}</pre>
     {:else}
       <div class="pv-note">{note || 'Показать этот файл не получилось. Скачать его можно кнопкой вверху.'}</div>

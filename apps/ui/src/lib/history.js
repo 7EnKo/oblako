@@ -9,8 +9,12 @@
    памяти браузера и переживает перезагрузку страницы.
    ============================================================ */
 
+import { pvDrop, pvWipe } from './pvstore.js';
+
 export const HIST_KEY = 'tb.pv.history';
 export const HIST_MAX = 20;
+/* Сколько записей упаковки берём в саму запись истории (для показа). */
+export const HIST_LIST = 12;
 
 /* Сколько строк и знаков берём в миниатюру текста. */
 const SNIP_LINES = 9;
@@ -81,11 +85,35 @@ export function histAdd(rec) {
 export function histDrop(key) {
   const list = histLoad().filter((x) => x.key !== key);
   histSave(list);
+  /* Запись убрали — и припомненное содержимое этого файла больше не нужно. */
+  pvDrop(key);
   return list;
 }
 
 export function histClear() {
   try { localStorage.removeItem(HIST_KEY); } catch (e) { /* нечего убирать */ }
+  pvWipe();
+}
+
+/* Строки перечня упаковки для записи в истории и для быстрого показа:
+   имя и размер каждой записи, папки с пометкой. */
+export function histListLines(entries, sizeText, limit) {
+  const n = Number(limit) || HIST_LIST;
+  const a = (entries || []).slice(0, n).map((e) =>
+    (e.dir ? '📁 ' : '') + String(e.name || '') +
+    (e.size && sizeText ? '  ' + sizeText(e.size) : ''));
+  return a.length ? a : null;
+}
+
+/* Слово для записи без картинки и без строк: чтобы в истории было видно,
+   что это за файл, даже если в имени нет привычного окончания. */
+export function histWord(mode) {
+  const w = {
+    pic: 'картинка', video: 'видео', audio: 'звук',
+    archive: 'архив', docx: 'документ', pdf: 'документ',
+    page: 'страница', md: 'документ', text: 'текст', code: 'код'
+  }[String(mode || '')];
+  return w || 'файл';
 }
 
 /* Миниатюра картинки: уменьшенный снимок самого изображения. Если
@@ -135,33 +163,6 @@ export function histTextFromHtml(html) {
     .replace(/&#39;/g, "'")
     .replace(/&quot;/g, '"');
 }
-
-/* ---------- припомненное содержимое ----------
-
-   Открытый файл помним ещё и содержимым: вернувшись к нему из истории,
-   показываем его сразу, не спрашивая у службы заново. Это память самой
-   страницы — она живёт до перезагрузки и занимает мало. */
-const MEM_MAX = 24;
-const MEM = new Map();
-
-export function pvCacheGet(key) {
-  const k = String(key || '');
-  if (!k) return null;
-  const v = MEM.get(k);
-  return v || null;
-}
-
-export function pvCacheSet(key, what) {
-  const k = String(key || '');
-  if (!k || !what) return;
-  try {
-    MEM.delete(k);
-    MEM.set(k, what);
-    while (MEM.size > MEM_MAX) MEM.delete(MEM.keys().next().value);
-  } catch (e) { /* память кончилась — просто не помним */ }
-}
-
-export function pvCacheDrop(key) { MEM.delete(String(key || '')); }
 
 /* Когда это было — коротко и по-человечески. */
 export function histWhen(at) {

@@ -96,10 +96,14 @@
           <span class="hist-pic" class:snip-only={!(h.thumb || h.src) || bad[h.key]}>
             {#if (h.thumb || h.src) && !bad[h.key]}
               <img src={h.thumb || h.src} alt="" draggable="false" onerror={() => picBad(h.key)} />
+            {:else if h.list && h.list.length}
+              <!-- Упаковка: в записи видно, что внутри — перечень сохраняется
+                   при первом открытии и появляется сразу при возврате. -->
+              <span class="hist-snip">{#each h.list as ln}<i>{ln || ' '}</i>{/each}</span>
             {:else if h.snip && h.snip.length}
               <span class="hist-snip">{#each h.snip as ln}<i>{ln || ' '}</i>{/each}</span>
             {:else}
-              <span class="hist-ext">{(h.ext || 'файл').toUpperCase().slice(0, 6)}</span>
+              <span class="hist-ext">{(h.ext || h.word || 'файл').toUpperCase().slice(0, 8)}</span>
             {/if}
           </span>
           <span class="hist-line">

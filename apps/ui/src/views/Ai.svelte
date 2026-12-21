@@ -41,7 +41,7 @@
   /* История просмотра: недавние файлы с миниатюрами — та же лента, что и в облаке. */
   import PvHistory from '../lib/PvHistory.svelte';
   import { openItem } from '../lib/nav.js';
-  import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml } from '../lib/history.js';
+  import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml, histListLines, histWord } from '../lib/history.js';
   import { isJsName } from '../lib/jsrun.js';
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
@@ -5603,6 +5603,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let histImg = $state(null);
   let histDone = '';
   let histDonePic = false;
+  let histDoneList = false;
   /* История в боковой панели: тот же список недавних, только без окна показа
      файла. Так она доступна всегда — даже когда ни один файл не открыт. */
   let histSide = $state(false);
@@ -5615,14 +5616,24 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const k = histKey(f, nm);
     if (!k) return;
     const pic = pv.kind === 'image' && !!histImg && histImg.complete && histImg.naturalWidth > 0;
-    const thumb = pic ? histImageThumb(histImg) : '';
-    if (histDone === k && (histDonePic || !pic)) return;
+    let thumb = pic ? histImageThumb(histImg) : '';
+    /* Снимок из списка беседы: его копию держит служба, поэтому у записи
+       остаётся картинка и тогда, когда снимок с самого файла не выходит. */
+    if (!thumb && (pv.kind === 'image' || pv.kind === 'video') && f.thumbs) {
+      const th = f.thumbs.url1 || f.thumbs.url2 || '';
+      if (th) thumb = api.toLocalMedia(th);
+    }
+    /* Упаковка: перечень её записей — чтобы в записи было видно, что внутри. */
+    const list = pvEntries.length ? histListLines(pvEntries, sizeText, 60) : null;
+    const hasList = !!(list && list.length);
+    if (histDone === k && (histDonePic || !pic) && (histDoneList || !hasList)) return;
     const t = pvText || (pvHtml ? histTextFromHtml(pvHtml) : '');
-    const snip = thumb ? null : histSnip(t);
-    histDone = k; histDonePic = !!thumb;
+    const snip = thumb || hasList ? null : histSnip(t);
+    histDone = k; histDonePic = !!thumb; histDoneList = hasList;
     histAdd({
       key: k, name: nm, ext: extLow(nm), at: Date.now(),
-      thumb, snip, src: pic && pv.link ? pv.link : '',
+      thumb, snip, list, word: histWord(pv.kind),
+      src: !thumb && pic && pv.link ? pv.link : '',
       chatKind: pv.kind, item: histItemOf(f, nm)
     });
   }
