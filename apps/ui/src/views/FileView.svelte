@@ -21,6 +21,9 @@
   /* Выполнение кода файла прямо здесь: правка, запуск в песочнице, вывод. */
   import JsRun from '../lib/JsRun.svelte';
   import { isJsName } from '../lib/jsrun.js';
+  /* История просмотра: недавние файлы с миниатюрами. */
+  import PvHistory from '../lib/PvHistory.svelte';
+  import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml } from '../lib/history.js';
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
@@ -138,11 +141,81 @@
   let srcUrl = '';
   /* Код файла можно выполнить не выходя из панели: включаем редактор с выводом. */
   let runOn = $state(false);
+  /* История просмотра: лента недавних файлов поверх окна показа. */
+  let histOn = $state(false);
+  let histMorph = $state(false);   /* во время перехода карточка текущего файла — на месте окна */
+  let imgEl = $state(null);        /* показанная картинка: с неё делаем миниатюру */
+  let remembered = '';             /* какой файл уже записали в историю */
+  let rememberedThumb = false;     /* была ли у него миниатюра-картинка */
   /* Что сейчас показано как код: выбранная запись архива или сам файл. */
   const shownCode = $derived(entryName && entryText ? entryText : text);
   const shownName = $derived(entryName && entryText ? entryName : name);
   /* Выполнять можно только код: остальные файлы показываем как раньше. */
   const canRun = $derived(!busy && !!shownCode && isJsName(shownName));
+
+  /* Запоминаем открытый файл в истории просмотра: имя, время, миниатюру
+     и самое нужное, чтобы открыть его снова после перезагрузки. */
+  function remember() {
+    if (!item) return;
+    const k = histKey(item, name);
+    const pic = mode === 'pic' && !!imgEl && imgEl.complete && imgEl.naturalWidth > 0;
+    const thumb = pic ? histImageThumb(imgEl) : '';
+    if (remembered === k && (rememberedThumb || !pic)) return;
+    const t = text || entryText || (html ? histTextFromHtml(html) : '');
+    const snip = thumb ? null : histSnip(t);
+    remembered = k; rememberedThumb = !!thumb;
+    histAdd({
+      key: k, name, ext: (extOfName(name) || '').toLowerCase(), at: Date.now(),
+      thumb, snip, item: histItemOf(item, name)
+    });
+  }
+  /* Картинка доехала — теперь с неё можно сделать миниатюру. */
+  function picLoaded() { remembered = ''; rememberedThumb = false; remember(); }
+
+  /* Открыть или закрыть историю. Как в телефоне: текущее окно уменьшается и
+     встаёт в список недавних, а при выборе файла — разворачивается обратно.
+     Где переходы вида не поддерживаются, просто переключаем. */
+  function morphToggle() {
+    const open = !histOn;
+    const plain = () => { histOn = open; histMorph = open; };
+    if (typeof document === 'undefined' || !document.startViewTransition) { plain(); return; }
+    const el = bodyEl;
+    if (open && el) { try { el.style.viewTransitionName = 'pv-morph'; } catch (e) { /* необязательно */ } }
+    let tr = null;
+    try {
+      tr = document.startViewTransition(async () => {
+        plain();
+        await tick();
+        /* Обратный путь: имя перехода переходит с карточки на само окно. */
+        if (!open && el) { try { el.style.viewTransitionName = 'pv-morph'; } catch (e) { /* необязательно */ } }
+      });
+    } catch (e) { plain(); return; }
+    const done = () => { if (el) { try { el.style.viewTransitionName = ''; } catch (e) { /* необязательно */ } } };
+    /* Переход может быть отменён (быстрый щелчок, панель закрылась) — это не беда,
+       но необработанный отказ браузер пишет в консоль, поэтому гасим его. */
+    if (tr) {
+      if (tr.ready && tr.ready.catch) tr.ready.catch(() => {});
+      if (tr.updateCallbackDone && tr.updateCallbackDone.catch) tr.updateCallbackDone.catch(() => {});
+      if (tr.finished && tr.finished.then) tr.finished.then(done, done); else done();
+    } else done();
+  }
+
+  /* Выбрали карточку в истории: тот же файл — просто вернуть окно;
+     другой — открыть его тем же путём, что и из списка файлов. */
+  function histPick(e) {
+    const h = e.detail || {};
+    if (!h.item) return;
+    if (h.key === histKey(item, name)) { morphToggle(); return; }
+    dispatch('open', { item: h.item, dir: h.dir || '' });
+  }
+
+  /* Файл показан — кладём его в историю (один раз; для картинки ещё раз,
+     когда у неё будет готов снимок для миниатюры). */
+  $effect(() => {
+    if (busy) return;
+    if (!(text || html || link || entries.length)) return;
+    remember();
+  });
 
   const size = Number((item && item.size) || 0);
 
@@ -813,6 +886,8 @@
              on={stopPropagation(grabArchive)} />
     {#if pageOn && pagesN > 1}<span class="pv-count">{page + 1} / {pagesN}</span>{/if}
     <span class="pv-tools">
+      <button class="chip small hist-open" class:on={histOn} title="Недавние файлы: то, что уже смотрели, с миниатюрами — можно вернуться к любому"
+              onclick={morphToggle}>История</button>
       {#if canRun}
         <button class="chip small" title="Выполнить код этого файла прямо в панели: перед запуском его можно править, а вывод появится рядом"
                 onclick={() => (runOn = !runOn)}>{runOn ? 'Показать код' : 'Выполнить код'}</button>
@@ -906,7 +981,7 @@
     {:else if runOn && canRun}
       <JsRun code={shownCode} name={shownName} />
     {:else if mode === 'pic' && link}
-      <img class="pv-media" class:pv-fill={pvFillNow} src={link} alt={name} onerror={thumbFail} />
+      <img class="pv-media" class:pv-fill={pvFillNow} src={link} alt={name} onerror={thumbFail} bind:this={imgEl} onload={picLoaded} />
       {#if small}<div class="mini" style="margin:8px 0 0">{note}</div>{/if}
     {:else if mode === 'video' && link}
       <video class="pv-media" src={link} controls playsinline></video>
@@ -981,5 +1056,12 @@
   {#if pageOn && pagesN > 1}
     <button class="pv-nav left" onclick={() => step(-1)} title="Предыдущая страница">‹</button>
     <button class="pv-nav right" onclick={() => step(1)} title="Следующая страница">›</button>
+  {/if}
+
+  {#if histOn}
+    <div class="hist-over">
+      <PvHistory current={histKey(item, name)} morph={histMorph}
+                 on:pick={histPick} on:close={morphToggle} />
+    </div>
   {/if}
 </aside>

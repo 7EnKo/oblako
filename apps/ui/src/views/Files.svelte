@@ -9,6 +9,7 @@
   import { qrSvg, qrSave } from '../lib/qr.js';
   import { goto } from '$app/navigation';
   import { base } from '$app/paths';
+  import { openHistory } from '../lib/nav.js';
   import { chatPick, cancelPickForChat } from '../lib/chatpick.js';
 
   /**
@@ -1166,6 +1167,9 @@
   <div class="bar">
     <h1>{title}</h1>
     <span class="chip">{folders} {plural(folders, 'папка', 'папки', 'папок')} · {filesN} {plural(filesN, 'файл', 'файла', 'файлов')}</span>
+    {#if !error}
+      <button class="chip hist-open" onclick={() => openHistory(dir)} title="Недавние файлы: то, что уже смотрели, с миниатюрами — можно вернуться к любому">История</button>
+    {/if}
     {#if !error && !trash && !favorites}
       <button class="chip act-add" onclick={pickFiles} title="Загрузить файлы с компьютера в эту папку — можно выбрать сразу несколько">⬆ Загрузить</button>
       {#if !favorites}

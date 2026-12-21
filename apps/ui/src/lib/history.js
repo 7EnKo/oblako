@@ -1,0 +1,146 @@
+/* ============================================================
+   История просмотра: последние открытые файлы с миниатюрами.
+
+   Помним до 20 записей: имя, вид, время, миниатюру и самое нужное
+   о файле, чтобы открыть его снова. Для картинок миниатюра — сама
+   картинка, уменьшенная до небольшого снимка; для документов и
+   текстов — начало первой страницы (несколько строк). Всё это
+   небольшое (десятки килобайт на запись), поэтому живёт в обычной
+   памяти браузера и переживает перезагрузку страницы.
+   ============================================================ */
+
+export const HIST_KEY = 'tb.pv.history';
+export const HIST_MAX = 20;
+
+/* Сколько строк и знаков берём в миниатюру текста. */
+const SNIP_LINES = 9;
+const SNIP_W = 44;
+
+/* Читаем историю. Всё, что не похоже на запись, молча отбрасываем. */
+export function histLoad() {
+  try {
+    const a = JSON.parse(localStorage.getItem(HIST_KEY) || '[]');
+    if (!Array.isArray(a)) return [];
+    return a.filter((x) => x && x.key && x.name).slice(0, HIST_MAX);
+  } catch (e) { return []; }
+}
+
+/* Пишем историю. Если место кончилось — пробуем ещё раз без миниатюр:
+   сами записи важнее картинок. */
+export function histSave(list) {
+  const cut = (list || []).slice(0, HIST_MAX);
+  try {
+    localStorage.setItem(HIST_KEY, JSON.stringify(cut));
+  } catch (e) {
+    try {
+      localStorage.setItem(HIST_KEY, JSON.stringify(cut.map((x) => Object.assign({}, x, { thumb: '' }))));
+    } catch (e2) { /* места нет совсем — история просто не сохранится */ }
+  }
+}
+
+/* Чем файл опознаётся в истории: его номер в облаке, а если номера нет —
+   путь или имя. */
+export function histKey(item, name) {
+  const x = item || {};
+  return String(x.fs_id || x.path || name || '');
+}
+
+/* Что запомнить о файле, чтобы открыть его снова после перезагрузки. */
+export function histItemOf(item, name) {
+  const x = item || {};
+  return {
+    fs_id: x.fs_id,
+    server_filename: x.server_filename || name || '',
+    title: x.title || x.server_filename || name || '',
+    size: x.size || 0,
+    path: x.path || '',
+    category: x.category,
+    md5: x.md5,
+    content_type: x.content_type,
+    file_type: x.file_type
+  };
+}
+
+/* Добавляем запись наверх; такой же файл, если уже был, поднимаем
+   наверх, а не плодим второй раз. Возвращаем получившийся список. */
+export function histAdd(rec) {
+  if (!rec || !rec.key) return histLoad();
+  const list = histLoad().filter((x) => x.key !== rec.key);
+  list.unshift(rec);
+  const cut = list.slice(0, HIST_MAX);
+  histSave(cut);
+  return cut;
+}
+
+export function histDrop(key) {
+  const list = histLoad().filter((x) => x.key !== key);
+  histSave(list);
+  return list;
+}
+
+export function histClear() {
+  try { localStorage.removeItem(HIST_KEY); } catch (e) { /* нечего убирать */ }
+}
+
+/* Миниатюра картинки: уменьшенный снимок самого изображения. Если
+   снимок сделать нельзя (картинка ещё не готова или закрыта чужим
+   правилом), возвращаем пустую строку — покажем значок вида. */
+export function histImageThumb(img, max) {
+  try {
+    const w = img.naturalWidth, h = img.naturalHeight;
+    if (!w || !h) return '';
+    const lim = max || 320;
+    const k = Math.min(1, lim / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * k));
+    c.height = Math.max(1, Math.round(h * k));
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.72);
+  } catch (e) { return ''; }
+}
+
+/* Начало текста для миниатюры «первой страницы»: несколько первых
+   непустых строк, каждая обрезана по ширине. */
+export function histSnip(text) {
+  const all = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  for (let i = 0; i < all.length && out.length < SNIP_LINES; i++) {
+    const ln = all[i].replace(/\s+$/, '').replace(/\t/g, '  ');
+    if (!ln.trim()) continue;
+    out.push(ln.length > SNIP_W ? ln.slice(0, SNIP_W) + '…' : ln);
+  }
+  return out.length ? out : null;
+}
+
+/* Текст из разметки документа — чтобы у документа Word тоже была
+   миниатюра «первой страницы». Теги снимаем без выполнения чего-либо. */
+export function histTextFromHtml(html) {
+  return String(html == null ? '' : html)
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"');
+}
+
+/* Когда это было — коротко и по-человечески. */
+export function histWhen(at) {
+  const t = Number(at) || 0;
+  if (!t) return '';
+  const d = new Date(t), now = new Date();
+  const diff = (now.getTime() - t) / 1000;
+  if (diff >= 0 && diff < 60) return 'только что';
+  if (diff >= 0 && diff < 3600) return Math.round(diff / 60) + ' мин назад';
+  const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (t >= day0) return 'сегодня ' + hm;
+  if (t >= day0 - 86400000) return 'вчера ' + hm;
+  return String(d.getDate()).padStart(2, '0') + '.' + String(d.getMonth() + 1).padStart(2, '0') + ' ' + hm;
+}

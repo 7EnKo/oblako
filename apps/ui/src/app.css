@@ -1504,3 +1504,47 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .jr-hint b{color:var(--text-2);font-weight:600}
 .jr-down{color:var(--warn)}
 .jr-up{color:var(--ok)}
+
+/* ---------- История просмотра: лента недавних файлов ----------
+   Как список недавних приложений в телефоне: карточки листаются влево-вправо,
+   у каждой — миниатюра (у картинки сама картинка, у документа и текста —
+   начало первой страницы). Окно показа при открытии ленты уменьшается
+   и встаёт в неё своей карточкой — переход вида pv-morph. */
+.hist{display:flex;flex-direction:column;gap:10px;min-height:0;height:100%}
+.hist-head{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+.hist-title{font-size:13px;color:var(--text)}
+.hist-n{font-size:11.5px;color:var(--muted)}
+.hist-nav{display:flex;gap:4px;margin-left:auto}
+.hist-nav .chip{padding:2px 10px;font-size:15px;line-height:1.2}
+.hist-strip{display:flex;gap:12px;align-items:flex-start;overflow-x:auto;overflow-y:hidden;
+  scroll-snap-type:x mandatory;padding:2px 2px 10px;min-height:0;outline:none}
+.hist-strip:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
+.hist-card{position:relative;flex:0 0 auto;width:170px;scroll-snap-align:start;display:flex;
+  flex-direction:column;gap:6px;background:var(--panel-2);border:1px solid var(--line);
+  padding:8px;cursor:pointer;color:var(--text);text-align:left;user-select:none}
+.hist-card:hover{border-color:var(--line-2)}
+.hist-card.cur{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.hist-card:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
+.hist-pic{position:relative;display:block;width:100%;height:106px;overflow:hidden;
+  background:var(--panel);border:1px solid var(--line)}
+.hist-pic img{display:block;width:100%;height:100%;object-fit:cover}
+.hist-snip{display:block;padding:6px 7px;font:9px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  color:var(--text-2);white-space:pre;overflow:hidden;height:100%}
+.hist-snip i{display:block;font-style:normal;overflow:hidden;text-overflow:ellipsis}
+.hist-ext{position:absolute;inset:0;display:grid;place-items:center;font-size:12px;
+  letter-spacing:.08em;color:var(--muted)}
+.hist-name{font-size:12px;line-height:1.3;overflow:hidden;text-overflow:ellipsis;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
+.hist-at{font-size:10.5px;color:var(--muted)}
+.hist-x{position:absolute;top:4px;right:4px;width:20px;height:20px;display:grid;place-items:center;
+  background:rgba(0,0,0,.6);border:1px solid var(--line);color:#fff;font-size:13px;line-height:1;
+  opacity:0;transition:opacity .15s}
+.hist-card:hover .hist-x,.hist-card:focus-within .hist-x{opacity:1}
+.hist-empty{font-size:13px;color:var(--text-2);line-height:1.6;max-width:460px}
+.hist-hint{font-size:11px;color:var(--muted);flex:0 0 auto}
+.hist-over{position:absolute;inset:0;z-index:6;background:var(--panel);display:flex;flex-direction:column;
+  padding:12px 16px;min-height:0}
+.pv-body.hist-body{padding:12px 16px}
+/* Сам переход: карточка недавнего файла разворачивается в окно и обратно. */
+::view-transition-group(pv-morph){animation-duration:.34s;animation-timing-function:cubic-bezier(.2,.7,.2,1)}
+::view-transition-old(pv-morph),::view-transition-new(pv-morph){height:100%;object-fit:cover}

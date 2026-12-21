@@ -12,7 +12,7 @@
   import * as api from '../lib/api.js';
   import { humanSize } from '../lib/format.js';
   import { chatNav, msgNav, wipeSnapshots } from '../lib/store.js';
-  import { viewer, demoFrom, openDir, openSearch, hideViewer, showViewer, closeViewer } from '../lib/nav.js';
+  import { viewer, demoFrom, openDir, openSearch, openItem, hideViewer, showViewer, closeViewer } from '../lib/nav.js';
   import * as accounts from '../lib/accounts.js';
   import '../app.css';
   /**
@@ -52,6 +52,8 @@
      файла, чтобы на остальных разделах он не загружался. */
   let FvComp = $state(null);
   let fvSeen = $state(false);
+  /* Панель истории просмотра — для случая, когда ни один файл ещё не открыт. */
+  let HComp = $state(null);
   let query = $state('');
 
 
@@ -61,6 +63,9 @@
     import('../views/FileView.svelte')
       .then((m) => { FvComp = m.default; })
       .catch(() => { FvComp = null; });
+    import('../views/HistoryPanel.svelte')
+      .then((m) => { HComp = m.default; })
+      .catch(() => { HComp = null; });
   }
 
   function loadAi() {
@@ -638,17 +643,28 @@
         </div>
       {/if}
 
-      {#if $viewer && fileCtx && FvComp}
-        <!-- Окно показа собирается заново на каждый файл: оно всё своё — и имя,
-             и вид файла, и уже загруженное содержимое — читает один раз при
-             открытии. Если оставить прежнее окно, следующий файл в нём уже не
-             откроется. Свёрнутое окно не пересобираем: файл тот же. -->
-        {#key $viewer.item}
-          <FvComp item={$viewer.item} hidden={$viewer.hidden}
+      {#if $viewer && fileCtx}
+        {#if $viewer.history}
+          <!-- История просмотра без открытого файла: панель с недавними. -->
+          {#if HComp}
+            <HComp hidden={$viewer.hidden}
+                   on:hide={hideViewer}
+                   on:show={showViewer}
+                   on:close={closeViewer} />
+          {/if}
+        {:else if FvComp}
+          <!-- Окно показа собирается заново на каждый файл: оно всё своё — и имя,
+               и вид файла, и уже загруженное содержимое — читает один раз при
+               открытии. Если оставить прежнее окно, следующий файл в нём уже не
+               откроется. Свёрнутое окно не пересобираем: файл тот же. -->
+          {#key $viewer.item}
+            <FvComp item={$viewer.item} hidden={$viewer.hidden}
                     on:hide={hideViewer}
                     on:show={showViewer}
-                    on:close={closeViewer} />
-        {/key}
+                    on:close={closeViewer}
+                    on:open={(e) => openItem(e.detail.item, e.detail.dir)} />
+          {/key}
+        {/if}
       {/if}
     </div>
   </div>

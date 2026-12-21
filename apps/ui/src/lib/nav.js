@@ -32,11 +32,18 @@ export function openItem(item, dir) {
 }
 
 export function hideViewer() {
-  viewer.update((v) => (v ? { item: v.item, dir: v.dir, hidden: true } : v));
+  viewer.update((v) => (v ? Object.assign({}, v, { hidden: true }) : v));
 }
 
 export function showViewer() {
-  viewer.update((v) => (v ? { item: v.item, dir: v.dir, hidden: false } : v));
+  viewer.update((v) => (v ? Object.assign({}, v, { hidden: false }) : v));
+}
+
+/* История просмотра без открытого файла: панель показывает недавние файлы.
+   Пометку «история» держим рядом с файлом — тогда сворачивание и возврат
+   панели работают для обоих случаев одинаково. */
+export function openHistory(dir) {
+  viewer.set({ item: null, dir: dir || '/', hidden: false, history: true });
 }
 
 export function closeViewer() {
