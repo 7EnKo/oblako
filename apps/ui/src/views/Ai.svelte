@@ -36,6 +36,9 @@
      с показом в облаке: одна и та же разметка, одно и то же решение. */
   import Busy from '../lib/Busy.svelte';
   import ArcChip from '../lib/ArcChip.svelte';
+  /* Запуск кода файла прямо в панели беседы — тем же устройством, что и в облаке. */
+  import JsRun from '../lib/JsRun.svelte';
+  import { isJsName } from '../lib/jsrun.js';
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
     previewMode, readArchive, entryMode, renderEntryHtml, centerBody,
@@ -5358,6 +5361,12 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let pvStack = [];     // раскрытые упаковки: верхняя — открытая сейчас
   let pvDepth = $state(0);   // сколько упаковок раскрыто — для кнопки «назад»
   let pvPath = $state('');   // что открыто сейчас: имя файла и путь по упаковкам
+  /* Код файла или записи можно выполнить не выходя из панели — с правкой и выводом. */
+  let pvRun = $state(false);
+  const pvRunName = $derived(pvEntry && pvText ? pvEntry : docNameFor(pvCur() || {}));
+  /* Имя в беседе может прийти без расширения — вид берём у службы, как и везде
+     в этой панели: иначе кнопка не появилась бы у настоящего сценария. */
+  const pvCanRun = $derived(!!pvText && isJsName(pvRunName));
 
   /* Ссылки внутри документа не должны уводить со страницы: адрес в этом
      окне — часть самого приложения, и переход по сноске или оглавлению
@@ -5581,6 +5590,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const cur = list[i] || {};
     const show = previewKind(cur, kind);
     pvText = ''; pvNote = ''; pvEntries = []; pvUnpack = 0; pvTab = ''; pvMore = null; pvSize = 0; pvPart = false;
+    pvRun = false;
     pvArc = null;
     pvStack = []; pvDepth = 0; pvPath = '';
     pvPage = 0;
@@ -6191,6 +6201,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const f = pv.cur || pv.items[pv.index];
     if (!f) return;
     pvText = ''; pvHtml = ''; pvMode = ''; pvFull = false; pvSnap = false; pvMhtml = false;
+    pvRun = false;
     releaseDocImages(docUrls); docImgs = []; pvDocEl = null;
     dropWord();
     pvBytes = null; pvPageEl = null;
@@ -6556,6 +6567,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const token = pv;
     pvTab = name;
     pvEntry = name;
+    pvRun = false;
     /* Запись показываем тем же общим правилом, что и в облаке: вид записи
        решают её собственные байты, а не имя. Мелкие записи прочитаны при
        разборе архива, остальные дочитываем из самого архива — но только
@@ -8356,6 +8368,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                  local={pvArcLocal} busy={pvArcBusy} got={pvArcGot} pct={pvArcPct}
                  on={grabArchive} />
         <span class="pv-tools">
+          {#if pvCanRun}
+            <button class="chip small" title="Выполнить код этого файла прямо в панели: перед запуском его можно править, а вывод появится рядом"
+                    onclick={() => (pvRun = !pvRun)}>{pvRun ? 'Показать код' : 'Выполнить код'}</button>
+          {/if}
           {#if pvHtml && pvMode === 'md'}
             <button class="chip small" title="Показать документ с разметкой или его исходный текст"
                     onclick={() => (pvFull = !pvFull)}>{pvFull ? 'С разметкой' : 'Исходник'}</button>
@@ -8396,6 +8412,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         {#if pv.kind === 'file'}
           {#if pv.busy}
             <div class="pv-note"><span class="pv-spin"></span>{pvNote || 'Открываем…'}</div>
+          {:else if pvRun && pvCanRun}
+            <JsRun code={pvText} name={pvRunName} />
           {:else if pvEntries.length}
             {#if pvDepth}
               <div class="zip-up">
