@@ -33,16 +33,21 @@ export function histLoad() {
   } catch (e) { return []; }
 }
 
-/* Пишем историю. Если место кончилось — пробуем ещё раз без миниатюр:
-   сами записи важнее картинок. */
+/* Пишем историю. Если место кончилось — убираем снимки у самых старых
+   записей по одной, пока не поместится: свежие карточки остаются с картинками,
+   а сами записи важнее снимков. */
 export function histSave(list) {
   const cut = (list || []).slice(0, HIST_MAX);
-  try {
-    localStorage.setItem(histKeyName(), JSON.stringify(cut));
-  } catch (e) {
-    try {
-      localStorage.setItem(histKeyName(), JSON.stringify(cut.map((x) => Object.assign({}, x, { thumb: '' }))));
-    } catch (e2) { /* места нет совсем — история просто не сохранится */ }
+  const key = histKeyName();
+  const bare = (i) => Object.assign({}, cut[i], { thumb: '', src: '' });
+  const put = (n) => {
+    const a = cut.slice();
+    for (let i = n; i < a.length; i++) a[i] = bare(i);
+    localStorage.setItem(key, JSON.stringify(a));
+  };
+  try { put(cut.length); return; } catch (e) { /* не влезло — ниже попробуем полегче */ }
+  for (let keep = cut.length - 1; keep >= 0; keep--) {
+    try { put(keep); return; } catch (e2) { /* всё ещё не влезает */ }
   }
 }
 
@@ -135,19 +140,30 @@ export function histWord(mode) {
 
 /* Миниатюра картинки: уменьшенный снимок самого изображения. Если
    снимок сделать нельзя (картинка ещё не готова или закрыта чужим
-   правилом), возвращаем пустую строку — покажем значок вида. */
+   правилом), возвращаем пустую строку — покажем значок вида.
+
+   Снимок держим крупным (до 760 точек по длинной стороне) и в сжатом
+   виде: на экране карточка шириной около 540 точек, и прежние 320 точек
+   при таком увеличении выглядели мутно. Меньше исходной картинку не
+   растягиваем. WebP, если браузер его умеет, — он легче при том же
+   качестве; иначе обычный JPEG. */
 export function histImageThumb(img, max) {
   try {
     const w = img.naturalWidth, h = img.naturalHeight;
     if (!w || !h) return '';
-    const lim = max || 320;
+    const lim = max || 760;
     const k = Math.min(1, lim / Math.max(w, h));
     const c = document.createElement('canvas');
     c.width = Math.max(1, Math.round(w * k));
     c.height = Math.max(1, Math.round(h * k));
     const g = c.getContext('2d');
+    if (!g) return '';
+    /* Уменьшаем аккуратно: без резких ступенек на краях. */
+    try { g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high'; } catch (e) { /* необязательно */ }
     g.drawImage(img, 0, 0, c.width, c.height);
-    return c.toDataURL('image/jpeg', 0.72);
+    const webp = c.toDataURL('image/webp', 0.86);
+    if (webp.indexOf('data:image/webp') === 0) return webp;
+    return c.toDataURL('image/jpeg', 0.86);
   } catch (e) { return ''; }
 }
 

@@ -13,6 +13,10 @@ import { histWord, histSnip, histTextFromHtml } from './history.js';
 
 const W = 320;
 const H = 180;
+/* Рисуем в двойном размере: на странице снимок занимает около 540 точек в
+   ширину, и снимок в 320 точек приходилось растягивать — буквы и строки
+   расплывались. Разметка остаётся прежней, увеличивается только полотно. */
+const SCALE = 2;
 
 /* Палитра — та же, что у панели на странице (см. app.css). */
 const BG = '#0a0d12';
@@ -163,10 +167,11 @@ export function fileSnap(o) {
   const opt = o || {};
   try {
     const c = document.createElement('canvas');
-    c.width = W;
-    c.height = H;
+    c.width = W * SCALE;
+    c.height = H * SCALE;
     const g = c.getContext('2d');
     if (!g) return '';
+    g.scale(SCALE, SCALE);
     /* Поле страницы вокруг панели. */
     g.fillStyle = BG;
     g.fillRect(0, 0, W, H);
@@ -220,6 +225,10 @@ export function fileSnap(o) {
     else if (mode === 'audio') drawAudio(g, top, bottom);
     else if (lines && lines.length) drawText(g, lines, top, bottom);
     else drawPaper(g, top, bottom);
-    return c.toDataURL('image/jpeg', 0.78);
+    /* Снимок — почти одни ровные поля и мелкие буквы: WebP передаёт их
+       чётко и весит меньше; где его нет — обычный JPEG. */
+    const webp = c.toDataURL('image/webp', 0.9);
+    if (webp.indexOf('data:image/webp') === 0) return webp;
+    return c.toDataURL('image/jpeg', 0.86);
   } catch (e) { return ''; }
 }
