@@ -47,6 +47,8 @@
   import { pvUseScope } from '../lib/pvscope.js';
   /* Припомненное содержимое: та же память, что и у панели облака. */
   import { pvGet, pvPut } from '../lib/pvstore.js';
+  /* Запоминание упаковок — из общей кладки, что и у панели облака. */
+  import { withRememberArc, rememberedArc } from '../lib/pvremember.js';
   import { fileSnap } from '../lib/snap.js';
   /* Общая рамка боковой панели — одна на облако и беседу. */
   import PvPanel from '../lib/PvPanel.svelte';
@@ -6190,6 +6192,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     pvNote = 'Читаем запись по частям: ' + p + '%';
   }
 
+  /* Запомнить упаковку: её адрес и перечень записей. При возврате список
+     появится сразу, а службу спросим только за неоткрытую запись. */
+  function rememberArcMem(k, raw, entries, unpacked, part, size) {
+    if (!k || !raw || !entries || !entries.length) return;
+    pvPut(k, {
+      mode: 'archive', at: Date.now(), note: '', small: false,
+      text: '', html: '', entryText: '', link: raw, lines: [],
+      list: entries.map((e) => ({ name: e.name, size: e.size || 0, dir: !!e.dir })),
+      unpacked: unpacked || 0, part: !!part, arcSize: Number(size) || 0
+    });
+  }
+
   /* Перечень записей пришёл от помощника, а самого архива у нас нет: тогда и
      запись берём у него же — по одной, а не весь архив целиком. */
   function serverArcHandle(raw, fname, entries, size) {
@@ -6253,7 +6267,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       for (const p of parts) { all.set(p, at); at += p.byteLength; }
       const z = await readArchive(all);
       if (z && z.entries.length) {
-        pvArc = z; pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial;
+        pvArc = withRememberArc(z, histKey(pvCur(), pvName())); pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial;
+        rememberArcMem(histKey(pvCur(), pvName()), raw, pvEntries, pvUnpack, pvPart, 0);
         pvStack = []; pvDepth = 0; pvPath = ''; pvText = ''; pvHtml = ''; pvMode = '';
         pvDl = null;
         pvArcLocal = true; pvArcPct = 100; pvArcSpeed = ''; pvArcLeft = ''; pvNote = '';
@@ -6387,6 +6402,21 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       pv = Object.assign({}, pv, { busy: false });
       return;
     }
+    /* Уже смотрели эту упаковку в беседе? Перечень и прежде открытые записи
+       у нас есть — показываем список сразу, а службу спросим только за ту
+       запись, которую ещё не открывали. */
+    if (mem && mem.mode === 'archive' && mem.list && mem.list.length) {
+      pvEntries = mem.list.map((e) => ({ name: e.name, size: e.size || 0, dir: !!e.dir }));
+      pvUnpack = mem.unpacked || 0; pvPart = !!mem.part;
+      pvArc = rememberedArc(mem, memKey, () => {
+        const raw0 = mem.link || '';
+        if (!raw0) return null;
+        return withRememberArc(serverArcHandle(raw0, fname, pvEntries, Number(mem.arcSize) || 0), memKey);
+      });
+      pvNote = pvPart ? partialArchiveNote(fname) : '';
+      pv = Object.assign({}, pv, { busy: false });
+      return;
+    }
     /* Адрес, который уже лежит во вложении, ничего не стоит. Если его нет,
        смотрим, не отдала ли служба сам файл вместе со сведениями о нём:
        у ваших вложений это единственный путь — ссылок на них она не даёт. */
@@ -6505,8 +6535,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       }
       if (pv !== token) return;
       if (mine && mine.entries.length) {
-        pvEntries = mine.entries; pvUnpack = mine.unpacked; pvPart = mine.partial; pvArc = mine;
+        pvEntries = mine.entries; pvUnpack = mine.unpacked; pvPart = mine.partial;
+        pvArc = withRememberArc(mine, memKey);
         pvNote = mine.whole ? '' : partialArchiveNote(fname);
+        rememberArcMem(memKey, raw, pvEntries, pvUnpack, pvPart, 0);
       } else if (srv.length) {
         pvEntries = srv;
         pvUnpack = data.unpacked || 0;
@@ -6514,8 +6546,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         /* Записи пришли от помощника — и открывать их надо тоже через него:
            иначе нажатие на запись в беседе отвечало «не прочиталась», хотя
            в облаке та же запись открывается. */
-        pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries, data.size) : null;
+        pvArc = pvEntries.length ? withRememberArc(serverArcHandle(raw, fname, pvEntries, data.size), memKey) : null;
         pvNote = pvPart && browserPack(fname) ? partialListNote(fname) : (pvPart ? partialArchiveNote(fname) : '');
+        rememberArcMem(memKey, raw, pvEntries, pvUnpack, pvPart, data.size);
       } else {
         pvEntries = []; pvUnpack = 0; pvPart = false; pvArc = null;
         pvNote = 'Перечень этого архива собрать не удалось — его можно скачать или открыть в официальном клиенте.';
@@ -6723,7 +6756,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             if (looksArchive(got)) {
               const z = await readArchive(got);
               if (z && z.entries.length) {
-                pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial; pvArc = z;
+                pvEntries = z.entries; pvUnpack = z.unpacked; pvPart = z.partial;
+                pvArc = withRememberArc(z, histKey(pvCur(), pvName()));
                 pvNote = z.whole ? '' : partialArchiveNote(fname);
                 pvDl = null;
                 return;
@@ -6734,8 +6768,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         pvEntries = s.entries || [];
         pvUnpack = s.unpacked || 0;
         pvPart = false;
-        pvArc = pvEntries.length ? serverArcHandle(raw, fname, pvEntries, (s && s.total) || 0) : null;
+        pvArc = pvEntries.length ? withRememberArc(serverArcHandle(raw, fname, pvEntries, (s && s.total) || 0), histKey(pvCur(), pvName())) : null;
         pvNote = pvEntries.length ? '' : 'Архив пуст.';
+        rememberArcMem(histKey(pvCur(), pvName()), raw, pvEntries, pvUnpack, pvPart, (s && s.total) || 0);
         pvDl = null;
         return;
       }
