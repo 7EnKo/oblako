@@ -11,6 +11,10 @@
 
   let list = $state([]);
   let stripEl = $state(null);
+  /* Какие снимки не открылись: у такой карточки покажем значок вида. */
+  let bad = $state({});
+
+  function picBad(key) { bad = Object.assign({}, bad, { [key]: 1 }); }
 
   function refresh() { list = histLoad(); }
 
@@ -84,8 +88,8 @@
              onclick={() => pick(h)}
              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(h); } }}>
           <span class="hist-pic">
-            {#if h.thumb}
-              <img src={h.thumb} alt="" draggable="false" />
+            {#if (h.thumb || h.src) && !bad[h.key]}
+              <img src={h.thumb || h.src} alt="" draggable="false" onerror={() => picBad(h.key)} />
             {:else if h.snip && h.snip.length}
               <span class="hist-snip">{#each h.snip as ln}<i>{ln || ' '}</i>{/each}</span>
             {:else}

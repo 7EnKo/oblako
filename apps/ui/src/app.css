@@ -1525,11 +1525,13 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .hist-card:hover{border-color:var(--line-2)}
 .hist-card.cur{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .hist-card:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
-.hist-pic{position:relative;display:block;width:100%;height:106px;overflow:hidden;
+.hist-pic{position:relative;display:block;width:100%;height:112px;overflow:hidden;
   background:var(--panel);border:1px solid var(--line)}
-.hist-pic img{display:block;width:100%;height:100%;object-fit:cover}
-.hist-snip{display:block;padding:6px 7px;font:9px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-  color:var(--text-2);white-space:pre;overflow:hidden;height:100%}
+/* Снимок не режем по краям: карточка маленькая, важно узнать картинку целиком. */
+.hist-pic img{display:block;width:100%;height:100%;object-fit:contain;background:#0b0f15}
+/* Начало первой страницы должно читаться: строки крупнее и светлее. */
+.hist-snip{display:block;padding:7px 8px;color:var(--text);
+  font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre;overflow:hidden;height:100%}
 .hist-snip i{display:block;font-style:normal;overflow:hidden;text-overflow:ellipsis}
 .hist-ext{position:absolute;inset:0;display:grid;place-items:center;font-size:12px;
   letter-spacing:.08em;color:var(--muted)}

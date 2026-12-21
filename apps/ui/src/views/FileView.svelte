@@ -23,7 +23,7 @@
   import { isJsName } from '../lib/jsrun.js';
   /* История просмотра: недавние файлы с миниатюрами. */
   import PvHistory from '../lib/PvHistory.svelte';
-  import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml } from '../lib/history.js';
+  import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml, pvCacheGet, pvCacheSet } from '../lib/history.js';
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
@@ -164,9 +164,13 @@
     const t = text || entryText || (html ? histTextFromHtml(html) : '');
     const snip = thumb ? null : histSnip(t);
     remembered = k; rememberedThumb = !!thumb;
+    /* Припоминаем и содержимое: вернувшись к файлу из истории, покажем его
+       сразу, не спрашивая службу заново. Упаковки в память не кладём — у них
+       своё устройство разбора. */
+    if (mode !== 'archive') pvCacheSet(k, { mode, text, html, entryText, link, note, small, at: Date.now() });
     histAdd({
       key: k, name, ext: (extOfName(name) || '').toLowerCase(), at: Date.now(),
-      thumb, snip, item: histItemOf(item, name)
+      thumb, snip, src: pic && link ? link : '', item: histItemOf(item, name)
     });
   }
   /* Картинка доехала — теперь с неё можно сделать миниатюру. */
@@ -575,6 +579,19 @@
     note = 'Открываем файл…';
     canTry = false;
     runOn = false;
+    /* Уже смотрели этот файл в этой же поездке? Показываем припомненное
+       и не спрашиваем службу заново. */
+    const mem = mode === 'archive' ? null : pvCacheGet(histKey(item, name));
+    if (mem && mem.mode === mode) {
+      text = mem.text || '';
+      html = mem.html || '';
+      entryText = mem.entryText || '';
+      link = mem.link || '';
+      small = !!mem.small;
+      note = mem.note || '';
+      busy = false;
+      return;
+    }
     try {
       if (mode === 'pic' || mode === 'video' || mode === 'audio' || mode === 'pdf') {
         /* Картинку показываем сразу той же небольшой копией, что уже видна в

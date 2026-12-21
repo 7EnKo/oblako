@@ -57,7 +57,13 @@ export function histItemOf(item, name) {
     category: x.category,
     md5: x.md5,
     content_type: x.content_type,
-    file_type: x.file_type
+    file_type: x.file_type,
+    /* Файлы из беседы опознаются иначе: у них есть свой номер и адреса,
+       а номера в облаке может и не быть. */
+    filename: x.filename || x.server_filename || name || '',
+    doc_id: x.doc_id,
+    url: x.url || '',
+    preview: x.preview || ''
   };
 }
 
@@ -129,6 +135,33 @@ export function histTextFromHtml(html) {
     .replace(/&#39;/g, "'")
     .replace(/&quot;/g, '"');
 }
+
+/* ---------- припомненное содержимое ----------
+
+   Открытый файл помним ещё и содержимым: вернувшись к нему из истории,
+   показываем его сразу, не спрашивая у службы заново. Это память самой
+   страницы — она живёт до перезагрузки и занимает мало. */
+const MEM_MAX = 24;
+const MEM = new Map();
+
+export function pvCacheGet(key) {
+  const k = String(key || '');
+  if (!k) return null;
+  const v = MEM.get(k);
+  return v || null;
+}
+
+export function pvCacheSet(key, what) {
+  const k = String(key || '');
+  if (!k || !what) return;
+  try {
+    MEM.delete(k);
+    MEM.set(k, what);
+    while (MEM.size > MEM_MAX) MEM.delete(MEM.keys().next().value);
+  } catch (e) { /* память кончилась — просто не помним */ }
+}
+
+export function pvCacheDrop(key) { MEM.delete(String(key || '')); }
 
 /* Когда это было — коротко и по-человечески. */
 export function histWhen(at) {

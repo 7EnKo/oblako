@@ -38,6 +38,10 @@
   import ArcChip from '../lib/ArcChip.svelte';
   /* Запуск кода файла прямо в панели беседы — тем же устройством, что и в облаке. */
   import JsRun from '../lib/JsRun.svelte';
+  /* История просмотра: недавние файлы с миниатюрами — та же лента, что и в облаке. */
+  import PvHistory from '../lib/PvHistory.svelte';
+  import { openItem } from '../lib/nav.js';
+  import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml } from '../lib/history.js';
   import { isJsName } from '../lib/jsrun.js';
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
@@ -5577,6 +5581,84 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     return url;
   }
 
+  $effect(() => {
+    if (!pv || pv.busy) return;
+    if (!(pvText || pvHtml || pv.link || pvEntries.length)) return;
+    histRemember();
+  });
+
+  function extLow(nm) {
+    const s = String(nm || '');
+    const i = s.lastIndexOf('.');
+    return i >= 0 ? s.slice(i + 1).toLowerCase() : '';
+  }
+
+  /* ---------- история просмотра в беседе ----------
+
+     Лента недавних файлов есть и здесь: та же самая, что в облаке — у каждого
+     файла миниатюра, а щелчок по карточке открывает его. Своё содержимое файл
+     беседы узнаёт по имени, а файл облака — по номеру. */
+  let histOn = $state(false);
+  let histMorph = $state(false);
+  let histImg = $state(null);
+  let histDone = '';
+  let histDonePic = false;
+
+  function histRemember() {
+    const f = pvCur();
+    if (!f || !pv) return;
+    const nm = pvName();
+    const k = histKey(f, nm);
+    if (!k) return;
+    const pic = pv.kind === 'image' && !!histImg && histImg.complete && histImg.naturalWidth > 0;
+    const thumb = pic ? histImageThumb(histImg) : '';
+    if (histDone === k && (histDonePic || !pic)) return;
+    const t = pvText || (pvHtml ? histTextFromHtml(pvHtml) : '');
+    const snip = thumb ? null : histSnip(t);
+    histDone = k; histDonePic = !!thumb;
+    histAdd({
+      key: k, name: nm, ext: extLow(nm), at: Date.now(),
+      thumb, snip, src: pic && pv.link ? pv.link : '',
+      chatKind: pv.kind, item: histItemOf(f, nm)
+    });
+  }
+  function histPicLoaded() { histDone = ''; histDonePic = false; histRemember(); }
+
+  /* Открыть или закрыть историю: панель уменьшается и встаёт в ленту недавних,
+     при выборе файла — разворачивается обратно. Где переходы вида не
+     поддерживаются, просто переключаем. */
+  function histToggle() {
+    const open = !histOn;
+    const plain = () => { histOn = open; histMorph = open; };
+    if (typeof document === 'undefined' || !document.startViewTransition) { plain(); return; }
+    const el = pvPanelEl;
+    if (open && el) { try { el.style.viewTransitionName = 'pv-morph'; } catch (e) { /* необязательно */ } }
+    let tr = null;
+    try {
+      tr = document.startViewTransition(async () => {
+        plain();
+        await tick();
+        if (!open && el) { try { el.style.viewTransitionName = 'pv-morph'; } catch (e) { /* необязательно */ } }
+      });
+    } catch (e) { plain(); return; }
+    const done = () => { if (el) { try { el.style.viewTransitionName = ''; } catch (e) { /* необязательно */ } } };
+    if (tr) {
+      if (tr.ready && tr.ready.catch) tr.ready.catch(() => {});
+      if (tr.updateCallbackDone && tr.updateCallbackDone.catch) tr.updateCallbackDone.catch(() => {});
+      if (tr.finished && tr.finished.then) tr.finished.then(done, done); else done();
+    } else done();
+  }
+
+  /* Выбрали карточку: знакомый файл беседы показываем здесь же, а файл облака
+     открываем тем же путём, что и из списка файлов. */
+  function histPick(e) {
+    const h = (e && e.detail) || {};
+    if (!h.item) return;
+    if (h.chatKind) { histOn = false; histMorph = false; openPreview(h.chatKind, [h.item], 0, {}); return; }
+    if (h.item.fs_id) { histOn = false; histMorph = false; openItem(h.item, h.dir || ''); return; }
+    histToggle();
+  }
+
   function openPreview(kind, items, index, ctx) {
     pvWatchOn();
     const src = items || [];
@@ -8405,6 +8487,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <button class="chip small" title="Заполнение по ширине: снимок занимает всю ширину панели и прокручивается по высоте"
                     onclick={() => (pvFit = !pvFit)}>{pvFit ? 'Уместить' : 'По ширине'}</button>
           {/if}
+          <button class="chip small hist-open" class:on={histOn} title="Недавние файлы: то, что уже смотрели, с миниатюрами — можно вернуться к любому"
+                  onclick={histToggle}>История</button>
           <button class="icon-btn" title="Скачать" onclick={pvDownload}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </button>
@@ -8531,7 +8615,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         {:else if pv.kind === 'audio'}
           <audio class="pv-audio" src={pv.link} controls autoplay></audio>
         {:else}
-          <img class="pv-media" class:pv-fill={pvFillNow} src={pvPageSrc()} alt={pvName()} onerror={pvMediaError}
+          <img class="pv-media" class:pv-fill={pvFillNow} src={pvPageSrc()} alt={pvName()} bind:this={histImg} onload={histPicLoaded} onerror={pvMediaError}
                onclick={() => (pvNav = !pvNav)} title="Щелчок по снимку убирает и возвращает стрелки" />
         {/if}
       </div>
@@ -8548,6 +8632,12 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       {#if pv.items.length > 1}
         <button class="pv-nav left" class:off={!pvNav} onclick={() => pvStep(-1)} title="Предыдущий (←)">‹</button>
         <button class="pv-nav right" class:off={!pvNav} onclick={() => pvStep(1)} title="Следующий (→)">›</button>
+      {/if}
+      {#if histOn}
+        <div class="hist-over">
+          <PvHistory current={pv && pv.cur ? histKey(pvCur(), pvName()) : ''} morph={histMorph}
+                     on:pick={histPick} on:close={histToggle} />
+        </div>
       {/if}
     </aside>
     {/key}
