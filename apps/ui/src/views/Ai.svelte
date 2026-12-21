@@ -48,6 +48,8 @@
   /* Припомненное содержимое: та же память, что и у панели облака. */
   import { pvGet, pvPut } from '../lib/pvstore.js';
   import { fileSnap } from '../lib/snap.js';
+  /* Общая рамка боковой панели — одна на облако и беседу. */
+  import PvPanel from '../lib/PvPanel.svelte';
   pvUseScope('chat');
   import { isJsName } from '../lib/jsrun.js';
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
@@ -8536,13 +8538,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
 
   {#if pv}
     {#key pv.cur || pv.items[pv.index]}
-    <aside class="pv" class:open={pvOpen} style={pvWidthStyleNow} bind:this={pvPanelEl} aria-label="Просмотр вложения">
-      <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
-           title="Потяните, чтобы изменить ширину. Двойной щелчок — вернуть прежнюю"
-           onpointerdown={pvGripDown} onpointermove={pvGripMove} onpointerup={pvGripUp}
-           onpointercancel={pvGripUp} ondblclick={pvGripReset}></div>
-      <div class="pv-bar">
-        <span class="pv-name" title={pvName()}>{pvName()}</span>
+    <PvPanel open={pvOpen} label="Просмотр вложения" name={pvName()} title={pvName()}>
+  {#snippet head()}
         {#if pvMode === 'docx'}
           {#if pvPageCount}<span class="pv-pages">{pvPageCount} {pvPageCount === 1 ? 'страница' : 'стр.'}</span>{/if}
         {:else if pvCur() && pvCur().pages}<span class="pv-pages">{pvCur().pages} {pvCur().pages === 1 ? 'страница' : 'стр.'}</span>{/if}
@@ -8552,7 +8549,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         <ArcChip name={pvName()} hasArchive={!!pvArc} hasEntries={pvEntries.length > 0}
                  local={pvArcLocal} busy={pvArcBusy} got={pvArcGot} pct={pvArcPct}
                  on={grabArchive} />
-        <span class="pv-tools">
+        
+  {/snippet}
+  {#snippet tools()}
           {#if pvCanRun}
             <button class="chip small" title="Выполнить код этого файла прямо в панели: перед запуском его можно править, а вывод появится рядом"
                     onclick={() => (pvRun = !pvRun)}>{pvRun ? 'Показать код' : 'Выполнить код'}</button>
@@ -8592,8 +8591,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           <button class="icon-btn" title="Закрыть" onclick={closePreview}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
           </button>
-        </span>
-      </div>
+  {/snippet}
       <div class="pv-body" class:jr-fill={pvRun && pvCanRun} class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length }) && !pvFillNow} class:fill={pvFillNow} bind:this={pvBody}
            onscroll={pvScroll} onwheel={pvTouched} ontouchstart={pvTouched} onpointerdown={pvTouched}>
         {#if pv.kind === 'file'}
@@ -8733,28 +8731,24 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                      on:pick={histPick} on:close={histToggle} />
         </div>
       {/if}
-    </aside>
+    </PvPanel>
     {/key}
   {/if}
 
   {#if histSide}
-    <aside class="pv open" style={pvWidthStyleNow} bind:this={histPanelEl} aria-label="История просмотра">
-      <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
-           title="Потяните, чтобы изменить ширину. Двойной щелчок — вернуть прежнюю"
-           onpointerdown={sideGripDown} onpointermove={sideGripMove} onpointerup={pvGripUp}
-           onpointercancel={pvGripUp} ondblclick={pvGripReset}></div>
-      <div class="pv-bar">
-        <span class="pv-name">История просмотра</span>
-        <span class="pv-tools">
+    <PvPanel open={true} label="История просмотра" name={'История просмотра'} title={'История просмотра'}>
+  {#snippet head()}
+        
+  {/snippet}
+  {#snippet tools()}
           <button class="icon-btn" title="Закрыть" onclick={closeHistSide} aria-label="Закрыть историю">
             <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
           </button>
-        </span>
-      </div>
+  {/snippet}
       <div class="pv-body hist-body">
         <PvHistory compact head={false} on:pick={histPickSide} on:close={closeHistSide} />
       </div>
-    </aside>
+    </PvPanel>
   {/if}
 
   {#if svOpen}

@@ -31,6 +31,8 @@
   import { pvUseScope } from '../lib/pvscope.js';
   /* Запоминание упаковок — из общей кладки, что и у панели беседы. */
   import { withRememberArc, rememberedArc } from '../lib/pvremember.js';
+  /* Общая рамка боковой панели — одна на облако и беседу. */
+  import PvPanel from '../lib/PvPanel.svelte';
   import { fileSnap } from '../lib/snap.js';
   pvUseScope('cloud');
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
@@ -965,20 +967,17 @@
   </button>
 {/if}
 
-<aside class="pv" class:open={!hidden} style={pvWidthStyleNow} bind:this={pvPanelEl} aria-label="Просмотр файла">
-  <div class="pv-grip" class:on={!!pvGrip} role="separator" aria-orientation="vertical"
-       title="Потяните, чтобы изменить ширину. Двойной щелчок — обычная ширина"
-       onpointerdown={pvGripDown} onpointermove={pvGripMove} onpointerup={pvGripUp}
-       onpointercancel={pvGripUp} ondblclick={pvGripReset}></div>
-  <div class="pv-bar">
-    <span class="pv-name" title={name}>{name}</span>
+<PvPanel open={!hidden} label="Просмотр файла" {name} title={name}>
+  {#snippet head()}
     {#if mode === 'code' && lang}<span class="pv-pages" title="Язык файла">{lang}</span>{/if}
     {#if size}<span class="pv-pages">{humanSize(size)}</span>{/if}
     <ArcChip name={name} hasArchive={mode === 'archive'} hasEntries={entries.length > 0}
              local={arcLocal} busy={arcBusy} got={arcGot} pct={arcPct}
              on={stopPropagation(grabArchive)} />
     {#if pageOn && pagesN > 1}<span class="pv-count">{page + 1} / {pagesN}</span>{/if}
-    <span class="pv-tools">
+    
+  {/snippet}
+  {#snippet tools()}
       <button class="chip small hist-open" class:on={histOn} title="Недавние файлы: то, что уже смотрели, с миниатюрами — можно вернуться к любому"
               onclick={morphToggle}>История</button>
       {#if canRun}
@@ -1043,8 +1042,7 @@
       <button class="icon-btn" title="Свернуть просмотр" onclick={() => dispatch('hide')}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
       </button>
-    </span>
-  </div>
+  {/snippet}
 
   {#if convNote}
     <div class="conv-note">
@@ -1158,4 +1156,4 @@
                  on:pick={histPick} on:close={morphToggle} />
     </div>
   {/if}
-</aside>
+</PvPanel>
