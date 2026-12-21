@@ -42,6 +42,11 @@
   import PvHistory from '../lib/PvHistory.svelte';
   import { openItem } from '../lib/nav.js';
   import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml, histListLines, histWord } from '../lib/history.js';
+  /* Своя область: у беседы свой список недавних и своё припомненное
+     содержимое — история облака от неё не зависит, и наоборот. */
+  import { pvUseScope } from '../lib/pvscope.js';
+  import { fileSnap } from '../lib/snap.js';
+  pvUseScope('chat');
   import { isJsName } from '../lib/jsrun.js';
   /* Виды файлов и решение о показе — общие с облаком: одни и те же правила. */
   import { isHtmlName as isPageName, isPackageName, looksLikePackage, looksArchive,
@@ -5623,16 +5628,22 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       const th = f.thumbs.url1 || f.thumbs.url2 || '';
       if (th) thumb = api.toLocalMedia(th);
     }
-    /* Упаковка: перечень её записей — чтобы в записи было видно, что внутри. */
+    /* Упаковка: перечень её записей — он нужен и для снимка записи. */
     const list = pvEntries.length ? histListLines(pvEntries, sizeText, 60) : null;
     const hasList = !!(list && list.length);
-    if (histDone === k && (histDonePic || !pic) && (histDoneList || !hasList)) return;
     const t = pvText || (pvHtml ? histTextFromHtml(pvHtml) : '');
-    const snip = thumb || hasList ? null : histSnip(t);
-    histDone = k; histDonePic = !!thumb; histDoneList = hasList;
+    const lines = histSnip(t);
+    /* Снимок файла: одна картинка на любой файл — у картинок сама картинка,
+       у остальных как выглядит их показ. Показ записи от этого проще: в
+       ленте недавних всегда картинка либо слово вида. */
+    const kind = pv.kind === 'image' ? 'pic' : pv.kind;
+    const snap = thumb ? '' : fileSnap({ mode: kind, name: nm, ext: extLow(nm), text: t, lines, list, html: pvHtml });
+    const picShot = !!(thumb || snap);
+    if (histDone === k && (histDonePic || !picShot) && (histDoneList || !hasList)) return;
+    histDone = k; histDonePic = picShot; histDoneList = hasList;
     histAdd({
       key: k, name: nm, ext: extLow(nm), at: Date.now(),
-      thumb, snip, list, word: histWord(pv.kind),
+      thumb: thumb || snap, list, word: histWord(pv.kind),
       src: !thumb && pic && pv.link ? pv.link : '',
       chatKind: pv.kind, item: histItemOf(f, nm)
     });

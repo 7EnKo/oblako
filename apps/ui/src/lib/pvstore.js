@@ -22,6 +22,8 @@
    открытие файла от этого не ломается.
    ============================================================ */
 
+import { pvKeyIn, pvHasScope } from './pvscope.js';
+
 const DB_NAME = 'oblako-pv';
 const DB_STORE = 'pv';
 const MEM_MAX = 24;        /* сколько записей держим в памяти страницы */
@@ -118,13 +120,13 @@ async function unpackStr(u8) {
 
 /* Быстрая проверка памяти страницы — без ожидания хранилища. */
 export function pvMemoGet(key) {
-  const k = String(key || '');
+  const k = pvKeyIn(key);
   return k ? (MEM.get(k) || null) : null;
 }
 
 /* Достать припомненное: сначала память страницы, потом постоянное хранилище. */
 export async function pvGet(key) {
-  const k = String(key || '');
+  const k = pvKeyIn(key);
   if (!k) return null;
   const inMem = MEM.get(k);
   if (inMem) return inMem;
@@ -199,7 +201,7 @@ function addBytes(all, nm, bytes) {
 }
 
 export async function pvPut(key, rec) {
-  const k = String(key || '');
+  const k = pvKeyIn(key);
   if (!k || !rec || !rec.mode) return;
   let r = fit(Object.assign({ key: k, at: Date.now() }, rec));
   if (!r.bytes) {
@@ -239,7 +241,7 @@ export async function pvPut(key, rec) {
 /* Запомнить открытую запись упаковки: в следующий раз она откроется сразу,
    без новой загрузки. Крупные и сверхпереполняющие — не помним. */
 export async function pvArcAdd(key, nm, bytes) {
-  const k = String(key || '');
+  const k = pvKeyIn(key);
   const n = String(nm || '');
   if (!k || !n || !bytes || !bytes.length) return;
   if (bytes.length > ARC_ONE) return;
@@ -256,14 +258,25 @@ export async function pvArcAdd(key, nm, bytes) {
 }
 
 export function pvDrop(key) {
-  const k = String(key || '');
+  const k = pvKeyIn(key);
   MEM.delete(k);
   withStore('readwrite', (store) => { try { store.delete(k); } catch (e) { /* необязательно */ } });
 }
 
 export async function pvWipe() {
   MEM.clear();
-  await withStore('readwrite', (store) => { try { store.clear(); } catch (e) { /* необязательно */ } });
+  /* Убираем только своё: история беседы не должна стирать историю облака. */
+  await withStore('readwrite', (store) => {
+    try {
+      const scan = store.openCursor();
+      scan.onsuccess = () => {
+        const cur = scan.result;
+        if (!cur) return;
+        if (pvHasScope(cur.key)) { try { cur.delete(); } catch (e) { /* пропустим */ } }
+        cur.continue();
+      };
+    } catch (e) { /* пропустим */ }
+  });
 }
 
 /* Сколько сейчас в постоянном хранилище — для панели разработчика. */

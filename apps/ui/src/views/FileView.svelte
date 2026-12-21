@@ -26,6 +26,11 @@
   import { histKey, histAdd, histItemOf, histImageThumb, histSnip, histTextFromHtml, histListLines, histWord } from '../lib/history.js';
   /* Припомненное содержимое: память страницы и постоянное хранилище браузера. */
   import { pvGet, pvPut, pvArcAdd } from '../lib/pvstore.js';
+  /* Своя область: история и припомненное содержимое облака не смешиваются
+     с историей беседы — обе панели пользуются одной кладкой. */
+  import { pvUseScope } from '../lib/pvscope.js';
+  import { fileSnap } from '../lib/snap.js';
+  pvUseScope('cloud');
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
@@ -170,18 +175,22 @@
       const th = item.thumbs.url1 || item.thumbs.url2 || '';
       if (th) thumb = api.toLocalMedia(th);
     }
-    /* Упаковка: перечень её записей. Он идёт и в саму запись истории (чтобы
-       внутри было видно, что за файл), и в припомненное содержимое (чтобы
-       перечень появлялся сразу при следующем открытии). */
+    /* Упаковка: перечень её записей — он нужен и для снимка, и для
+       припомненного содержимого (чтобы перечень появлялся сразу). */
     const list = mode === 'archive' && entries.length
       ? histListLines(entries, humanSize, 60)
       : null;
     const hasList = !!(list && list.length);
-    if (remembered === k && (rememberedThumb || !pic) && (rememberedList || !hasList)) return;
     const t = text || entryText || (html ? histTextFromHtml(html) : '');
-    const snip = thumb || hasList ? null : histSnip(t);
-    const lines = snip || (thumb || hasList ? null : histSnip(t));
-    remembered = k; rememberedThumb = !!thumb; rememberedList = hasList;
+    const lines = histSnip(t);
+    /* Снимок файла: одна картинка на любой файл — у картинок сама картинка,
+       у остальных как выглядит их показ (первые строки, перечень записей
+       или страница-заготовка). Поэтому в записи всегда есть что показать,
+       и разбирать строки при показе не приходится. */
+    const snap = thumb ? '' : fileSnap({ mode, name, ext, text: t, lines, list });
+    const picShot = !!(thumb || snap);
+    if (remembered === k && (rememberedThumb || !picShot) && (rememberedList || !hasList)) return;
+    remembered = k; rememberedThumb = picShot; rememberedList = hasList;
     /* Содержимое помним по размеру: мелкое — целиком, крупное — первыми
        строками (их видно и в истории, а сам файл читается заново). Картинки,
        звук и видео содержимым не помним: их адреса коротко живут, а для
@@ -198,7 +207,7 @@
     }
     histAdd({
       key: k, name, ext: (extOfName(name) || '').toLowerCase(), at: Date.now(),
-      thumb, snip, list, word: histWord(mode),
+      thumb: thumb || snap, list, word: histWord(mode),
       src: !thumb && pic && link ? link : '', item: histItemOf(item, name)
     });
   }

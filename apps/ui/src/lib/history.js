@@ -10,8 +10,12 @@
    ============================================================ */
 
 import { pvDrop, pvWipe } from './pvstore.js';
+import { pvKeyIn } from './pvscope.js';
 
 export const HIST_KEY = 'tb.pv.history';
+/* Свой список у каждой панели: у облака — эта кладка, у беседы — со
+   словом «chat» впереди. */
+function histKeyName() { return pvKeyIn(HIST_KEY); }
 export const HIST_MAX = 20;
 /* Сколько записей упаковки берём в саму запись истории (для показа). */
 export const HIST_LIST = 12;
@@ -23,7 +27,7 @@ const SNIP_W = 44;
 /* Читаем историю. Всё, что не похоже на запись, молча отбрасываем. */
 export function histLoad() {
   try {
-    const a = JSON.parse(localStorage.getItem(HIST_KEY) || '[]');
+    const a = JSON.parse(localStorage.getItem(histKeyName()) || '[]');
     if (!Array.isArray(a)) return [];
     return a.filter((x) => x && x.key && x.name).slice(0, HIST_MAX);
   } catch (e) { return []; }
@@ -34,10 +38,10 @@ export function histLoad() {
 export function histSave(list) {
   const cut = (list || []).slice(0, HIST_MAX);
   try {
-    localStorage.setItem(HIST_KEY, JSON.stringify(cut));
+    localStorage.setItem(histKeyName(), JSON.stringify(cut));
   } catch (e) {
     try {
-      localStorage.setItem(HIST_KEY, JSON.stringify(cut.map((x) => Object.assign({}, x, { thumb: '' }))));
+      localStorage.setItem(histKeyName(), JSON.stringify(cut.map((x) => Object.assign({}, x, { thumb: '' }))));
     } catch (e2) { /* места нет совсем — история просто не сохранится */ }
   }
 }
@@ -91,7 +95,7 @@ export function histDrop(key) {
 }
 
 export function histClear() {
-  try { localStorage.removeItem(HIST_KEY); } catch (e) { /* нечего убирать */ }
+  try { localStorage.removeItem(histKeyName()); } catch (e) { /* нечего убирать */ }
   pvWipe();
 }
 
