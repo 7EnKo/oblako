@@ -5631,14 +5631,20 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const open = !histOn;
     const plain = () => { histOn = open; histMorph = open; };
     if (typeof document === 'undefined' || !document.startViewTransition) { plain(); return; }
-    const el = pvPanelEl;
+    /* Имя перехода вешаем на само содержимое окна, а не на всё окно:
+       лента недавних лежит внутри окна, и две одинаковые метки на одном
+       пути браузер не принимает. */
+    const el = pvBody;
     if (open && el) { try { el.style.viewTransitionName = 'pv-morph'; } catch (e) { /* необязательно */ } }
     let tr = null;
     try {
       tr = document.startViewTransition(async () => {
         plain();
         await tick();
-        if (!open && el) { try { el.style.viewTransitionName = 'pv-morph'; } catch (e) { /* необязательно */ } }
+        /* Обратный путь: имя перехода переходит с карточки на само окно.
+           При открытии, наоборот, снимаем его с окна — иначе та же метка
+           окажется и на окне, и на карточке, и браузер откажет переходу. */
+        if (el) { try { el.style.viewTransitionName = open ? '' : 'pv-morph'; } catch (e) { /* необязательно */ } }
       });
     } catch (e) { plain(); return; }
     const done = () => { if (el) { try { el.style.viewTransitionName = ''; } catch (e) { /* необязательно */ } } };

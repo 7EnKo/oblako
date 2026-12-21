@@ -190,8 +190,10 @@
       tr = document.startViewTransition(async () => {
         plain();
         await tick();
-        /* Обратный путь: имя перехода переходит с карточки на само окно. */
-        if (!open && el) { try { el.style.viewTransitionName = 'pv-morph'; } catch (e) { /* необязательно */ } }
+        /* Обратный путь: имя перехода переходит с карточки на само окно.
+           При открытии, наоборот, снимаем его с окна — иначе та же метка
+           окажется и на окне, и на карточке, и браузер откажет переходу. */
+        if (el) { try { el.style.viewTransitionName = open ? '' : 'pv-morph'; } catch (e) { /* необязательно */ } }
       });
     } catch (e) { plain(); return; }
     const done = () => { if (el) { try { el.style.viewTransitionName = ''; } catch (e) { /* необязательно */ } } };
