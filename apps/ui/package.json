@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@codemirror/lang-javascript": "^6.2.5",
+    "@lezer/highlight": "^1.2.5",
     "@tanstack/svelte-virtual": "^3.13.57",
     "codemirror": "^6.0.2",
     "docx-preview": "^0.4.1",

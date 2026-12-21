@@ -900,7 +900,7 @@
     </div>
   {/if}
 
-  <div class="pv-body" class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 }) && !pvFillNow} class:fill={pvFillNow} bind:this={bodyEl} onscroll={onScroll}>
+  <div class="pv-body" class:jr-fill={runOn && canRun} class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 }) && !pvFillNow} class:fill={pvFillNow} bind:this={bodyEl} onscroll={onScroll}>
     {#if busy}
       <div class="pv-note">Открываем файл…</div>
     {:else if runOn && canRun}

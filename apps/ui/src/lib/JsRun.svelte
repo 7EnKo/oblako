@@ -39,19 +39,51 @@
   let t0 = 0;
   let keyWord = '';
   let view = null;             /* сам редактор */
+  let stageEl = $state(null);  /* место, где рядом живут код и панель вывода */
+  let drawerOn = $state(false);/* панель вывода развёрнута */
+  let drawerH = $state(0);     /* своя высота панели вывода, 0 — общая */
 
   const LIMIT_MIN = Math.round(RUN_MS / 60000);
   const lineCount = $derived(src ? src.split('\n').length : 0);
 
-  /* Отступы в выводе показываем знаками: пробел — точка, табуляция — стрелка.
-     Без этого два разных отступа выглядят одинаково. */
-  function lead(t) {
-    const m = /^[ \t]+/.exec(t || '');
-    return m ? m[0].replace(/ /g, '·').replace(/\t/g, '→') : '';
+  /* Высоту панели вывода тянем за её верхний край. */
+  function gripDown(e) {
+    if (!stageEl) return;
+    const startY = e.clientY;
+    const startH = drawerH || Math.round(stageEl.clientHeight * 0.42);
+    const move = (ev) => {
+      const h = Math.min(stageEl.clientHeight - 90, Math.max(120, startH + (startY - ev.clientY)));
+      drawerH = Math.round(h);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    e.preventDefault();
   }
-  function otst(t) {
-    return String(t || '').replace(/^[ \t]+/, '');
-  }
+
+  /* Готовим вывод к показу: убираем пустые строки по краям и отдельно
+     отмечаем отступы — пробел точкой, табуляцию стрелкой. В самом выводе
+     (в копии и в скачанном файле) всё остаётся как напечатано. */
+  const shown = $derived.by(() => {
+    const a = lines.map((l) => {
+      const t = String(l.text == null ? '' : l.text).replace(/^\n+/, '').replace(/\n+$/, '');
+      const m = /^[ \t]+/.exec(t);
+      return {
+        id: l.id,
+        k: l.k,
+        ws: m ? m[0].replace(/ /g, '·').replace(/\t/g, '→') : '',
+        rest: m ? t.slice(m[0].length) : t,
+        blank: !t.trim()
+      };
+    });
+    let i = 0, j = a.length;
+    while (i < j && a[i].blank) i += 1;
+    while (j > i && a[j - 1].blank) j -= 1;
+    return i >= j ? a : a.slice(i, j);
+  });
 
   /* В панели открыли другой файл — показываем его код, а прежний вывод убираем. */
   $effect(() => {
@@ -96,6 +128,7 @@
     rid += 1;
     t0 = Date.now();
     running = true;
+    drawerOn = true;   /* как в среде разработки: запустил — панель вывода открылась */
     send();
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -239,6 +272,24 @@
     }
   }
 
+  /* Разбор кода — как в GitHub: ключевые слова красным, строки голубым,
+     числа и свойства синим, вызовы сиреневым, имена оранжевым, пояснения серым. */
+  function synStyle(lg, t) {
+    return lg.HighlightStyle.define([
+      { tag: t.comment, color: 'var(--syn-comment)', fontStyle: 'italic' },
+      { tag: [t.keyword, t.modifier, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.operatorKeyword], color: 'var(--syn-key)' },
+      { tag: [t.string, t.special(t.string), t.regexp, t.escape], color: 'var(--syn-str)' },
+      { tag: [t.number, t.bool, t.null, t.atom, t.self, t.constant(t.variableName)], color: 'var(--syn-num)' },
+      { tag: [t.function(t.variableName), t.function(t.propertyName), t.function(t.definition(t.variableName)), t.labelName], color: 'var(--syn-fn)' },
+      { tag: [t.propertyName, t.attributeName, t.tagName], color: 'var(--syn-prop)' },
+      { tag: [t.typeName, t.className, t.namespace, t.definition(t.typeName)], color: 'var(--syn-type)' },
+      { tag: [t.variableName, t.definition(t.variableName), t.special(t.variableName)], color: 'var(--syn-var)' },
+      { tag: [t.operator, t.punctuation, t.separator, t.bracket, t.paren, t.brace, t.squareBracket, t.angleBracket], color: 'var(--syn-op)' },
+      { tag: t.meta, color: 'var(--syn-comment)' },
+      { tag: t.invalid, color: 'var(--danger)' }
+    ]);
+  }
+
   /* Собираем редактор: нумерация строк слева, отметки пробелов и табуляций,
      подсветка разбора, история правок. Tab ставит отступ, а не уводит фокус.
      Редактор — готовый, CodeMirror, и приезжает только когда панель открыта:
@@ -250,36 +301,36 @@
     try {
       m = await Promise.all([
         import('@codemirror/view'), import('@codemirror/state'), import('@codemirror/commands'),
-        import('@codemirror/language'), import('@codemirror/lang-javascript')
+        import('@codemirror/language'), import('@codemirror/lang-javascript'), import('@lezer/highlight')
       ]);
     } catch (e) {
       plain = true;
       return null;
     }
-    const [vw, st, cm, lg, js] = m;
+    const [vw, st, cm, lg, js, hlt] = m;
     const ext = [
       vw.lineNumbers(), vw.highlightActiveLineGutter(), vw.highlightActiveLine(),
       cm.history(), vw.drawSelection(), vw.dropCursor(), vw.rectangularSelection(), vw.crosshairCursor(),
       vw.highlightWhitespace(), lg.bracketMatching(), lg.indentOnInput(),
-      lg.syntaxHighlighting(lg.defaultHighlightStyle, { fallback: true }),
+      lg.syntaxHighlighting(synStyle(lg, hlt.tags)),
       js.javascript(),
       lg.indentUnit.of('  '),
       st.EditorState.tabSize.of(2),
       vw.keymap.of([cm.indentWithTab, ...cm.defaultKeymap, ...cm.historyKeymap]),
       vw.EditorView.updateListener.of((u) => { if (u.docChanged) src = u.state.doc.toString(); }),
       vw.EditorView.theme({
-        '&': { height: '100%', fontSize: '12.5px', color: 'var(--text)' },
+        '&': { height: '100%', fontSize: '12.5px', color: 'var(--text)', backgroundColor: 'transparent' },
         '.cm-scroller': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace', lineHeight: '1.6', overflow: 'auto' },
         '.cm-content': { padding: '8px 0', tabSize: '2', fontVariantLigatures: 'none', caretColor: 'var(--accent)' },
         '.cm-line': { padding: '0 10px' },
-        '.cm-gutters': { backgroundColor: 'var(--panel-2)', color: 'var(--muted)', border: 'none', borderRight: '1px solid var(--line)' },
+        '.cm-gutters': { backgroundColor: 'var(--panel)', color: 'var(--muted)', border: 'none', borderRight: '1px solid var(--line)' },
         '.cm-lineNumbers .cm-gutterElement': { padding: '0 8px 0 6px', minWidth: '30px' },
         '.cm-activeLine': { backgroundColor: 'rgba(127,127,127,.08)' },
         '.cm-activeLineGutter': { backgroundColor: 'rgba(127,127,127,.12)' },
         '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--accent)' },
         '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: 'rgba(96,165,250,.28)' },
-        '.cm-highlightSpace': { backgroundImage: 'radial-gradient(circle at 50% 60%, rgba(148,163,184,.85) .7px, transparent 1px)' },
-        '.cm-highlightTab': { borderBottom: '1px dashed rgba(148,163,184,.85)' }
+        '.cm-highlightSpace': { backgroundImage: 'radial-gradient(circle at 50% 60%, rgba(148,163,184,.6) .7px, transparent 1px)' },
+        '.cm-highlightTab': { borderBottom: '1px dashed rgba(148,163,184,.6)' }
       })
     ];
     if (gone) return null;
@@ -314,18 +365,12 @@
 <div class="jr">
   <div class="jr-bar">
     <button class="chip small" onclick={start} disabled={running}
-            title="Выполнить код в отдельной песочнице — вывод появится ниже">
+            title="Выполнить код в отдельной песочнице — вывод откроется внизу">
       {running ? 'Идёт выполнение…' : 'Выполнить'}
     </button>
     <button class="chip small" onclick={stop} disabled={!running}
             title="Прервать выполнение">Остановить</button>
-    <button class="chip small" onclick={copyOut} disabled={!lines.length}
-            title="Скопировать весь вывод — удобно отправить его дальше">Скопировать вывод</button>
-    <button class="chip small" onclick={() => saveFile('вывод-' + (name || 'код').replace(/\.[^.]+$/, '') + '.txt', allOut())}
-            disabled={!lines.length}
-            title="Сохранить весь вывод файлом — удобно приложить к письму или отправить в беседу">Скачать вывод</button>
-    <button class="chip small" onclick={() => (lines = [])} disabled={!lines.length}
-            title="Убрать строки вывода">Очистить</button>
+    <span class="jr-file" title="Файл, который правим и запускаем">{name || 'без имени'} · строк: {lineCount}</span>
     {#if ms}<span class="jr-ms">{ms} мс</span>{/if}
     <span class="jr-badge" title="Код в песочнице может обращаться в интернет, но не видит наше облако, беседы и ключи">интернет: включён</span>
   </div>
@@ -337,37 +382,51 @@
     {#if bridge === 2}<span class="jr-down"> · передатчик недоступен: на сервере ещё прежняя сборка службы</span>{:else if bridge === 1}<span class="jr-up"> · передатчик готов</span>{/if}
   </div>
 
-  <div class="jr-pane">
-    <div class="jr-pane-head">
-      <span class="jr-pane-t">Код файла</span>
-      <span class="jr-pane-n">{name || 'без имени'} · строк: {lineCount}</span>
-      <span class="jr-pane-h">пробелы — точки, табуляция — штрих</span>
-    </div>
-    <div class="jr-box">
-      {#if plain}
-        <textarea class="jr-plain" bind:value={src} spellcheck="false"
-                  aria-label="Код файла {name}"></textarea>
-      {:else}
-        <div class="jr-edit" bind:this={editEl} aria-label="Код файла {name}"></div>
-      {/if}
-    </div>
-  </div>
+  <!-- Код занимает всю панель, а вывод лежит поверх него снизу — как окно
+       запуска в среде разработки: его можно свернуть, развернуть и растянуть. -->
+  <div class="jr-stage" bind:this={stageEl}>
+    {#if plain}
+      <textarea class="jr-plain" bind:value={src} spellcheck="false"
+                aria-label="Код файла {name}"></textarea>
+    {:else}
+      <div class="jr-edit" bind:this={editEl} aria-label="Код файла {name}"></div>
+    {/if}
 
-  <div class="jr-pane">
-    <div class="jr-pane-head">
-      <span class="jr-pane-t">Вывод</span>
-      <span class="jr-pane-n">строк: {lines.length}{ms ? ' · ' + ms + ' мс' : ''}</span>
-      <span class="jr-pane-h">отступы — точки и стрелки</span>
-    </div>
-    <div class="jr-box jr-box-out">
-      <div class="jr-out" bind:this={outEl} aria-live="polite">
-        {#if !lines.length}
-          <div class="jr-empty">Вывод появится здесь: строки консоли, запросы в сеть и ошибки.</div>
-        {/if}
-        {#each lines as l (l.id)}
-          <div class="jr-line jr-{l.k}"><span class="jr-ws">{lead(l.text)}</span>{otst(l.text)}</div>
-        {/each}
+    <div class="jr-drawer" class:collapsed={!drawerOn}
+         style={drawerOn && drawerH ? 'height:' + drawerH + 'px' : ''}>
+      {#if drawerOn}
+        <div class="jr-grip" onpointerdown={gripDown}
+             title="Потяните, чтобы изменить высоту панели"></div>
+      {/if}
+      <div class="jr-dhead" onclick={() => (drawerOn = !drawerOn)}
+           title={drawerOn ? 'Свернуть вывод' : 'Развернуть вывод'}>
+        <span class="jr-chev">{drawerOn ? '▾' : '▸'}</span>
+        <span class="jr-dt">Вывод</span>
+        <span class="jr-dn">{lines.length ? 'строк: ' + lines.length : 'пусто'}</span>
+        <span class="jr-db">
+          <button class="jr-mini" disabled={!lines.length}
+                  onclick={(e) => { e.stopPropagation(); copyOut(); }}
+                  title="Скопировать весь вывод">Копировать</button>
+          <button class="jr-mini" disabled={!lines.length}
+                  onclick={(e) => { e.stopPropagation(); saveFile('вывод-' + (name || 'код').replace(/\.[^.]+$/, '') + '.txt', allOut()); }}
+                  title="Сохранить вывод файлом">Скачать</button>
+          <button class="jr-mini" disabled={!lines.length}
+                  onclick={(e) => { e.stopPropagation(); lines = []; }}
+                  title="Убрать строки вывода">Очистить</button>
+        </span>
       </div>
+      {#if drawerOn}
+        <div class="jr-dbody">
+          <div class="jr-out" bind:this={outEl} aria-live="polite">
+            {#if !shown.length}
+              <div class="jr-empty">Вывод появится здесь: строки консоли, запросы в сеть и ошибки.</div>
+            {/if}
+            {#each shown as l (l.id)}
+              <div class="jr-line jr-{l.k}"><span class="jr-ws">{l.ws}</span>{l.rest}</div>
+            {/each}
+          </div>
+        </div>
+      {/if}
     </div>
   </div>
 

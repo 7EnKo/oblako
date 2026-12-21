@@ -25,6 +25,16 @@
   --r-lg:16px;
   --shadow:0 10px 30px rgba(0,0,0,.35);
   --sidebar:248px;
+  /* Разбор кода в редакторе — палитра как в GitHub (тёмная). */
+  --syn-key:#ff7b72;
+  --syn-str:#a5d6ff;
+  --syn-num:#79c0ff;
+  --syn-comment:#8b949e;
+  --syn-fn:#d2a8ff;
+  --syn-var:#ffa657;
+  --syn-prop:#79c0ff;
+  --syn-type:#7ee787;
+  --syn-op:#c9d1d9;
 }
 
 *{box-sizing:border-box}
@@ -452,6 +462,9 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .pv-count{font-size:11.5px;color:var(--muted)}
 .pv-tools{display:flex;align-items:center;gap:6px;flex:0 0 auto}
 .pv-body{flex:1;overflow:auto;padding:14px 16px;min-height:0;overflow-anchor:none}
+/* Панель запуска кода занимает всю боковую панель: свой отступ и прокрутку она
+   держит сама, как редактор в среде разработки. */
+.pv-body.jr-fill{padding:0;overflow:hidden;display:flex;max-width:none}
 /* Потолок ширины в 560 точек из общего оформления здесь не нужен: он не давал
    картинке или видео занять всю ширину панели, как её ни расширяй. Шрифт при
    этом нигде не подкручивается: дополнительная ширина уходит самому файлу. */
@@ -1441,24 +1454,38 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 /* ---- Выполнение кода файла в панели предпросмотра ----
    Редактор и вывод живут в той же панели, поэтому высоты задаём в пикселях:
    тело панели прокручивается, и доля от его высоты здесь не посчиталась бы. */
-.jr{display:flex;flex-direction:column;gap:8px;padding:2px 2px 8px}
+/* Код занимает всю боковую панель, а вывод лежит поверх него снизу — как окно
+   запуска в среде разработки: его можно свернуть, развернуть и растянуть.
+   Скруглений нет: это рабочие окна, а не карточки. */
+.jr{flex:1;min-height:0;display:flex;flex-direction:column;gap:7px;padding:8px 12px 0}
 .jr-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .jr-bar .chip[disabled]{opacity:.45;cursor:default}
+.jr-file{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:210px}
 .jr-ms{font-size:11px;color:var(--muted)}
 .jr-badge{margin-left:auto;font-size:11px;color:var(--warn);border:1px solid rgba(224,163,62,.35);background:rgba(224,163,62,.08);border-radius:999px;padding:2px 9px;white-space:nowrap}
-/* Окна кода и вывода: крупные, с ручкой для растягивания по высоте. */
-.jr-box{height:min(560px,52vh);min-height:240px;resize:vertical;overflow:hidden;border:1px solid var(--line);border-radius:var(--r-md);background:var(--panel-3)}
-.jr-box:focus-within{border-color:var(--accent)}
-.jr-box-out{height:min(440px,42vh);min-height:200px;background:rgba(0,0,0,.25)}
-.jr-pane{display:flex;flex-direction:column;gap:5px}
-.jr-pane-head{display:flex;align-items:baseline;gap:8px;font-size:11.5px;line-height:1.4;color:var(--muted)}
-.jr-pane-t{color:var(--text-2);font-weight:600}
-.jr-pane-h{margin-left:auto;opacity:.8;white-space:nowrap}
-.jr-edit{height:100%}
+/* Место, где рядом лежат код и панель вывода. */
+.jr-stage{position:relative;flex:1;min-height:220px;margin:0 -12px;border-top:1px solid var(--line);background:var(--panel-3);overflow:hidden}
+/* Низ редактора не занимаем: там поселяется свёрнутая панель вывода. */
+.jr-edit{position:absolute;inset:0 0 34px 0}
 /* Запасное поле: если готовый редактор не доехал, код всё равно можно править. */
-.jr-plain{display:block;width:100%;height:100%;box-sizing:border-box;border:0;background:transparent;color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12.5px;line-height:1.6;padding:8px 10px;resize:none;white-space:pre;overflow:auto;tab-size:2}
+.jr-plain{position:absolute;inset:0 0 34px 0;display:block;width:auto;box-sizing:border-box;border:0;background:transparent;color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12.5px;line-height:1.6;padding:8px 10px;resize:none;white-space:pre;overflow:auto;tab-size:2}
 .jr-plain:focus{outline:none}
-.jr-out{height:100%;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px;line-height:1.6;padding:8px 10px;white-space:pre-wrap;word-break:break-word;tab-size:2}
+/* Панель вывода: лежит поверх кода, шириной во всю панель предпросмотра. */
+.jr-drawer{position:absolute;left:0;right:0;bottom:0;z-index:2;display:flex;flex-direction:column;height:min(320px,42%);max-height:calc(100% - 90px);background:var(--panel);border-top:1px solid var(--line-2);box-shadow:0 -6px 20px rgba(0,0,0,.35)}
+.jr-drawer.collapsed{height:auto;box-shadow:none}
+.jr-grip{height:6px;cursor:ns-resize;background:linear-gradient(rgba(255,255,255,.07),transparent)}
+.jr-grip:hover{background:var(--accent-soft)}
+.jr-dhead{display:flex;align-items:center;gap:8px;height:28px;padding:0 10px;cursor:pointer;user-select:none;border-top:1px solid var(--line)}
+.jr-dhead:hover{background:var(--panel-2)}
+.jr-chev{color:var(--muted);font-size:10px;min-width:9px}
+.jr-dt{font-size:12px;font-weight:600;color:var(--text-2)}
+.jr-dn{font-size:11px;color:var(--muted)}
+.jr-db{margin-left:auto;display:flex;gap:2px}
+.jr-mini{background:none;border:0;color:var(--muted);font:inherit;font-size:11px;padding:3px 7px;border-radius:4px;cursor:pointer}
+.jr-mini:hover:not([disabled]){background:var(--panel-3);color:var(--text)}
+.jr-mini[disabled]{opacity:.4;cursor:default}
+.jr-dbody{flex:1;min-height:0;overflow:hidden;background:rgba(0,0,0,.28);border-top:1px solid var(--line)}
+.jr-out{height:100%;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px;line-height:1.55;padding:6px 10px;white-space:pre-wrap;word-break:break-word;tab-size:2}
 .jr-ws{color:var(--muted);opacity:.5}
 .jr-line{padding:1px 0}
 .jr-empty{color:var(--muted);opacity:.85;white-space:normal}

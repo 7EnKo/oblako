@@ -8407,7 +8407,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           </button>
         </span>
       </div>
-      <div class="pv-body" class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length }) && !pvFillNow} class:fill={pvFillNow} bind:this={pvBody}
+      <div class="pv-body" class:jr-fill={pvRun && pvCanRun} class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length }) && !pvFillNow} class:fill={pvFillNow} bind:this={pvBody}
            onscroll={pvScroll} onwheel={pvTouched} ontouchstart={pvTouched} onpointerdown={pvTouched}>
         {#if pv.kind === 'file'}
           {#if pv.busy}
