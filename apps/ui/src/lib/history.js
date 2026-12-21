@@ -86,6 +86,19 @@ export function histAdd(rec) {
   return cut;
 }
 
+/* Запись уже в истории, но настоящий снимок получился позже (картинка
+   пришла через службу): заменяем её картинку, порядок не меняем. */
+export function histThumb(key, thumb) {
+  if (!key || !thumb) return histLoad();
+  const list = histLoad();
+  let hit = false;
+  for (const x of list) {
+    if (x.key === key) { x.thumb = thumb; x.src = ''; hit = true; break; }
+  }
+  if (hit) histSave(list);
+  return list;
+}
+
 export function histDrop(key) {
   const list = histLoad().filter((x) => x.key !== key);
   histSave(list);

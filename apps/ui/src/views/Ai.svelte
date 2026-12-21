@@ -5647,10 +5647,16 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const picShot = !!(thumb || snap);
     if (histDone === k && (histDonePic || !picShot) && (histDoneList || !hasList)) return;
     histDone = k; histDonePic = picShot; histDoneList = hasList;
+    /* Живой снимок картинки: адрес той самой картинки, что показана в панели.
+       Его и держит карточка истории — тогда она выглядит в точности как панель;
+       не откроется — подставим снимок панели. */
+    const shownSrc = !thumb && pv.kind === 'image'
+      ? (((histImg && (histImg.currentSrc || histImg.src)) || '') || (pv.link || ''))
+      : '';
     histAdd({
       key: k, name: nm, ext: extLow(nm), at: Date.now(),
-      thumb: thumb || snap, list, word: histWord(pv.kind),
-      src: !thumb && pic && pv.link ? pv.link : '',
+      thumb: thumb || snap, list, word: histWord(pv.kind === 'image' ? 'pic' : pv.kind),
+      src: shownSrc,
       chatKind: pv.kind, item: histItemOf(f, nm)
     });
   }
