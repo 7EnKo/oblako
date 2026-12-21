@@ -1424,3 +1424,28 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .ai-pane .dots span{animation:bl 1s infinite;transform:none}
 .ai-pane .dots span:nth-child(2){animation-delay:.15s}
 .ai-pane .dots span:nth-child(3){animation-delay:.3s}
+
+/* ---- Выполнение кода файла в панели предпросмотра ----
+   Редактор и вывод живут в той же панели, поэтому высоты задаём в пикселях:
+   тело панели прокручивается, и доля от его высоты здесь не посчиталась бы. */
+.jr{display:flex;flex-direction:column;gap:8px;padding:2px 2px 8px}
+.jr-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.jr-bar .chip[disabled]{opacity:.45;cursor:default}
+.jr-ms{font-size:11px;color:var(--muted)}
+.jr-badge{margin-left:auto;font-size:11px;color:var(--warn);border:1px solid rgba(224,163,62,.35);background:rgba(224,163,62,.08);border-radius:999px;padding:2px 9px;white-space:nowrap}
+.jr-ask{display:flex;align-items:center;gap:10px;justify-content:space-between;font-size:12px;line-height:1.45;color:var(--text-2);border:1px solid var(--line-2);background:var(--panel-2);border-radius:var(--r-md);padding:8px 10px}
+.jr-ask b{color:var(--text)}
+.jr-ask-b{display:flex;gap:6px;flex:none}
+.jr-edit{box-sizing:border-box;min-height:220px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;color:var(--text);background:var(--panel-3);border:1px solid var(--line);border-radius:var(--r-md);padding:10px;white-space:pre;overflow:auto;tab-size:2}
+.jr-edit:focus{outline:none;border-color:var(--accent)}
+.jr-out{max-height:280px;min-height:64px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.5;background:rgba(0,0,0,.25);border:1px solid var(--line);border-radius:var(--r-md);padding:8px 10px;white-space:pre-wrap;word-break:break-word}
+.jr-line{padding:1px 0}
+.jr-empty{color:var(--muted);opacity:.85;white-space:normal}
+.jr-warn{color:var(--warn)}
+.jr-error{color:var(--danger)}
+.jr-net{color:#8fc7ff}
+.jr-result{color:var(--ok)}
+.jr-note{color:var(--muted)}
+/* Песочницу держим рядом, но вне глаза: display:none у кадров иногда мешает
+   запуску, поэтому просто уводим её за край панели. */
+.jr-frame{position:absolute;left:-9999px;top:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none}

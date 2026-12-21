@@ -18,6 +18,9 @@
      с показом в беседе: одна и та же разметка, одно и то же решение. */
   import Busy from '../lib/Busy.svelte';
   import ArcChip from '../lib/ArcChip.svelte';
+  /* Выполнение кода файла прямо здесь: правка, запуск в песочнице, вывод. */
+  import JsRun from '../lib/JsRun.svelte';
+  import { isJsName } from '../lib/jsrun.js';
   /* Виды файлов и решение о показе — общие с беседой с помощником. */
   import { previewMode, isTextName, looksLikePackage, looksArchive, archiveSignature,
     readArchive, renderEntryHtml, entryMode, openArcEntry, textFromBytes, looksBinary, centerBody, opensForSure,
@@ -133,6 +136,13 @@
   let page = $state(0);
   let bodyEl = $state(null);
   let srcUrl = '';
+  /* Код файла можно выполнить не выходя из панели: включаем редактор с выводом. */
+  let runOn = $state(false);
+  /* Что сейчас показано как код: выбранная запись архива или сам файл. */
+  const shownCode = $derived(entryName && entryText ? entryText : text);
+  const shownName = $derived(entryName && entryText ? entryName : name);
+  /* Выполнять можно только код: остальные файлы показываем как раньше. */
+  const canRun = $derived(!busy && !!shownCode && isJsName(shownName));
 
   const size = Number((item && item.size) || 0);
 
@@ -263,6 +273,7 @@
   async function openEntry(nm) {
     entryName = nm; entryHtml = ''; entryPage = ''; entryNote = '';
     entryText = ''; entrySrc = false; entryFull = false;
+    runOn = false;
     const list = (zip && zip.entries) || [];
     const e = Object.assign({}, list.filter((x) => x.name === nm)[0] || {});
     /* В перечне с помощника признак «текстовая запись» — это отметка, а не
@@ -334,6 +345,7 @@
     const cut = zipPath.lastIndexOf(' \u203a ');
     zipPath = cut > 0 ? zipPath.slice(0, cut) : '';
     entryName = ''; entryHtml = ''; entryText = ''; entryPage = ''; entryNote = '';
+    runOn = false;
   }
 
   /* Скачать одну запись из архива, не выгружая весь архив. */
@@ -489,6 +501,7 @@
     busy = true;
     note = 'Открываем файл…';
     canTry = false;
+    runOn = false;
     try {
       if (mode === 'pic' || mode === 'video' || mode === 'audio' || mode === 'pdf') {
         /* Картинку показываем сразу той же небольшой копией, что уже видна в
@@ -800,6 +813,10 @@
              on={stopPropagation(grabArchive)} />
     {#if pageOn && pagesN > 1}<span class="pv-count">{page + 1} / {pagesN}</span>{/if}
     <span class="pv-tools">
+      {#if canRun}
+        <button class="chip small" title="Выполнить код этого файла прямо в панели: перед запуском его можно править, а вывод появится рядом"
+                onclick={() => (runOn = !runOn)}>{runOn ? 'Показать код' : 'Выполнить код'}</button>
+      {/if}
       <button class="chip small" title="Поделиться файлом — ссылка открывается без пароля сайта"
               onclick={stopPropagation(shareIt)}>Поделиться</button>
       {#if mode === 'docx' && buf}
@@ -886,6 +903,8 @@
   <div class="pv-body" class:center={centerBody({ busy, single: !html && !text && !link, list: (mode === 'archive' && entries.length) || 0 }) && !pvFillNow} class:fill={pvFillNow} bind:this={bodyEl} onscroll={onScroll}>
     {#if busy}
       <div class="pv-note">Открываем файл…</div>
+    {:else if runOn && canRun}
+      <JsRun code={shownCode} name={shownName} />
     {:else if mode === 'pic' && link}
       <img class="pv-media" class:pv-fill={pvFillNow} src={link} alt={name} onerror={thumbFail} />
       {#if small}<div class="mini" style="margin:8px 0 0">{note}</div>{/if}
