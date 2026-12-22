@@ -361,6 +361,173 @@ def _view_json(path, u, name, extra):
         return {}
 
 
+# ---------- свежий адрес файла ----------
+# Подпись хранилища живёт недолго (у d.terabox.best — часы), а сама публичная
+# ссылка — до нескольких суток. Поэтому адрес файла не считаем постоянным:
+# когда его срок вышел, просим свежий по номеру файла, который клиент
+# присылает при выдаче ссылки. Ссылки без номера работают, пока живёт подпись.
+
+FRESH = {}             # номер файла -> {'u': адрес, 'at': получен, 'try': пробовали}
+FRESH_LOCK = threading.Lock()
+FRESH_LIFE = 1800      # сколько держим свежий адрес, с
+FRESH_ASK_GAP = 45     # как часто повторять просьбу, если не вышло, с
+FRESH_SOON = 900       # за сколько секунд до конца подписи просим свежий адрес
+ACCT_FILE = '/etc/nginx/tb-accounts.json'
+TO_TYPE = {'pdf': 2, 'doc': 0, 'docx': 1, 'txt': 3, 'md': 4, 'ppt': 5, 'pptx': 6, 'html': 7,
+           'xls': 8, 'xlsx': 8, 'csv': 8, 'wps': 12, 'py': 9, 'js': 9, 'ts': 9, 'json': 9,
+           'xml': 9, 'sql': 9, 'sh': 9, 'c': 9, 'cpp': 9, 'java': 9}
+
+
+def _tok_secs(s):
+    """'8h' -> 28800; '90m' -> 5400; '7d' -> 604800."""
+    m = re.match(r'^\s*(\d+)\s*([smhd]?)\s*$', str(s or '').lower())
+    if not m:
+        return 0
+    n = int(m.group(1))
+    k = m.group(2) or 's'
+    return n * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[k]
+
+
+def _addr_dead(u, p=None):
+    """До какого времени годен адрес файла. 0 — по адресу не понять."""
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(str(u or '')).query)
+    except Exception:
+        return 0
+
+    def one(k):
+        for kk in q:
+            if kk.lower() == k.lower():
+                return q[kk][0] if q[kk] else ''
+        return ''
+
+    ex = one('Expires')
+    if ex.isdigit():
+        return int(ex)
+    gd, ge = one('X-Goog-Date'), one('X-Goog-Expires')
+    if gd and ge:
+        try:
+            t = time.mktime(time.strptime(gd, '%Y%m%dT%H%M%SZ')) - time.timezone
+            return int(t) + _tok_secs(ge)
+        except Exception:
+            pass
+    dur = _tok_secs(one('expires'))
+    if dur:
+        base = 0
+        ds = one('dstime')
+        if ds.isdigit():
+            base = int(ds)
+        if not base and p:
+            base = int(p.get('at') or 0)
+        if base:
+            return base + dur
+    return 0
+
+
+def _acct_cookie():
+    """Печенья основного аккаунта: тот же набор, что подставляет веб-сервер."""
+    try:
+        with open(ACCT_FILE, encoding='utf-8') as fh:
+            d = json.load(fh)
+    except Exception:
+        return ''
+    accs = (d or {}).get('accounts') or []
+    if not accs:
+        return ''
+    want = str((d or {}).get('active') or '')
+    for a in accs:
+        if str(a.get('id')) == want:
+            return str(a.get('cookies') or '')
+    return str(accs[0].get('cookies') or '')
+
+
+def _get_json(url, cookie, timeout=25):
+    try:
+        req = urllib.request.Request(url, headers={
+            'Cookie': cookie, 'Referer': 'https://www.terabox.best/main',
+            'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json', 'Origin': ''})
+        r = urllib.request.urlopen(req, timeout=timeout)
+        try:
+            return json.loads(r.read().decode('utf-8', 'replace'))
+        finally:
+            r.close()
+    except Exception:
+        return {}
+
+
+def _renew(p):
+    """Свежий адрес файла по его номеру: облачный файл — по номеру в облаке,
+       вложение беседы — ссылкой на скачивание."""
+    fid = str((p or {}).get('id') or '')
+    if not fid:
+        return ''
+    ck = _acct_cookie()
+    if not ck:
+        return ''
+
+    def dlink_of(fs_id):
+        q = urllib.parse.urlencode({'dlink': 1, 'fsids': json.dumps([str(fs_id)])})
+        j = _get_json('https://www.terabox.best/api/filemetas?' + q, ck)
+        inf = (j.get('info') or [{}])[0] if isinstance(j, dict) else {}
+        if not isinstance(inf, dict):
+            return ''
+        return str(inf.get('dlink') or inf.get('dlink_url') or
+                   ((inf.get('dlinks') or [{}])[0] or {}).get('dlink') or '')
+
+    if fid.isdigit():
+        return dlink_of(fid)
+    nm = str(p.get('name') or '')
+    q = {'client_source': 1, 'doc_id': fid, 'to_type': TO_TYPE.get(_ext(nm), 0),
+         'transfer_path': '/', 'filename': nm}
+    if p.get('chat'):
+        q['chat_id'] = p['chat']
+    if p.get('q'):
+        q['query_id'] = p['q']
+    j = _get_json('https://www.terabox.best/ai/proxy/agent/filedownload?' +
+                  urllib.parse.urlencode(q), ck)
+    dl = str((j or {}).get('dlink') or '') if isinstance(j, dict) else ''
+    if dl:
+        return dl
+    return dlink_of(fid)
+
+
+def _freshen(p, force=False):
+    """Тот же набор, но с адресом, годным сейчас (если срок подписи вышел)."""
+    if not isinstance(p, dict):
+        return p
+    fid = str(p.get('id') or '')
+    u = str(p.get('u') or '')
+    if not fid:
+        return p
+    now = time.time()
+    with FRESH_LOCK:
+        rec = dict(FRESH.get(fid) or {})
+    if rec.get('u') and now - rec.get('at', 0) < FRESH_LIFE:
+        q = dict(p)
+        q['u'] = rec['u']
+        return q
+    dead = _addr_dead(u, p)
+    if not force and dead and (dead - now) > FRESH_SOON:
+        return p
+    if now - rec.get('try', 0) < FRESH_ASK_GAP:
+        if rec.get('u'):
+            q = dict(p)
+            q['u'] = rec['u']
+            return q
+        return p
+    rec['try'] = now
+    with FRESH_LOCK:
+        FRESH[fid] = rec
+    nu = _renew(p)
+    if nu:
+        with FRESH_LOCK:
+            FRESH[fid] = {'u': nu, 'at': now, 'try': now}
+        q = dict(p)
+        q['u'] = nu
+        return q
+    return p
+
+
 # ---------- снимок веб-страницы одним файлом (mhtml) ----------
 
 # Записи бывают снимками веб-страницы: в файле сама страница лежит под
@@ -584,6 +751,7 @@ class H(BaseHTTPRequestHandler):
             if not p:
                 return self._out(403, 'Ссылка не подходит или срок её истёк.\n',
                                  'text/plain; charset=utf-8')
+            p = _freshen(p)
             if act == 'page':
                 return self._page(ref, p, sp.query)
             if act == 'entrypage':
@@ -635,6 +803,7 @@ class H(BaseHTTPRequestHandler):
                 if not p:
                     return self._out(403, 'Ссылка не подходит или срок её истёк.\n',
                                      'text/plain; charset=utf-8')
+                p = _freshen(p)
                 return self._plain(t, p, '', False)
             try:
                 with open(PLACEHOLDER, 'rb') as f:
@@ -649,6 +818,7 @@ class H(BaseHTTPRequestHandler):
         if not p:
             return self._out(403, 'Ссылка не подходит или срок её истёк.\n',
                              'text/plain; charset=utf-8')
+        p = _freshen(p)
         return self._page(code, p, query)
 
     # ----- выдача ссылки -----
@@ -661,6 +831,9 @@ class H(BaseHTTPRequestHandler):
         u = val('u')
         name = val('name')
         size = val('size')
+        doc_id = val('id').strip()
+        if doc_id and not re.match(r'^[A-Za-z0-9_-]{6,64}$', doc_id):
+            doc_id = ''
         if not u:
             return self._out(400, '{"errno":1,"msg":"нет адреса файла"}',
                              'application/json; charset=utf-8')
@@ -678,6 +851,9 @@ class H(BaseHTTPRequestHandler):
         hours = max(1, min(hours, MAX_HOURS))
         exp = int(time.time()) + hours * 3600
         payload = {'u': u, 'name': name, 'size': size, 'exp': exp}
+        if doc_id:
+            payload['id'] = doc_id
+        payload['at'] = int(time.time())
         tok = sign(payload)
         code = _store_make(payload)
         host = public_host(self)
@@ -696,23 +872,43 @@ class H(BaseHTTPRequestHandler):
 
     def _relay(self, ref, p, entry, inline):
         name = p.get('name') or 'file'
-        url = _file_url(p['u'], name, entry, dl=not inline)
         rng = self.headers.get('Range') or ''
-        try:
-            r = _hop(url, rng or None, 900)
-        except urllib.error.HTTPError as e:
-            r = e
-        except Exception as e:
-            return self._out(502, 'Файл сейчас не отдаётся: ' + str(e)[:120] + '\n',
-                             'text/plain; charset=utf-8')
-        try:
-            code = getattr(r, 'status', None) or getattr(r, 'code', 200) or 200
-            hd = {k.lower(): v for k, v in r.getheaders()}
-        except Exception:
+
+        def once(addr):
+            url = _file_url(addr, name, entry, dl=not inline)
             try:
-                r.close()
+                r = _hop(url, rng or None, 900)
+            except urllib.error.HTTPError as e:
+                return e, getattr(e, 'code', 0) or 0, {}
+            except Exception as e:
+                return None, -1, {'err': str(e)}
+            try:
+                code = getattr(r, 'status', None) or getattr(r, 'code', 200) or 200
+                hd = {k.lower(): v for k, v in r.getheaders()}
+                return r, code, hd
             except Exception:
-                pass
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                return None, -2, {}
+
+        r, code, hd = once(p.get('u'))
+        if r is None or code >= 400:
+            # Подпись адреса могла выйти: просим свежий адрес по номеру файла.
+            more = _freshen(p, force=True)
+            if more.get('u') and more.get('u') != p.get('u'):
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+                r, code, hd = once(more.get('u'))
+                p = more
+        if r is None:
+            if code == -1:
+                return self._out(502, 'Файл сейчас не отдаётся: ' + str(hd.get('err') or '')[:120] + '\n',
+                                 'text/plain; charset=utf-8')
             return self._out(502, 'Файл сейчас не отдаётся.\n', 'text/plain; charset=utf-8')
         if entry and code >= 400 and 'json' in (hd.get('content-type') or ''):
             # Запись из архива не досталась. Служебную строку в ответе наружу

@@ -372,7 +372,7 @@
   async function linkOf() {
     if (srcUrl) return srcUrl;
     try {
-      const raw = await api.downloadLink(item.fs_id);
+      const raw = await api.downloadLink(item.fs_id, item);
       if (raw && raw !== '#') srcUrl = api.blobUrl(raw, name, '', false);
     } catch (e) { /* ниже попробуем другой путь */ }
     return srcUrl;
@@ -606,7 +606,7 @@
      и при первом открытии, и по нужде из припомненного. */
   async function buildArc() {
     try {
-      const raw = await api.downloadLink(item.fs_id);
+      const raw = await api.downloadLink(item.fs_id, item);
       if (!raw || raw === '#') return null;
       const res = await fetch(api.inspectUrl(raw, name), { credentials: 'same-origin' });
       const d = await res.json();

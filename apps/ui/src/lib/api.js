@@ -283,11 +283,11 @@ export function knownLink(fsId) {
   return '';
 }
 
-export async function downloadLink(fsId) {
+export async function downloadLink(fsId, f) {
   if (demoToggle) return '#';
   const key = String(fsId || '');
   const kept = knownLink(key);
-  if (kept) return kept;
+  if (kept) { if (f) noteLink(f, 'cloud'); return kept; }
   /* Номер файла служба принимает только строкой внутри списка: с числом
      она отвечает пустым списком, и ссылки на файл не появляется. */
   const data = await call('/api/filemetas', { dlink: 1, fsids: JSON.stringify([key]) });
@@ -296,6 +296,7 @@ export async function downloadLink(fsId) {
     ? (first.dlink || first.dlink_url || (first.dlinks && first.dlinks[0] && first.dlinks[0].dlink) || '')
     : '';
   if (url) linkKeep.set(key, { url: url, at: Date.now() });
+  if (url && f) noteLink(f, 'cloud');
   if (first) return url;
   throw new Error(errText(data));
 }
@@ -2624,7 +2625,7 @@ async function fillDetails(lists, force, opt) {
     if (info.text) f.docText = info.text;
     if (info.pageImages && info.pageImages.length) f.pageThumbs = info.pageImages;
     if (!f.preview && info.preview) f.preview = info.preview;
-    if (info.raw) f.raw = info.raw;
+    if (info.raw) { f.raw = info.raw; noteLink(f, 'det'); }
     if (!f.url) f.url = f.preview || '';
     f.url = toLocal(f.url);
     f.preview = toLocal(f.preview);
@@ -2643,6 +2644,60 @@ export async function enrichAttachments(items) {
      годятся: так одна и та же пачка не спрашивается при каждой загрузке. */
   await fillDetails([list], true, { staleMs: DETAIL_TTL });
   return list;
+}
+
+/* ---------- откуда взят адрес файла (для разработки) ----------
+   Адрес файла приходит разными путями: из самого сообщения, из сведений о
+   файле, по ссылке на скачивание, по номеру в хранилище. Чтобы было видно,
+   какой путь сработал, удачный ответ помечаем на самом файле и пишем в общий
+   список. Панель разработчика и шапка просмотра показывают эту пометку. */
+const LINK_SRC = {
+  msg:    { label: 'адрес из сообщения',   dot: 'device' },
+  det:    { label: 'сведения о файле',     dot: 'device' },
+  det2:   { label: 'сведения подробные',   dot: 'device' },
+  dl:     { label: 'ссылка на скачивание', dot: 'storage' },
+  dlchat: { label: 'скачивание по беседе', dot: 'storage' },
+  num:    { label: 'номер в хранилище',    dot: 'storage' },
+  cloud:  { label: 'облако по номеру',     dot: 'host' },
+  own:    { label: 'своя копия в облаке',  dot: 'host' },
+  snap:   { label: 'снимок из сообщения',  dot: 'snap' },
+  was:    { label: 'адрес уже был',        dot: 'live' }
+};
+const linkSrcLog = [];
+const linkSrcCount = Object.create(null);
+
+export function linkSrcLabel(key) {
+  const k = String(key || '');
+  return (LINK_SRC[k] && LINK_SRC[k].label) || '';
+}
+export function linkSrcOf(f) { return String((f && f.linkSrc) || ''); }
+export function markLinkSrc(f, key) { return noteLink(f, key); }
+function noteLink(f, key) {
+  const k = String(key || '');
+  if (!k) return '';
+  try { if (f && typeof f === 'object') f.linkSrc = k; } catch (e) { /* необязательно */ }
+  linkSrcCount[k] = (linkSrcCount[k] || 0) + 1;
+  const rec = { key: k, label: linkSrcLabel(k), dot: (LINK_SRC[k] && LINK_SRC[k].dot) || 'live',
+    name: String((f && (f.filename || f.title || f.server_filename || f.name || f.doc_id)) || 'файл').slice(0, 56),
+    at: Date.now() };
+  linkSrcLog.push(rec);
+  if (linkSrcLog.length > 200) linkSrcLog.shift();
+  try {
+    window.__linkSrcLog = linkSrcLog.slice(-50);
+    console.log('%c[адрес файла]', 'color:#7c9cff', rec.name, '→', rec.label || k);
+  } catch (e) { /* необязательно */ }
+  return k;
+}
+export function linkSrcStats(tick) {
+  void tick;
+  return Object.keys(linkSrcCount)
+    .map((k) => ({ key: k, label: linkSrcLabel(k) || k, n: linkSrcCount[k] }))
+    .sort((a, b) => b.n - a.n);
+}
+export function linkSrcLogGet(tick) {
+  void tick;
+  return linkSrcLog.slice(-30).reverse().map((r) => ({ key: r.key, label: r.label, dot: r.dot,
+    name: r.name, at: r.at, time: new Date(r.at).toLocaleTimeString('ru-RU') }));
 }
 
 /* Все номера одного и того же файла: у файлов из беседы служба знает их
@@ -2770,7 +2825,7 @@ export async function shareLink(f, hours) {
     filename: String(src.filename || src.title || src.name || '')
   });
   if (!raw) throw new Error('Служба не отдала этот файл — ссылку не собрать');
-  const body = { u: realUrl(raw) };
+  const body = { u: realUrl(raw), id: docId };
   const name = String(src.filename || src.title || src.name || '');
   if (name) body.name = name;
   if (src.size) body.size = String(src.size);
@@ -2936,9 +2991,9 @@ export async function rawUrlOf(f, ctx) {
   /* У файлов из беседы ссылка часто лежит под другим именем — смотрим все. */
   if (!f.raw) {
     const alt = f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src || '';
-    if (alt) f.raw = alt;
+    if (alt) { f.raw = alt; noteLink(f, 'msg'); }
   }
-  if (f.raw) return f.raw;
+  if (f.raw) { if (!f.linkSrc) noteLink(f, 'was'); return f.raw; }
   const id = docIdOf(f);
   if (!id) return '';
   const c = ctx || {};
@@ -2946,6 +3001,7 @@ export async function rawUrlOf(f, ctx) {
     const map = await fileDetails([id]);
     const info = map[id] || {};
     f.raw = info.raw || '';
+    if (f.raw) noteLink(f, 'det');
     /* В ленте сведения читаются кратко (там не нужны ни содержимое, ни
        снимки страниц), поэтому ссылки может не оказаться. Просим полный вид —
        но только для того файла, который человек открыл, а не для всей ленты. */
@@ -2953,6 +3009,7 @@ export async function rawUrlOf(f, ctx) {
       const full = await fileDetails([id], true);
       const fi = full[id] || {};
       f.raw = fi.raw || '';
+      if (f.raw) noteLink(f, 'det2');
       if (fi.pages && !f.pages) f.pages = fi.pages;
       if (fi.pageImages && fi.pageImages.length && !f.pageThumbs) f.pageThumbs = fi.pageImages;
       if (fi.text && !f.docText) f.docText = fi.text;
@@ -2968,6 +3025,7 @@ export async function rawUrlOf(f, ctx) {
         docId: id, ids: altIdsOf(f), toType: (c.toType || ''), filename: (c.filename || ''),
         chatId: c.chatId || '', queryId: c.queryId || ''
       });
+      if (f.raw) noteLink(f, (c.chatId || c.queryId) ? 'dlchat' : 'dl');
     } catch (e) { f.raw = ''; }
   }
   /* Вложение из беседы служба беседы часто не отдаёт вовсе («файл не
@@ -2977,7 +3035,7 @@ export async function rawUrlOf(f, ctx) {
     const nums = [f.doc_id, f.raw_docid, f.raw_id, f.db_doc_id, f.db_docid]
       .map((v) => String(v || '')).filter((v) => /^[0-9a-fA-F]{8,}$/.test(v));
     for (let k = 0; k < nums.length && !f.raw; k++) {
-      try { f.raw = await downloadLink(nums[k]); } catch (e) { f.raw = ''; }
+      try { f.raw = await downloadLink(nums[k]); if (f.raw) noteLink(f, 'num'); } catch (e) { f.raw = ''; }
     }
   }
   return f.raw || '';

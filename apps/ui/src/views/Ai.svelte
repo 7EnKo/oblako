@@ -2397,11 +2397,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      кладём её в буфер обмена. Ссылка открывается без пароля сайта; на самой
      странице есть предпросмотр и кнопка «Скачать», с которой тоже можно
      скопировать прямой адрес файла. */
-  async function share(f) {
+  async function share(f, ctx) {
     if (!f || !f.doc_id) { say('У этого файла нет ссылки, которой можно поделиться'); return; }
     try {
       await api.fileShare(f.doc_id, true);
-      const s = await api.shareLink(f);
+      const c = ctx || {};
+      /* Номера беседы и ответа передаём вместе с файлом: по ним служба
+         охотнее отдаёт адрес вложения, да и потом, когда подпись адреса
+         выйдет, свежий адрес проще спросить по этим же номерам. */
+      const s = await api.shareLink(Object.assign({}, f, {
+        chatId: c.chatId || f.chatId || f.chat_id || '',
+        queryId: c.queryId || f.queryId || f.query_id || ''
+      }));
       if (!s || !s.url) { say('Ссылку собрать не вышло'); return; }
       let on = false;
       try { await navigator.clipboard.writeText(s.url); on = true; } catch (e) { on = false; }
@@ -2411,7 +2418,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       say((e && e.message) || 'Поделиться не получилось');
     }
   }
-  function pvShare() { if (pv) { const f = pv.cur || pv.items[pv.index]; if (f) share(f); } }
+  function pvShare() { if (pv) { const f = pv.cur || pv.items[pv.index]; if (f) share(f, pvCtx); } }
 
   /* Запоминаем место чтения: держимся за первое видимое сообщение и после
      подстановки старых возвращаем его на то же место на экране. */
@@ -5799,7 +5806,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         raw = await api.rawUrlOf(src, { chatId: pvCtx.chatId, queryId: pvCtx.queryId, toType: toTypeOf(src), filename: nameOfFile(src) });
       } catch (e) { raw = ''; }
     }
-    if (!raw) raw = src.preview || src.url || '';
+    if (!raw) { raw = src.preview || src.url || ''; if (raw) api.markLinkSrc(src, 'snap'); }
     return raw || '';
   }
 
@@ -7696,6 +7703,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* Картинки страниц документа в карточке показа: по ним видно, сколько
      страниц и как они выглядят. */
   function pvCur() { return pv ? (pv.cur || pv.items[pv.index]) : null; }
+  /* Откуда взят адрес открытого файла — короткая подпись для разработки. */
+  function pvAddrLabel() {
+    const f = pv ? (pv.cur || pv.items[pv.index]) : null;
+    return api.linkSrcLabel(api.linkSrcOf(f));
+  }
   function pvThumbs() { const f = pvCur(); return (f && f.pageThumbs) || []; }
   /* Постраничный вид «как в Word» есть только у .docx — по нему и листаем
      страницы. У .doc и остальных типов такого вида нет, поэтому миниатюр
@@ -7905,6 +7917,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      строки, и нижняя строка с отметками времени. */
   let devRowsNow = $derived(devOpen ? devRows(messages, devTick) : []);
   let devFootNow = $derived(devOpen ? devSteps(devTick) : '');
+  /* Откуда взяты адреса файлов: сколько раз какой путь сработал и последние. */
+  let devLinkNow = $derived.by(() => { const t = devTick; return devOpen ? api.linkSrcStats(t) : []; });
+  let devLinkRows = $derived.by(() => { const t = devTick; return devOpen ? api.linkSrcLogGet(t) : []; });
 </script>
 
 <svelte:window onkeydown={onGlobalKey} onfocus={onPageFocus} />
@@ -8039,6 +8054,17 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <div class="devp-row"><span class="devp-src">Сообщений в беседе пока нет.</span></div>
           {/if}
         </div>
+        <div class="devp-tools">
+          <span class="devp-src">Откуда взяты адреса файлов: {devLinkNow.length ? devLinkNow.map((x) => x.label + ' — ' + x.n).join(' · ') : 'пока не спрашивали'}</span>
+        </div>
+        {#each devLinkRows as r, li (r.at + '-' + li)}
+          <div class="devp-row">
+            <span class="devp-dot {r.dot}"></span>
+            <span class="devp-n">{r.name}</span>
+            <span class="devp-src">{r.label}</span>
+            <span class="devp-meta">{r.time}</span>
+          </div>
+        {/each}
         <div class="devp-foot">{devFootNow || 'отметок времени пока нет'}</div>
       </div>
     {/if}
@@ -8281,7 +8307,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                           <button class="icon-btn" title="Скачать" onclick={() => grab(a, m)}>
                             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                           </button>
-                          <button class="icon-btn" title="Поделиться" onclick={() => share(a)}>
+                          <button class="icon-btn" title="Поделиться" onclick={() => share(a, { queryId: m.queryId })}>
                             <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                           </button>
                         </div>
@@ -8320,7 +8346,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                                   <button class="icon-btn" title="Скачать" onclick={() => grab(f, m)}>
                                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                                   </button>
-                                  <button class="icon-btn" title="Поделиться" onclick={() => share(f)}>
+                                  <button class="icon-btn" title="Поделиться" onclick={() => share(f, { queryId: m.queryId })}>
                                     <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                                   </button>
                                 </div>
@@ -8340,7 +8366,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                                 <img class="image-thumbnail__img" src={shownLink(f, api.directUrl(f.url || f.preview || ''))} alt={f.filename || 'Вложение'} loading="lazy" onerror={() => { badImg = Object.assign({}, badImg, { [f.doc_id || f.filename || fi]: 1 }); }} />
                               {/if}
                               <div class="tool-bar">
-                              <span class="tool-bar-btn" role="button" tabindex="0" title="Поделиться" onclick={stopPropagation(() => share(f))} onkeydown={stopPropagation((e) => e.key === 'Enter' && share(f))}>
+                              <span class="tool-bar-btn" role="button" tabindex="0" title="Поделиться" onclick={stopPropagation(() => share(f, { queryId: m.queryId }))} onkeydown={stopPropagation((e) => e.key === 'Enter' && share(f, { queryId: m.queryId }))}>
                                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                               </span>
                                 <span class="tool-bar-btn" role="button" tabindex="0" title="Скачать" onclick={stopPropagation(() => grab(f, m))} onkeydown={stopPropagation((e) => e.key === 'Enter' && grab(f, m))}>
@@ -8370,7 +8396,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                                 <button class="icon-btn" title="Скачать" onclick={() => grab(f, m)}>
                                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                                 </button>
-                                <button class="icon-btn" title="Поделиться" onclick={() => share(f)}>
+                                <button class="icon-btn" title="Поделиться" onclick={() => share(f, { queryId: m.queryId })}>
                                   <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                                 </button>
                                 </div>
@@ -8397,7 +8423,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                                 <button class="icon-btn" title="Скачать" onclick={() => grab(f, m)}>
                                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                                 </button>
-                                <button class="icon-btn" title="Поделиться" onclick={() => share(f)}>
+                                <button class="icon-btn" title="Поделиться" onclick={() => share(f, { queryId: m.queryId })}>
                                   <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                                 </button>
                               </div>
@@ -8431,7 +8457,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                             <button class="icon-btn" title="Скачать" onclick={() => grab(f, m)}>
                               <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6.667 4 4 4-4m-4 4V2m5.333 8v1.333a2 2 0 0 1-2 2H4.667a2 2 0 0 1-2-2V10" stroke="#fff" stroke-width="1.133" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                             </button>
-                            <button class="icon-btn" title="Поделиться" onclick={() => share(f)}>
+                            <button class="icon-btn" title="Поделиться" onclick={() => share(f, { queryId: m.queryId })}>
                               <svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.133" d="M6.265 8.46h3.817M8.63 10.086l1.452-1.626L8.63 6.837m-7.297 3.03c0 1.555 1.064 2.851 2.564 3.14q.102.019.206.018l7.897.028c1.446-.152 2.666-1.52 2.666-3.186 0-1.542-1.044-2.828-2.345-3.132a.07.07 0 0 1-.055-.068C12.266 4.37 10.356 2.4 8 2.4c-2.357 0-4.267 1.97-4.267 4.267v.048a.06.06 0 0 1-.045.059c-1.39.364-2.355 1.61-2.355 3.093"></path></svg>
                             </button>
                           </div>
@@ -8622,7 +8648,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                  local={pvArcLocal} busy={pvArcBusy} got={pvArcGot} pct={pvArcPct}
                  on={grabArchive} />
         
-  {/snippet}
+  {#if pvAddrLabel()}<span class="pv-pages pv-addrss" title="Откуда взят адрес файла (показывается для разработки)">адрес: {pvAddrLabel()}</span>{/if}
+        {/snippet}
   {#snippet tools()}
           {#if pvCanRun}
             <button class="chip small" title="Выполнить код этого файла прямо в панели: перед запуском его можно править, а вывод появится рядом"
