@@ -245,7 +245,7 @@ export async function pvArcAdd(key, nm, bytes) {
   const n = String(nm || '');
   if (!k || !n || !bytes || !bytes.length) return;
   if (bytes.length > ARC_ONE) return;
-  const rec = await pvGet(k);
+  const rec = await pvGet(key);
   if (!rec || rec.mode !== 'archive') {
     /* Запись архива ещё не легла в историю — придержим до неё. */
     const pend = PEND.get(k) || {};
@@ -254,7 +254,7 @@ export async function pvArcAdd(key, nm, bytes) {
     return;
   }
   rec.bytes = addBytes(rec.bytes, n, bytes);
-  await pvPut(k, rec);
+  await pvPut(key, rec);
 }
 
 export function pvDrop(key) {

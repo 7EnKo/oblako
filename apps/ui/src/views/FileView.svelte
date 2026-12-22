@@ -369,6 +369,13 @@
   onDestroy(() => { try { if (pageEl) clearDocxPage(pageEl); } catch (e) {} });
 
   /* Адрес файла берём у службы: у своих файлов он есть, у вложений беседы — нет. */
+  /* Файл не открылся: если он из облака (у него есть номер в облаке),
+     напоминаем, что под другим аккаунтом служба его не отдаст. */
+  function withAcctHint(s) {
+    const it = item || {};
+    if (!it.fs_id) return s;
+    return s + ' Если файл открывался под другим аккаунтом, переключите аккаунт вверху и откройте его снова.';
+  }
   async function linkOf() {
     if (srcUrl) return srcUrl;
     try {
@@ -698,7 +705,7 @@
         const full = await linkOf();
         if (full) { link = full; small = false; note = ''; }
         else if (small) note = 'Показана уменьшенная копия: сам файл служба пока не отдаёт.';
-        else note = 'Показать файл не получилось — служба не дала ни адреса, ни копии.';
+        else note = withAcctHint('Показать файл не получилось — служба не дала ни адреса, ни копии.');
         busy = false;
         return;
       }
@@ -760,7 +767,7 @@
       await tick();
       buf = await bytesOf();
       if (!buf) {
-        note = 'Служба не дала содержимое этого файла. Скачать его можно кнопкой вверху.';
+        note = withAcctHint('Служба не дала содержимое этого файла. Скачать его можно кнопкой вверху.');
         busy = false;
         return;
       }
