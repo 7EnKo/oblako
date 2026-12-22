@@ -1538,7 +1538,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 /* Снимок показываем во всю ширину панели, а высота растёт по нему самому —
    так карточка выглядит как уменьшенная панель, а не как узкая полоска.
    Совсем высокие снимки ограничиваем, чтобы список оставался списком. */
-.hist-pic img{display:block;width:100%;height:auto;max-height:70vh;object-fit:cover;background:#0b0f15}
+.hist-pic img{display:block;width:100%;height:auto;max-height:70vh;object-fit:cover;object-position:50% 0;background:#0b0f15}
 /* Начало первой страницы должно читаться: строки крупнее и светлее. */
 .hist-snip{display:block;padding:7px 8px;color:var(--text);
   font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre;overflow:hidden;height:100%}

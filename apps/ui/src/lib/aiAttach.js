@@ -403,6 +403,10 @@ export function originalsOf(blocks, attachments) {
       const ct = String(hit.content_type || '').toLowerCase();
       if (!ct) return f;
       const out = Object.assign({}, f);
+      /* Признак служебной выгрузки переносим: иначе в режиме «как в
+         оригинале» служебные файлы теряли пометку и вставали в общий
+         перечень, как будто их приложил ответ. */
+      if (isIntermediate(f)) out.intermediate = true;
       out.content_type = ct;
       out.ext = '';
       out.file_type = '';
