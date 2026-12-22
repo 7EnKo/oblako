@@ -571,8 +571,10 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let n = 0;
   const uid = () => 'm' + Date.now() + '-' + (++n);
 
-  const aiMsg = (text, status) => ({ id: uid(), role: 'ai', text: text || '', status: status || 'done' });
-  const userMsg = (text, atts) => ({ id: uid(), role: 'user', text: text, status: 'done', src: 'typed', attachments: (atts && atts.length) ? atts : [] });
+  /* Время отправки ставим сразу: у своих сообщений служба отдаст его позже,
+     а до того счётчик у ответа уже должен идти. */
+  const aiMsg = (text, status) => ({ id: uid(), role: 'ai', text: text || '', status: status || 'done', created: Date.now() });
+  const userMsg = (text, atts) => ({ id: uid(), role: 'user', text: text, status: 'done', src: 'typed', created: Date.now(), attachments: (atts && atts.length) ? atts : [] });
 
   let openAt = 0;
 
@@ -764,6 +766,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       queryId: m.queryId || '',
       created: Number(m.created || 0),
       answerTime: Number(m.answerTime || 0),
+      endedAt: Number(m.endedAt || 0),
       docModify: !!m.docModify,
       meituModify: !!m.meituModify,
       attachments: m.attachments || [],
@@ -1325,6 +1328,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
            строк не держит): наш сервер отдал копию или сходил в удалённый
            аккаунт. */
         src: (old && old.src) ? old.src : ((role === 'user') ? (m.qsrc || 'remote') : ''),
+        /* Когда мы сами увидели, что ответ закрылся (если служба не дала
+           своего времени окончания) — чтобы счётчик остановился на нём. */
+        endedAt: Number(m.endedAt || (old && old.endedAt) || 0),
         stat: (old && old.stat) || null
       };
     });
@@ -2773,7 +2779,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     messages = messages.map((m) => {
       if (m.id !== id) return m;
       const upd = Object.assign({}, m);
+      const wasLive = isLiveMsg(m);
       fn(upd);
+      /* Ответ только что перестал писаться, а своего времени окончания у
+         него нет — запоминаем этот миг, чтобы счётчик встал на нём. */
+      if (wasLive && !isLiveMsg(upd) && !Number(upd.answerTime || 0) && !upd.endedAt) upd.endedAt = Date.now();
       return upd;
     });
     if (toBottom) scrollDown();
@@ -3101,6 +3111,58 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     return s;
   }
 
+  /* ---------- время сообщений ---------- */
+  /* У каждого сообщения — время отправки, а у ответа ещё и сколько прошло
+     с отправки вопроса. Пока ответ пишется, счётчик тикает; как только
+     служба закрыла обмен — замирает на времени генерации. Служба отдаёт
+     именно миг окончания (answer_time), поэтому время генерации считаем
+     как «окончание минус отправка», а у идущего — до нынешней секунды. */
+  let clockNow = $state(Date.now());
+  function isLiveMsg(m) {
+    return !!(m && m.role === 'ai' && (m.status === 'loading' || m.status === 'waiting')
+      && !m.canceled && !m.over && !(Number(m.answerTime || 0) > 0));
+  }
+  $effect(() => {
+    let live = false;
+    for (const m of messages) { if (isLiveMsg(m)) { live = true; break; } }
+    if (!live) return;
+    clockNow = Date.now();
+    const t = setInterval(() => { clockNow = Date.now(); }, 1000);
+    return () => clearInterval(t);
+  });
+  function fmtClock(ms) {
+    const t = Number(ms || 0);
+    if (!t) return '';
+    const d = new Date(t);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+  function fmtClockFull(ms) {
+    const t = Number(ms || 0);
+    if (!t) return '';
+    const d = new Date(t);
+    const p = (n) => String(n).padStart(2, '0');
+    return p(d.getDate()) + '.' + p(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+  function fmtSpan(secs) {
+    const n = Math.max(0, Math.round(Number(secs) || 0));
+    if (n < 60) return n + ' с';
+    const mm = Math.floor(n / 60), ss = n % 60;
+    if (mm < 60) return mm + ' мин' + (ss ? ' ' + ss + ' с' : '');
+    const hh = Math.floor(mm / 60);
+    return hh + ' ч ' + (mm % 60) + ' мин';
+  }
+  /* Сколько прошло с отправки (в секундах): у закрытого ответа — по отметке
+     окончания службы, у идущего — до нынешней секунды. Нет отметок — null. */
+  function msgSpan(m) {
+    const st = Number((m && m.created) || 0);
+    if (!st) return null;
+    const end = Number((m && m.answerTime) || 0) * 1000;
+    if (end > st) return (end - st) / 1000;
+    if (isLiveMsg(m)) return Math.max(0, (clockNow - st) / 1000);
+    const ea = Number((m && m.endedAt) || 0);
+    if (ea > st) return (ea - st) / 1000;
+    return null;
+  }
   function fmtSecs(v) {
     const n = Number(v) || 0;
     if (n >= 60) { const mm = Math.floor(n / 60); return mm + ' мин ' + Math.round(n - mm * 60) + ' с'; }
@@ -8468,6 +8530,16 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                   {/if}
                 {/if}
               </div>
+              {#if m.created}
+                <div class="msg-time" class:live={isLiveMsg(m)}>
+                  <span class="mt-at" title={fmtClockFull(m.created)}>Отправлено в {fmtClock(m.created)}</span>
+                  {#if m.role === 'ai' && msgSpan(m) !== null}
+                    <span class="mt-span" class:live={isLiveMsg(m)}>
+                      {#if isLiveMsg(m)}{'идёт '}{:else}{'за '}{/if}{fmtSpan(msgSpan(m))}
+                    </span>
+                  {/if}
+                </div>
+              {/if}
               <div class="acts">
                 {#if m.role === 'ai' && m.text}
                   <button class="link-btn" onclick={() => copyText(m.text)}>Скопировать</button>

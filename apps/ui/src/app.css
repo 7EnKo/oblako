@@ -378,6 +378,12 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .bubble-wrap .bubble{max-width:none}
 .msg.user .bubble-wrap{align-items:flex-end}
 .acts{display:flex;gap:12px;padding:4px 2px 0;opacity:.5;transition:opacity .15s}
+/* Время отправки сообщения и счётчик у ответа: видно всегда, не только при наведении. */
+.msg-time{display:flex;gap:8px;align-items:baseline;padding:3px 2px 0;font-size:11.5px;line-height:1.3;color:var(--muted)}
+.msg.user .msg-time{justify-content:flex-end}
+.mt-at{white-space:nowrap}
+.mt-span{white-space:nowrap}
+.mt-span.live{color:var(--accent)}
 .msg:hover .acts,.acts:focus-within{opacity:1}
 .link-btn{background:none;border:0;color:var(--muted);font-size:12px;cursor:pointer;padding:0}
 .link-btn:hover{color:var(--accent)}
