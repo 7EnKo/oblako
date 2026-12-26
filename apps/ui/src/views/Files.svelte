@@ -564,22 +564,22 @@
   async function download(item) {
     notice = '';
     if (demo) { notice = 'В предпросмотре скачивание отключено — здесь только вид интерфейса.'; return; }
-    await downloadOwn(item, { say: (m) => { notice = m; } });
+    try { await downloadOwn(item, { say: (m) => { notice = m; } }); }
+    catch (e) { notice = (e && e.message) || 'Скачать не получилось.'; }
   }
 
   async function downloadPicked() {
     if (demo) { notice = 'В предпросмотре скачивание отключено — здесь только вид интерфейса.'; return; }
     const files = pickedItems().filter((i) => i && !i.isdir);
     if (!files.length) { notice = 'Скачивать можно только файлы, а не папки.'; return; }
+    /* Каждый файл встаёт в общую очередь скачиваний (lib/savefile.js):
+       второй начнётся сразу после первого, ни одно нажатие не теряется.
+       Небольшая пауза между постановками сохраняет порядок выбора. */
     for (let n = 0; n < files.length; n += 1) {
-      notice = 'Скачиваем файл ' + (n + 1) + ' из ' + files.length + ': ' + files[n].server_filename;
-      await download(files[n]);
-      /* Для больших файлов downloadOwn запускает скрытый iframe и возвращает
-         управление сразу. Небольшая пауза даёт браузеру зарегистрировать
-         очередной download, не смешивая все запросы в один. */
-      if (n + 1 < files.length) await new Promise((resolve) => setTimeout(resolve, 220));
+      download(files[n]);
+      if (n + 1 < files.length) await new Promise((resolve) => setTimeout(resolve, 60));
     }
-    notice = 'Запущено скачивание файлов: ' + files.length + '.';
+    if (files.length > 1) notice = 'Поставили в очередь на скачивание: ' + files.length + ' — начнём по одному.';
     picked = [];
   }
 

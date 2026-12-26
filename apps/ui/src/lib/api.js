@@ -283,6 +283,18 @@ export function knownLink(fsId) {
   return '';
 }
 
+/* Сколько уже живёт сохранённый адрес файла (мс); −1 — сохранённого нет. */
+export function linkAge(fsId) {
+  const hit = linkKeep.get(String(fsId || ''));
+  return (hit && hit.at) ? Math.max(0, Date.now() - hit.at) : -1;
+}
+
+/* Забыть сохранённый адрес: следующий вопрос пойдёт в службу заново.
+   Нужно, когда прежний адрес не сработал — подпись в нём устарела. */
+export function forgetLink(fsId) {
+  linkKeep.delete(String(fsId || ''));
+}
+
 export async function downloadLink(fsId, f) {
   if (demoToggle) return '#';
   const key = String(fsId || '');
@@ -2985,23 +2997,27 @@ export async function bytesOfDetail(f) {
   } catch (e) { return null; }
 }
 
-/* Прямой адрес файла (с подписью службы) — берём из сведений о файле. */
+/* Прямой адрес файла (с подписью службы) — берём из сведений о файле.
+   ctx.fresh — просим адрес заново: и адрес из сообщения, и уже полученный
+   раньше не берём, потому что подпись в них могла устареть. */
 export async function rawUrlOf(f, ctx) {
   if (!f) return '';
-  /* У файлов из беседы ссылка часто лежит под другим именем — смотрим все. */
-  if (!f.raw) {
+  const c = ctx || {};
+  if (c.fresh) { f.raw = ''; f.linkSrc = ''; }
+  /* У файлов из беседы ссылка часто лежит под другим именем — смотрим все.
+     При fresh этот адрес не берём: именно он и мог устареть. */
+  if (!c.fresh && !f.raw) {
     const alt = f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src || '';
-    if (alt) { f.raw = alt; noteLink(f, 'msg'); }
+    if (alt) { f.raw = alt; noteLink(f, 'msg'); f.linkAt = f.linkAt || Date.now(); }
   }
   if (f.raw) { if (!f.linkSrc) noteLink(f, 'was'); return f.raw; }
   const id = docIdOf(f);
   if (!id) return '';
-  const c = ctx || {};
   try {
     const map = await fileDetails([id]);
     const info = map[id] || {};
     f.raw = info.raw || '';
-    if (f.raw) noteLink(f, 'det');
+    if (f.raw) { noteLink(f, 'det'); f.linkAt = Date.now(); }
     /* В ленте сведения читаются кратко (там не нужны ни содержимое, ни
        снимки страниц), поэтому ссылки может не оказаться. Просим полный вид —
        но только для того файла, который человек открыл, а не для всей ленты. */
@@ -3009,7 +3025,7 @@ export async function rawUrlOf(f, ctx) {
       const full = await fileDetails([id], true);
       const fi = full[id] || {};
       f.raw = fi.raw || '';
-      if (f.raw) noteLink(f, 'det2');
+      if (f.raw) { noteLink(f, 'det2'); f.linkAt = Date.now(); }
       if (fi.pages && !f.pages) f.pages = fi.pages;
       if (fi.pageImages && fi.pageImages.length && !f.pageThumbs) f.pageThumbs = fi.pageImages;
       if (fi.text && !f.docText) f.docText = fi.text;
@@ -3025,7 +3041,7 @@ export async function rawUrlOf(f, ctx) {
         docId: id, ids: altIdsOf(f), toType: (c.toType || ''), filename: (c.filename || ''),
         chatId: c.chatId || '', queryId: c.queryId || ''
       });
-      if (f.raw) noteLink(f, (c.chatId || c.queryId) ? 'dlchat' : 'dl');
+      if (f.raw) { noteLink(f, (c.chatId || c.queryId) ? 'dlchat' : 'dl'); f.linkAt = Date.now(); }
     } catch (e) { f.raw = ''; }
   }
   /* Вложение из беседы служба беседы часто не отдаёт вовсе («файл не
@@ -3035,7 +3051,7 @@ export async function rawUrlOf(f, ctx) {
     const nums = [f.doc_id, f.raw_docid, f.raw_id, f.db_doc_id, f.db_docid]
       .map((v) => String(v || '')).filter((v) => /^[0-9a-fA-F]{8,}$/.test(v));
     for (let k = 0; k < nums.length && !f.raw; k++) {
-      try { f.raw = await downloadLink(nums[k]); if (f.raw) noteLink(f, 'num'); } catch (e) { f.raw = ''; }
+      try { f.raw = await downloadLink(nums[k]); if (f.raw) { noteLink(f, 'num'); f.linkAt = Date.now(); } } catch (e) { f.raw = ''; }
     }
   }
   return f.raw || '';

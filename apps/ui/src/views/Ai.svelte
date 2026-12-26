@@ -24,7 +24,7 @@
   import { niceText, plainText, niceUserText } from '../lib/aiText.js';
   import { extOf, sizeText, toTypeOf, kindOf, dedupeGroups, mergeFiles, withoutCopies, originalsOf, splitAttachments } from '../lib/aiAttach.js';
   import { chatPick, startPickForChat, takePickForChat } from '../lib/chatpick.js';
-  import { saveName, saveHidden, startDownload } from '../lib/savefile.js';
+  import { saveName, startDownload } from '../lib/savefile.js';
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
   import { esc, docKind, isCodeName, codeLang, renderCodeFile, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
@@ -5411,18 +5411,24 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      вместе с вашими куки. Файл приходит целиком, с расширением и сразу
      в загрузки — без новой вкладки. */
   async function grab(f, m) {
-    say('Готовим ссылку…');
     const name = saveName(f);
+    say('Готовим ссылку: ' + name + '…', true);
     /* Ссылку берём тем же путём, что и показ справа: у файлов из беседы она
        часто выдаётся, только если спросить её вместе с беседой и её вопросом.
        Поэтому не ждём перезагрузки страницы — просим ссылку сразу и с теми же
        номерами. */
     const ctx = { chatId: chatId, queryId: (m && m.queryId) || '', toType: toTypeOf(f), filename: f.filename || f.title || '' };
+    const wrap = (d) => api.blobUrl(d, f.filename || f.title || '', '', true);
     try {
       const dlink = await api.rawUrlOf(f, ctx);
       if (!dlink) { say('У этого файла нет ссылки для скачивания'); return; }
-      const helper = api.blobUrl(dlink, f.filename || f.title || '', '', true);
-      startDownload(helper, name, f.size, dlHook);
+      /* Ссылка у службы живёт недолго. Если с этой не выйдет — попросим
+         свежую (fresh) и повторим попытку. */
+      const getUrl = async (fresh) => {
+        const d = await api.rawUrlOf(f, fresh ? Object.assign({}, ctx, { fresh: true }) : ctx);
+        return d ? wrap(d) : '';
+      };
+      startDownload(wrap(dlink), name, f.size, dlHook, { getUrl: getUrl, linkAt: f.linkAt || 0 });
     } catch (e) {
       say((e && e.message) || 'Скачать не получилось');
     }
@@ -7059,9 +7065,17 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const f = pv.cur || pv.items[pv.index] || {};
     const raw = f.raw || f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src || pvRaw || '';
     const name = saveName(f);
+    /* Если ссылка не сработает (подпись в ней могла устареть) — попросим
+       свежую тем же путём, каким её берёт показ. */
+    const getUrl = async () => {
+      try {
+        const d = await api.rawUrlOf(f, { chatId: pvCtx.chatId, queryId: pvCtx.queryId, toType: toTypeOf(f), filename: nameOfFile(f), fresh: true });
+        return d ? api.blobUrl(d, nameOfFile(f), '', true) : '';
+      } catch (e) { return ''; }
+    };
     if (raw) {
       const url = api.blobUrl(raw, nameOfFile(f), '', true);
-      startDownload(url, name, f.size, dlHook);
+      startDownload(url, name, f.size, dlHook, { getUrl: getUrl, linkAt: f.linkAt || 0 });
       return;
     }
     if (pv.kind === 'file') { say('Адрес файла ещё не готов'); return; }
@@ -7073,7 +7087,6 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const f = pv.cur || pv.items[pv.index];
     const raw = (f && (f.raw || f.url || f.dlink || f.raw_url || f.download_url || f.link || f.src)) || '';
     if (!raw) { say('Адрес файла ещё не готов'); return; }
-    const url = api.blobUrl(raw, nameOfFile(f), name, true);
     /* Имя берём без папки: у записей архива оно приходит с путём внутри
        архива, и без этого папка попадала в название скачанного файла. */
     const only = String(name || '').split('/').pop() || name;
@@ -7084,9 +7097,16 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       say('Отдаю уже загруженную копию — заново её не скачиваем.');
       return;
     }
-    saveHidden(url, only, dlHook).then((ok) => {
-      if (!ok) say('Сохранить не получилось — файл не отдался. Попробуйте ещё раз.');
-    });
+    const url = api.blobUrl(raw, nameOfFile(f), name, true);
+    const getUrl = async () => {
+      try {
+        const d = await api.rawUrlOf(f, { chatId: pvCtx.chatId, queryId: pvCtx.queryId, toType: toTypeOf(f), filename: nameOfFile(f), fresh: true });
+        return d ? api.blobUrl(d, nameOfFile(f), name, true) : '';
+      } catch (e) { return ''; }
+    };
+    /* Размер записи известен по перечню: мелкую забираем готовым файлом,
+       крупную отдаём браузеру потóком, не тянем целиком в память страницы. */
+    startDownload(url, only, Number(rec.size) || 0, dlHook, { getUrl: getUrl, linkAt: f.linkAt || 0 });
   }
 
   /* ---------- список своих сообщений ---------- */

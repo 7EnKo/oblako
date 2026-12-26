@@ -48,7 +48,7 @@
   import { pvSavedWidth, pvSaveWidth, pvForgetWidth, pvWidthStyle, pvClampWidth } from '../lib/pvpanel.js';
   import mammoth from 'mammoth/mammoth.browser.js';
   import { humanSize } from '../lib/format.js';
-  import { downloadOwn, downloadShown, startDownload, saveHidden } from '../lib/savefile.js';
+  import { downloadOwn, downloadShown, startDownload } from '../lib/savefile.js';
 
   
   /**
@@ -514,7 +514,20 @@
       if (zip && zip.entryUrl) {
         const href = zip.entryUrl(nm);
         if (href) {
-          const ok = await saveHidden(href, only, { say: (m) => { entryNote = m; } });
+          /* Размер записи известен по перечню: мелкую забираем готовым файлом,
+             крупную отдаём браузеру потóком, не тянем целиком в память
+             страницы. Если прежняя ссылка на архив не сработает — попросим
+             свежую по номеру файла. */
+          const getUrl = async (fresh) => {
+            if (!item || !item.fs_id) return '';
+            if (fresh) api.forgetLink(item.fs_id);
+            try {
+              const raw = await api.downloadLink(item.fs_id, item);
+              return raw && raw !== '#' ? api.blobUrl(raw, name, nm, true) : '';
+            } catch (e) { return ''; }
+          };
+          const ok = await startDownload(href, only, Number(rec.size) || 0,
+            { say: (m) => { entryNote = m; } }, { getUrl: getUrl });
           if (ok) return;
         }
       }
@@ -951,7 +964,7 @@
   async function save() {
     note = '';
     const say = (m) => { note = m; };
-    if (srcUrl && downloadShown(srcUrl, item, { say })) return;
+    if (srcUrl && await downloadShown(srcUrl, item, { say })) return;
     await downloadOwn(item, { say });
   }
 
