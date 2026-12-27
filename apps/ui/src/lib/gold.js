@@ -1,0 +1,56 @@
+/* ============================================================
+   Gold: баланс, задания и сбор наград.
+
+   Всё делает служба аккаунтов под печеньками выбранного аккаунта:
+   страница лишь спрашивает сведения, запускает сбор и включает или
+   выключает автоматический сбор по расписанию.
+   ============================================================ */
+
+import { currentPick } from './accounts.js';
+
+function accId(explicit) {
+  return String(explicit || currentPick() || '');
+}
+
+/* Сведения о Gold: баланс, задания, магазин, прошлый сбор.
+   Служба собирает их с задержкой в несколько секунд, поэтому ответ
+   держится у неё минуту; fresh=true просит перечитать заново. */
+export async function info(opts) {
+  const o = opts || {};
+  const q = new URLSearchParams();
+  const a = accId(o.acc);
+  if (a) q.set('acc', a);
+  if (o.fresh) q.set('fresh', '1');
+  const res = await fetch('/tbaccounts/gold?' + q.toString(), {
+    credentials: 'same-origin', cache: 'no-store'
+  });
+  let d = null;
+  try { d = await res.json(); } catch (e) { d = null; }
+  if (!res.ok || !d || d.ok === false) {
+    throw new Error((d && d.error) || 'сведения о Gold сейчас недоступны');
+  }
+  return d;
+}
+
+async function act(path, body) {
+  const res = await fetch('/tbaccounts' + path, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {})
+  });
+  let d = null;
+  try { d = await res.json(); } catch (e) { d = null; }
+  if (!res.ok || !d || d.ok === false) throw new Error((d && d.error) || 'не получилось');
+  return d;
+}
+
+/* Запустить сбор сейчас (он идёт в отдельном ходе, страница не ждёт). */
+export function run(acc) {
+  return act('/gold/run', { acc: accId(acc) });
+}
+
+/* Включить или выключить автоматический сбор по расписанию. */
+export function setAuto(on, acc) {
+  return act('/gold/auto', { acc: accId(acc), on: !!on });
+}

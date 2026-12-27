@@ -1,0 +1,302 @@
+<script>
+  /* Раздел «Gold»: сколько накоплено на аккаунте, что ещё можно собрать,
+     что за это можно взять и кнопки запуска/остановки сбора.
+     Сбор идёт на сервере под печеньками выбранного аккаунта. */
+  import { onMount, onDestroy } from 'svelte';
+  import * as gold from '../lib/gold.js';
+
+  /**
+   * @typedef {Object} Props
+   * @property {boolean} [demo]
+   */
+
+  /** @type {Props} */
+  let { demo = false } = $props();
+
+  let st = $state(null);
+  let err = $state('');
+  let busy = $state(false);
+  let runBusy = $state(false);
+  let autoBusy = $state(false);
+  let note = $state('');
+  let timer = null;
+  let ticks = 0;
+
+  const STATE_LABEL = {
+    ready: 'награда готова',
+    available: 'доступно',
+    locked: 'недоступно',
+    done: 'получено',
+    other: '—'
+  };
+
+  const canDo = (t) => (t.state === 'ready' || t.state === 'available') && !t.app_only;
+
+  let todo = $derived(st ? st.tasks.filter(canDo) : []);
+  let appOnly = $derived(st ? st.tasks.filter((t) => (t.state === 'ready' || t.state === 'available') && t.app_only) : []);
+  let done = $derived(st ? st.tasks.filter((t) => t.state === 'done') : []);
+  let locked = $derived(st ? st.tasks.filter((t) => t.state === 'locked' || t.state === 'other') : []);
+
+  async function load(fresh) {
+    busy = true;
+    try {
+      st = await gold.info({ fresh: !!fresh });
+      err = '';
+    } catch (e) {
+      err = (e && e.message) || 'Не удалось получить сведения о Gold.';
+    }
+    busy = false;
+    if (st && st.running) watch();
+  }
+
+  /* Пока сбор идёт, спрашиваем состояние раз в четыре секунды. Когда он
+     закончился — один раз перечитываем баланс и задания заново. */
+  function watch() {
+    if (timer) return;
+    ticks = 0;
+    timer = setInterval(async () => {
+      ticks += 1;
+      if (ticks > 45) { stopWatch(); runBusy = false; return; }
+      let d = null;
+      try { d = await gold.info({}); } catch (e) { return; }
+      if (d.running) { st = d; return; }
+      stopWatch();
+      runBusy = false;
+      st = d;
+      load(true);
+    }, 4000);
+  }
+
+  function stopWatch() {
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  async function collect() {
+    if (runBusy || demo) return;
+    runBusy = true;
+    note = '';
+    try {
+      const r = await gold.run();
+      note = (r && r.note) || '';
+      st = Object.assign({}, st, { running: true });
+      watch();
+    } catch (e) {
+      runBusy = false;
+      note = (e && e.message) || 'Не удалось запустить сбор.';
+    }
+  }
+
+  async function toggleAuto() {
+    if (!st || autoBusy || demo) return;
+    autoBusy = true;
+    note = '';
+    try {
+      const r = await gold.setAuto(!st.auto);
+      st = Object.assign({}, st, { auto: !!r.auto });
+    } catch (e) {
+      note = (e && e.message) || 'Не удалось переключить автосбор.';
+    }
+    autoBusy = false;
+  }
+
+  function when(ts) {
+    if (!ts) return '';
+    try {
+      const d = new Date(Number(ts) * 1000);
+      return d.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    } catch (e) { return ''; }
+  }
+
+  let last = $derived(st && st.last ? st.last : null);
+
+  onMount(() => { load(false); });
+  onDestroy(stopWatch);
+</script>
+
+<div class="bar">
+  <h1>Gold</h1>
+  {#if st && st.name}<span class="chip">аккаунт: {st.name}</span>{/if}
+  <button class="chip" onclick={() => load(true)} disabled={busy}>{busy ? 'Обновляем…' : 'Обновить'}</button>
+</div>
+
+{#if demo}
+  <div class="demo-flag">Это предпросмотр вида: настоящий баланс здесь не показывается.</div>
+{/if}
+
+{#if err}
+  <div class="err">{err}</div>
+{/if}
+
+{#if !st && busy}
+  <div class="skeleton"></div>
+{/if}
+
+{#if st}
+  <div class="gold-hero">
+    <div class="gold-bal">
+      <span class="gold-ico" aria-hidden="true">🪙</span>
+      <span class="gold-num">{st.balance === null || st.balance === undefined ? '—' : st.balance}</span>
+      <span class="gold-cap">Gold на аккаунте</span>
+    </div>
+
+    <div class="gold-acts">
+      <button class="btn primary" onclick={collect} disabled={runBusy || st.running || busy}>
+        {st.running || runBusy ? 'Собираем…' : 'Собрать сейчас'}
+      </button>
+      <button class="chip" class:on={st.auto} onclick={toggleAuto} disabled={autoBusy}>
+        Автосбор: {st.auto ? 'включён' : 'выключен'}
+      </button>
+    </div>
+
+    <div class="gold-last">
+      {#if st.running}
+        <span class="gl-run">Идёт сбор заданий…</span>
+      {:else if last}
+        <span>
+          Прошлый сбор: {when(last.at)} ·
+          {#if last.gained === null || last.gained === undefined}
+            <span class="gl-bad">{last.ok ? 'без изменений' : 'ошибка'}</span>
+          {:else}
+            <span class={last.gained > 0 ? 'gl-good' : ''}>{last.gained > 0 ? '+' + last.gained : '0'} Gold</span>
+            {#if last.before !== null && last.before !== undefined} <span class="gl-dim">({last.before} → {last.after})</span>{/if}
+          {/if}
+        </span>
+      {:else}
+        <span class="gl-dim">Сбор ещё не запускался</span>
+      {/if}
+      {#if st.auto}<span class="gl-dim">· автосбор идёт каждые 6 часов</span>{/if}
+    </div>
+
+    {#if note}<div class="gold-note">{note}</div>{/if}
+  </div>
+
+  <h2 class="g-h2">Что можно собрать</h2>
+  {#if !todo.length}
+    <div class="g-empty">Сейчас доступных заданий нет — всё, что можно было, уже собрано. Задания обновляются раз в сутки.</div>
+  {:else}
+    <div class="g-list">
+      {#each todo as t (t.id)}
+        <div class="g-row">
+          <span class="g-txt">
+            <span class="g-title">{t.title}</span>
+            {#if t.sub}<span class="g-sub">{t.sub}</span>{/if}
+          </span>
+          {#if t.target > 1}<span class="g-prog">{t.cur}/{t.target}</span>{/if}
+          <span class="g-state s-{t.state}">{STATE_LABEL[t.state] || t.state}</span>
+          <span class="g-rew">+{t.reward}</span>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if appOnly.length}
+    <div class="g-note">
+      Через веб не выполнить — только в приложении:
+      {#each appOnly as t, i (t.id)}{i ? ', ' : ''}{t.title} (+{t.reward}){/each}.
+    </div>
+  {/if}
+
+  {#if locked.length}
+    <div class="g-note">
+      Недоступны на этом аккаунте:
+      {#each locked as t, i (t.id)}{i ? ', ' : ''}{t.title}{/each}.
+    </div>
+  {/if}
+
+  {#if done.length}
+    <h2 class="g-h2">Уже получено сегодня</h2>
+    <div class="g-list done">
+      {#each done as t (t.id)}
+        <div class="g-row">
+          <span class="g-txt">
+            <span class="g-title">{t.title}</span>
+            {#if t.sub}<span class="g-sub">{t.sub}</span>{/if}
+          </span>
+          <span class="g-state s-done">получено</span>
+          <span class="g-rew">+{t.reward}</span>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  <h2 class="g-h2">Что можно взять за Gold</h2>
+  {#if st.shop && st.shop.length}
+    <div class="g-list">
+      {#each st.shop as it (it.id)}
+        <div class="g-row shop" class:enough={(st.balance || 0) >= it.price}>
+          <span class="g-txt"><span class="g-title">{it.title}</span></span>
+          <span class="g-price">{it.price} Gold</span>
+          <span class="g-state">
+            {#if (st.balance || 0) >= it.price}хватает{:else}ещё {it.price - (st.balance || 0)}{/if}
+          </span>
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <div class="g-empty">Магазин сейчас не отвечает.</div>
+  {/if}
+
+  <div class="g-hint">
+    Покупки в магазине страница не делает — их оформляют в самом TeraBox. Здесь видно, на что уже хватает.
+  </div>
+{/if}
+
+<style>
+  .gold-hero {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px;
+    padding: 18px 20px; margin-bottom: 20px;
+    border: 1px solid var(--line); border-radius: var(--r-lg);
+    background: linear-gradient(180deg, #141c27fa, #0f141bfa);
+    box-shadow: 0 10px 28px #00000024;
+  }
+  .gold-bal { display: flex; align-items: baseline; gap: 10px; min-width: 220px; }
+  .gold-ico { font-size: 26px; line-height: 1; }
+  .gold-num { font-size: 38px; font-weight: 700; line-height: 1; color: #f2c14e; letter-spacing: .5px; }
+  .gold-cap { font-size: 13px; color: var(--muted); }
+  .gold-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .gold-last { flex: 1 0 100%; font-size: 12.5px; color: var(--text-2); }
+  .gl-run { color: var(--accent); }
+  .gl-good { color: var(--ok); }
+  .gl-bad { color: var(--danger); }
+  .gl-dim { color: var(--muted); }
+  .gold-note { flex: 1 0 100%; font-size: 12.5px; color: var(--warn); }
+
+  .g-h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin: 22px 2px 10px; letter-spacing: .01em; }
+  .g-list {
+    border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden;
+    background: var(--panel);
+  }
+  .g-row {
+    display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 12px;
+    padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 14px;
+  }
+  .g-row:last-child { border-bottom: 0; }
+  .g-row:hover { background: var(--panel-2); }
+  .g-row.shop { grid-template-columns: 1fr auto auto; }
+  .g-row.done { opacity: .72; }
+  .g-list.done .g-row { padding: 8px 14px; }
+  .g-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .g-title { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .g-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .g-prog { font-size: 12px; color: var(--muted); }
+  .g-rew { text-align: right; font-weight: 600; color: #f2c14e; }
+  .g-price { font-weight: 600; color: #f2c14e; }
+  .g-state { font-size: 12px; color: var(--muted); text-align: right; }
+  .g-state.s-available { color: var(--ok); }
+  .g-state.s-ready { color: var(--warn); }
+  .g-state.s-done { color: var(--muted); }
+  .g-state.s-locked { color: var(--muted); opacity: .8; }
+  .g-row.shop .g-state { color: var(--muted); }
+  .g-row.shop.enough .g-state { color: var(--ok); }
+  .g-empty {
+    font-size: 13px; color: var(--muted); border: 1px dashed var(--line-2);
+    border-radius: var(--r-md); padding: 14px 16px;
+  }
+  .g-note { font-size: 12.5px; color: var(--muted); margin: 10px 2px 0; line-height: 1.5; }
+  .g-hint { font-size: 12px; color: var(--muted); margin: 18px 2px 0; }
+
+  @media (max-width: 700px) {
+    .g-row .g-prog { display: none; }
+    .g-state { min-width: 76px; }
+  }
+</style>

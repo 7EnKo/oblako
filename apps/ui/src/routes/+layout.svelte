@@ -378,6 +378,7 @@
     $derived(rel === '/favorites' ? 'favorites' :
     rel === '/trash' ? 'trash' :
     rel === '/convert' ? 'convert' :
+    rel === '/gold' ? 'gold' :
     rel.indexOf('/search') === 0 ? 'search' :
     rel.indexOf('/share') === 0 ? 'share' :
     rel.indexOf('/ai') === 0 ? 'ai' : 'files');
@@ -514,6 +515,9 @@
     </a>
     <a class="nav-item" class:on={route.name === 'convert'} href={base + '/convert'}>
       <span class="ico">🔁</span> Преобразовать
+    </a>
+    <a class="nav-item" class:on={route.name === 'gold'} href={base + '/gold'}>
+      <span class="ico">🪙</span> Gold
     </a>
 
     {#if route.name === 'ai' && $msgNav}
