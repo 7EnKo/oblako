@@ -13,9 +13,11 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 import urllib.parse
@@ -418,6 +420,164 @@ def quotas_now(d=None):
     return out
 
 
+# ---------- Gold: баланс, задания, сбор ----------
+
+GOLD_BIN = '/usr/local/bin/tb-gold.py'
+GOLD_AUTO = '/etc/nginx/tb-gold-auto.json'
+GOLD_RUN_DIR = '/var/lib/tb-gold'
+GOLD_TTL = 60
+GOLD_CACHE = {}
+
+
+def gold_accounts():
+    d = load()
+    return {str(a.get('id')): a for a in (d.get('accounts') or []) if a}
+
+
+def gold_auto_read():
+    try:
+        with open(GOLD_AUTO, encoding='utf-8') as f:
+            d = json.load(f)
+        return {str(k): bool(v) for k, v in d.items()} if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def gold_auto_write(flags):
+    tmp = GOLD_AUTO + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(flags, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, GOLD_AUTO)
+
+
+def gold_running(acc_id):
+    try:
+        age = time.time() - os.path.getmtime(os.path.join(GOLD_RUN_DIR, '%s.run' % acc_id))
+        return age < 600
+    except Exception:
+        return False
+
+
+def gold_info(acc_id, force=False):
+    """Сведения о Gold: баланс, задания, магазин. Собирает отдельный
+    сборщик, поэтому ответ держим минуту и не дёргаем его на каждую
+    перерисовку страницы."""
+    key = str(acc_id)
+    now = time.time()
+    hit = GOLD_CACHE.get(key)
+    if hit and not force and now - hit[0] < GOLD_TTL:
+        out = dict(hit[1])
+    else:
+        try:
+            p = subprocess.run([sys.executable, GOLD_BIN, '--account', key, '--info'],
+                               capture_output=True, text=True, timeout=75)
+            lines = [x for x in (p.stdout or '').strip().splitlines() if x.strip()]
+            out = json.loads(lines[-1]) if lines else {'ok': False, 'error': 'сборщик ничего не ответил'}
+        except Exception as e:
+            out = {'ok': False, 'error': 'сведения о Gold сейчас недоступны: %s' % str(e)[:120]}
+        if out.get('ok'):
+            GOLD_CACHE[key] = (now, dict(out))
+    out['id'] = key
+    out['auto'] = gold_auto_read().get(key, False)
+    out['running'] = gold_running(key)
+    try:
+        with open(os.path.join(GOLD_RUN_DIR, 'state.json'), encoding='utf-8') as f:
+            st = json.load(f)
+        out['last'] = st.get(key)
+    except Exception:
+        out['last'] = out.get('last')
+    return out
+
+
+def gold_start(acc_id):
+    """Запускаем сбор в отдельном ходе: страница не ждёт его конца."""
+    key = str(acc_id)
+    if key not in gold_accounts():
+        return False, 'аккаунт не найден'
+    if gold_running(key):
+        return True, 'сбор уже идёт'
+    try:
+        os.makedirs(GOLD_RUN_DIR, exist_ok=True)
+        with open(os.path.join(GOLD_RUN_DIR, '%s.run' % key), 'w') as f:
+            f.write('started')
+    except Exception:
+        pass
+    try:
+        subprocess.Popen([sys.executable, GOLD_BIN, '--account', key],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        return False, 'не удалось запустить сбор: %s' % str(e)[:120]
+    return True, ''
+
+
+# ---------- Gem Merge: автоматизация игры ----------
+
+GM_BIN = '/opt/tbgold/venv/bin/python'
+GM_SCRIPT = '/opt/tbgold/gm_auto.py'
+GM_STATE = '/var/lib/tb-gold/gemmerge.json'
+GM_LOG = '/var/lib/tb-gold/gemmerge.log'
+
+
+def gm_pids():
+    try:
+        p = subprocess.run(['pgrep', '-f', 'gm_auto.py'], capture_output=True,
+                           text=True, timeout=5)
+        return [int(x) for x in p.stdout.split() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def gm_status():
+    out = {'running': bool(gm_pids())}
+    try:
+        with open(GM_STATE, encoding='utf-8') as f:
+            out['state'] = json.load(f)
+    except Exception:
+        out['state'] = None
+    try:
+        with open(GM_LOG, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 4000))
+            out['log'] = f.read().decode('utf-8', 'ignore').splitlines()[-12:]
+    except Exception:
+        out['log'] = []
+    return out
+
+
+def gm_start():
+    if gm_pids():
+        return True, ''
+    if not os.path.exists(GM_SCRIPT):
+        return False, 'скрипт автоматизации не установлен'
+    try:
+        env = dict(os.environ)
+        env['HOME'] = '/var/lib/tb-gold'
+        env['ANDROID_USER_HOME'] = '/var/lib/tb-gold/.android'
+        env['PATH'] = '/usr/local/bin:/usr/bin:/bin:' + (env.get('PATH') or '')
+        os.makedirs('/var/lib/tb-gold/.android', exist_ok=True)
+        with open(GM_LOG, 'a') as lf:
+            subprocess.Popen([GM_BIN, GM_SCRIPT], stdin=subprocess.DEVNULL,
+                             stdout=lf, stderr=subprocess.STDOUT, env=env,
+                             start_new_session=True)
+    except Exception as e:
+        return False, 'не удалось запустить: %s' % str(e)[:120]
+    return True, ''
+
+
+def gm_stop():
+    pids = gm_pids()
+    if not pids:
+        return True, ''
+    try:
+        for p in pids:
+            os.kill(p, signal.SIGTERM)
+    except Exception as e:
+        return False, str(e)[:120]
+    return True, ''
+
+
 def _same_origin(srv):
     """Пришёл ли запрос с той же страницы, что и наш сервер.
 
@@ -479,6 +639,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {'ok': True})
         elif path == '/quota':
             self._send(200, {'ok': True, 'quotas': quotas_now()})
+        elif path == '/gold':
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            acc = (qs.get('acc') or [''])[0].strip()
+            if not acc:
+                acc = load().get('active') or ''
+            if acc not in gold_accounts():
+                self._send(400, {'ok': False, 'error': 'аккаунт не найден'})
+                return
+            force = (qs.get('fresh') or [''])[0] == '1'
+            self._send(200, gold_info(acc, force=force))
+        elif path == '/gemmerge':
+            self._send(200, gm_status())
         else:
             self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
 
@@ -486,7 +658,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split('?')[0].rstrip('/')
         data = self._body()
         # Любой меняющий состояние запрос принимаем только со своей страницы.
-        if path in ('/add', '/active', '/rename', '/remove') and not _same_origin(self):
+        if path in ('/add', '/active', '/rename', '/remove', '/gold/run', '/gold/auto',
+                    '/gemmerge/start', '/gemmerge/stop') and not _same_origin(self):
             self._send(403, {'ok': False, 'error': 'запрос отклонён: не удалось подтвердить источник'})
             return
         with LOCK:
@@ -522,6 +695,26 @@ class Handler(BaseHTTPRequestHandler):
                 if ok:
                     sync()
                 self._send(200 if ok else 400, public_list() if ok else {'ok': False, 'error': err})
+            elif path == '/gold/run':
+                acc = str(data.get('acc') or '').strip() or str(load().get('active') or '')
+                ok, err = gold_start(acc)
+                GOLD_CACHE.pop(acc, None)
+                self._send(200 if ok else 400, {'ok': ok, 'note': err, 'error': '' if ok else err})
+            elif path == '/gold/auto':
+                acc = str(data.get('acc') or '').strip() or str(load().get('active') or '')
+                if acc not in gold_accounts():
+                    self._send(400, {'ok': False, 'error': 'аккаунт не найден'})
+                    return
+                flags = gold_auto_read()
+                flags[acc] = bool(data.get('on'))
+                gold_auto_write(flags)
+                self._send(200, {'ok': True, 'auto': flags[acc]})
+            elif path == '/gemmerge/start':
+                ok, err = gm_start()
+                self._send(200 if ok else 400, {'ok': ok, 'note': err, 'error': '' if ok else err})
+            elif path == '/gemmerge/stop':
+                ok, err = gm_stop()
+                self._send(200 if ok else 400, {'ok': ok, 'note': err, 'error': '' if ok else err})
             else:
                 self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
 

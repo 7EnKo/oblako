@@ -22,6 +22,12 @@
   let timer = null;
   let ticks = 0;
 
+  /* Gem Merge: автоматизация игры на эмуляторе. */
+  let gem = $state(null);
+  let gemBusy = $state(false);
+  let gemNote = $state('');
+  let gemTimer = null;
+
   const STATE_LABEL = {
     ready: 'награда готова',
     available: 'доступно',
@@ -109,8 +115,34 @@
 
   let last = $derived(st && st.last ? st.last : null);
 
-  onMount(() => { load(false); });
-  onDestroy(stopWatch);
+  /* Состояние Gem Merge спрашиваем раз в пять секунд: идёт ли прогон,
+     счёт, уровень, сколько камней на поле и хвост журнала. */
+  async function loadGem() {
+    try { gem = await gold.gemStatus(); } catch (e) { /* попробуем ещё раз через пять секунд */ }
+  }
+
+  async function gemToggle(on) {
+    if (gemBusy) return;
+    gemBusy = true;
+    gemNote = '';
+    try {
+      if (on) await gold.gemStart(); else await gold.gemStop();
+      await loadGem();
+    } catch (e) {
+      gemNote = (e && e.message) || 'Не удалось переключить игру.';
+    }
+    gemBusy = false;
+  }
+
+  function atTime(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(Number(ts) * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch (e) { return ''; }
+  }
+
+  onMount(() => { load(false); loadGem(); gemTimer = setInterval(loadGem, 5000); });
+  onDestroy(() => { stopWatch(); if (gemTimer) clearInterval(gemTimer); });
 </script>
 
 <div class="bar">
@@ -168,6 +200,47 @@
     </div>
 
     {#if note}<div class="gold-note">{note}</div>{/if}
+  </div>
+
+  <h2 class="g-h2">Gem Merge — игра на эмуляторе</h2>
+  <div class="gm-card">
+    <div class="gm-top">
+      <span class="gm-dot" class:live={gem && gem.running} aria-hidden="true"></span>
+      <span class="gm-status">
+        {#if !gem}Спрашиваем состояние…
+        {:else if gem.running}{(gem.state && gem.state.status) || 'идёт'}
+        {:else}остановлено{/if}
+      </span>
+      {#if gem && gem.state && gem.state.ts}
+        <span class="gm-ts">обновлено {atTime(gem.state.ts)}</span>
+      {/if}
+      <span class="gm-spacer"></span>
+      <button class="btn primary" onclick={() => gemToggle(true)} disabled={gemBusy || (gem && gem.running)}>
+        {gem && gem.running ? 'Игра идёт' : 'Запустить'}
+      </button>
+      <button class="chip" onclick={() => gemToggle(false)} disabled={gemBusy || !(gem && gem.running)}>Остановить</button>
+    </div>
+
+    {#if gem && gem.state}
+      <div class="gm-stats">
+        <div class="gm-stat"><span class="gm-v">{gem.state.score ?? '—'}</span><span class="gm-k">счёт</span></div>
+        <div class="gm-stat"><span class="gm-v">{gem.state.level ?? '—'}</span><span class="gm-k">уровень</span></div>
+        <div class="gm-stat"><span class="gm-v">{gem.state.cleared ?? 0}</span><span class="gm-k">уровней пройдено</span></div>
+        <div class="gm-stat"><span class="gm-v">{gem.state.fruits ?? '—'}</span><span class="gm-k">камней на поле</span></div>
+        <div class="gm-stat"><span class="gm-v">{gem.state.mode === 'fill' ? 'наполняем поле' : 'играем'}</span><span class="gm-k">режим</span></div>
+      </div>
+    {/if}
+
+    {#if gemNote}<div class="gold-note">{gemNote}</div>{/if}
+
+    {#if gem && gem.log && gem.log.length}
+      <pre class="gm-log">{gem.log.join('\n')}</pre>
+    {/if}
+
+    <div class="gm-hint">
+      Игра идёт в самом приложении TeraBox на эмуляторе: скрипт сам начинает партию, проходит уровни и забирает награду Gold.
+      Если поверх всплывает реклама — приложение перезапускается, прогресс игры сохраняется.
+    </div>
   </div>
 
   <h2 class="g-h2">Что можно собрать</h2>
@@ -294,6 +367,35 @@
   }
   .g-note { font-size: 12.5px; color: var(--muted); margin: 10px 2px 0; line-height: 1.5; }
   .g-hint { font-size: 12px; color: var(--muted); margin: 18px 2px 0; }
+
+  .gm-card {
+    border: 1px solid var(--line); border-radius: var(--r-lg);
+    background: var(--panel); padding: 14px 16px 16px;
+  }
+  .gm-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .gm-dot {
+    width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: 0 0 auto;
+  }
+  .gm-dot.live { background: var(--ok); box-shadow: 0 0 0 4px #22c55e2a; }
+  .gm-status { font-size: 13.5px; color: var(--text-2); }
+  .gm-ts { font-size: 12px; color: var(--muted); }
+  .gm-spacer { flex: 1 1 auto; }
+  .gm-stats { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .gm-stat {
+    display: flex; flex-direction: column; gap: 2px; min-width: 96px;
+    padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--r-md);
+    background: var(--panel-2);
+  }
+  .gm-v { font-size: 18px; font-weight: 600; color: var(--text); line-height: 1.15; }
+  .gm-k { font-size: 11.5px; color: var(--muted); }
+  .gm-log {
+    margin: 12px 0 0; padding: 10px 12px; max-height: 168px; overflow: auto;
+    border: 1px solid var(--line); border-radius: var(--r-md);
+    background: #0b0f14; color: var(--text-2);
+    font: 11.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre;
+  }
+  .gm-hint { font-size: 12px; color: var(--muted); margin-top: 12px; line-height: 1.5; }
 
   @media (max-width: 700px) {
     .g-row .g-prog { display: none; }

@@ -54,3 +54,22 @@ export function run(acc) {
 export function setAuto(on, acc) {
   return act('/gold/auto', { acc: accId(acc), on: !!on });
 }
+
+/* Автоматизация игры Gem Merge на эмуляторе: состояние, запуск, остановка. */
+export async function gemStatus() {
+  const res = await fetch('/tbaccounts/gemmerge', {
+    credentials: 'same-origin', cache: 'no-store'
+  });
+  let d = null;
+  try { d = await res.json(); } catch (e) { d = null; }
+  if (!res.ok || !d) throw new Error('состояние игры сейчас недоступно');
+  return d;
+}
+
+export function gemStart() {
+  return act('/gemmerge/start', {});
+}
+
+export function gemStop() {
+  return act('/gemmerge/stop', {});
+}

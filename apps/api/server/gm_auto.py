@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Автоматизация игры Gem Merge в приложении TeraBox (через эмулятор).
+
+Читает состояние сцены через webview devtools, кликает по координатам.
+Пишет прогресс в /var/lib/tb-gold/gemmerge.json, лог — в stdout.
+"""
+
+import json, os, re, time, urllib.request, sys, subprocess
+import websocket
+
+ADB = "/opt/android/sdk/platform-tools/adb"
+PORT = "9225"
+S = 1080.0 / 640.0          # design px -> device px
+WIN_H = 1307.6844783715014  # visible design height
+STATE_FILE = "/var/lib/tb-gold/gemmerge.json"
+FILL_AFTER = 5              # столько уровней обычной игрой, потом сыпать в центр до Game Over
+
+def sh(args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=90).stdout
+
+def adb(*a):
+    return sh([ADB] + list(a))
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+def save_state(**kw):
+    kw.setdefault("ts", int(time.time()))
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(kw, f, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+def forward():
+    pid = adb("shell", "pidof", "com.dubox.drive").strip()
+    if not pid:
+        return None
+    adb("forward", "tcp:" + PORT, "localabstract:webview_devtools_remote_" + pid)
+    return pid
+
+def targets():
+    try:
+        return json.load(urllib.request.urlopen("http://127.0.0.1:%s/json/list" % PORT, timeout=10))
+    except Exception as e:
+        return []
+
+def connect(match):
+    for t in targets():
+        if t.get("type") == "page" and match in (t.get("url") or ""):
+            ws = websocket.create_connection(t["webSocketDebuggerUrl"], timeout=40)
+            return Cdp(ws)
+    return None
+
+class Cdp:
+    def __init__(self, ws):
+        self.ws = ws
+        self.mid = 0
+    def ev(self, expr):
+        self.mid += 1
+        self.ws.send(json.dumps({"id": self.mid, "method": "Runtime.evaluate", "params": {"expression": expr, "returnByValue": True}}))
+        while True:
+            m = json.loads(self.ws.recv())
+            if m.get("id") == self.mid:
+                return m.get("result", {}).get("result", {}).get("value")
+
+STATE_JS = """(() => { try {
+  const scene = cc.director.getScene();
+  const canvas = scene.getChildByName('Canvas');
+  const gm = canvas.getChildByName('GameMain');
+  const cb = gm.getChildByName('colliderBox');
+  const comp = (cb._components || []).find(c => 'currentLevel' in c);
+  const fs = [];
+  cb.children.forEach(n => { const fc = (n._components || []).find(c => 'id' in c); if (fc) fs.push({x: Math.round(n.x), y: Math.round(n.y), id: fc.id}); });
+  const labels = [];
+  const walk = (n) => { const lbl = (n._components || []).find(c => c && typeof c.string === 'string'); if (lbl && lbl.string.trim() && n.activeInHierarchy) { const wp = n.convertToWorldSpaceAR(cc.v2(0, 0)); labels.push({t: lbl.string.trim().slice(0, 40), n: n.name, x: Math.round(wp.x), y: Math.round(wp.y)}); } n.children.forEach(walk); };
+  walk(canvas);
+  const cur = comp.currentFruit;
+  let curId = null;
+  if (cur) { const fc = (cur._components || []).find(c => 'id' in c); curId = fc ? fc.id : null; }
+  return JSON.stringify({score: comp.score, cur: cur ? {x: Math.round(cur.x), id: curId} : null, fruits: fs, labels: labels.slice(0, 60), failed: !!comp.isGameFailed});
+} catch (e) { return JSON.stringify({err: String(e)}); } })()"""
+
+def state(c):
+    v = c.ev(STATE_JS)
+    try:
+        return json.loads(v)
+    except Exception:
+        return {"err": v}
+
+def tap_world(c, wx, wy):
+    px = int(round(wx * S))
+    py = int(round((WIN_H - wy) * S))
+    adb("shell", "input", "tap", str(px), str(py))
+    return px, py
+
+def ad_on_top():
+    out = adb("shell", "dumpsys", "activity", "activities")
+    for line in out.splitlines():
+        if "mResumedActivity" in line:
+            return "AppLovin" in line
+    return False
+
+def resume():
+    log("реклама поверх игры — перезапускаем приложение")
+    adb("shell", "am", "force-stop", "com.dubox.drive")
+    time.sleep(1)
+    adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d",
+        "terabox://h5?url=https%3A%2F%2Fwww.terabox.com%2Fwap%2Fcommercial%2Ftaskcenter", "com.dubox.drive")
+    time.sleep(16)
+    forward()
+    time.sleep(2)
+    c = connect("taskcenter")
+    if not c:
+        log("после перезапуска не нашли список заданий")
+        return None
+    js = "(() => { const b=[...document.querySelectorAll('button')].filter(x=>x.textContent.trim()==='Play'); if(b[1]){b[1].click(); return 'ok';} return 'nobtn'; })()"
+    log("снова открываем игру:", c.ev(js))
+    time.sleep(14)
+    g = connect("gemmerge")
+    if not g:
+        log("после перезапуска игра не открылась")
+        return None
+    return g
+
+def pick(st):
+    cur = st.get("cur") or {}
+    cid = cur.get("id")
+    fs = st.get("fruits") or []
+    cands = [-180, -135, -90, -45, 0, 45, 90, 135, 180]
+    best, bestv = 0, 1e9
+    for cx in cands:
+        v = 0.0
+        for f in fs:
+            d = abs(f["x"] - cx)
+            if f["id"] == cid:
+                v -= 1000 - d
+            else:
+                v += max(0, 110 - d)
+        if v < bestv:
+            best, bestv = cx, v
+    return best
+
+def drop_at(tx):
+    px = int(round((tx + 320.0) * S))
+    adb("shell", "input", "tap", str(px), "1100")
+
+def level_no(labels):
+    for l in labels:
+        if l.get("n") == "levelFrom":
+            try:
+                return int(l.get("t"))
+            except Exception:
+                pass
+    return None
+
+def main():
+    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 100000
+    forward()
+    cdp = connect("gemmerge")
+    if not cdp:
+        cdp = resume()
+    if not cdp:
+        log("не удалось подключиться к игре")
+        save_state(status="нет связи с игрой", running=False)
+        return
+    cleared = 0          # сколько уровней пройдено в этом забеге
+    mode = "play"        # play | fill
+    save_state(status="запуск", cleared=0, mode=mode, score=None, level=None, fruits=0)
+    for i in range(rounds):
+        if ad_on_top():
+            save_state(status="реклама — перезапуск приложения", cleared=cleared, mode=mode)
+            cdp = resume()
+            if not cdp:
+                log("перезапуск приложения не помог")
+                time.sleep(10)
+                cdp = None
+                continue
+            continue
+        if cdp is None:
+            forward()
+            cdp = connect("gemmerge") or resume()
+            if not cdp:
+                time.sleep(5)
+                continue
+        try:
+            st = state(cdp)
+        except Exception as e:
+            log("обрыв связи с игрой:", str(e)[:60])
+            try:
+                cdp.ws.close()
+            except Exception:
+                pass
+            cdp = None
+            time.sleep(3)
+            continue
+        if "err" in st:
+            log("состояние сцены не прочиталось:", str(st["err"])[:80])
+            time.sleep(2)
+            continue
+        labels = {l["t"]: l for l in st.get("labels", [])}
+        lv = level_no(st.get("labels", []))
+        fruits = len(st.get("fruits") or [])
+
+        def report(status="идёт", **kw):
+            d = dict(status=status, score=st.get("score"), level=lv, fruits=fruits,
+                     cleared=cleared, mode=mode)
+            d.update(kw)
+            save_state(**d)
+
+        if "Confirm" in labels or "OK" in labels:
+            key = "Confirm" if "Confirm" in labels else "OK"
+            l = labels[key]
+            log("окно на экране: нажимаем", key, tap_world(cdp, l["x"], l["y"]))
+            report(status="диалог: " + key)
+            time.sleep(3)
+            continue
+        if "Start Game" in labels:
+            l = labels["Start Game"]
+            log("начинаем партию", tap_world(cdp, l["x"], l["y"]))
+            cleared = 0
+            mode = "play"
+            report(status="новая игра")
+            time.sleep(3)
+            continue
+        if "Next Level" in labels:
+            l = labels["Next Level"]
+            log("уровень пройден, идём дальше", tap_world(cdp, l["x"], l["y"]))
+            cleared += 1
+            mode = "fill" if cleared >= FILL_AFTER else "play"
+            report(status="уровень пройден")
+            time.sleep(3)
+            continue
+        if "Restart" in labels:
+            l = labels["Restart"]
+            log("окно на экране: перезапускаем партию", tap_world(cdp, l["x"], l["y"]))
+            report(status="перезапуск партии")
+            time.sleep(3)
+            continue
+        if not st.get("cur"):
+            log("ждём новый камешек")
+            report(status="нет текущего камешка")
+            time.sleep(3)
+            continue
+        tx = pick(st) if mode == "play" else 0
+        drop_at(tx)
+        if i % 5 == 0:
+            log("бросок %d · счёт %s · камней %s · в точку %s · режим %s · пройдено %d" % (i, st.get("score"), fruits, tx, "наполняем" if mode == "fill" else "играем", cleared))
+        report()
+        time.sleep(1.8)
+    log("круги закончились")
+    save_state(status="остановлено", score=None, level=None, fruits=0, cleared=cleared, mode=mode, running=False)
+
+if __name__ == "__main__":
+    main()
