@@ -517,6 +517,46 @@ GM_BIN = '/opt/tbgold/venv/bin/python'
 GM_SCRIPT = '/opt/tbgold/gm_auto.py'
 GM_STATE = '/var/lib/tb-gold/gemmerge.json'
 GM_LOG = '/var/lib/tb-gold/gemmerge.log'
+GM_WANT = '/var/lib/tb-gold/gemmerge.want'
+GM_ACC = '/var/lib/tb-gold/gemmerge.acc'
+
+
+def gm_acc():
+    """Аккаунт, под которым идёт игра на эмуляторе."""
+    try:
+        with open(GM_ACC, encoding='utf-8') as f:
+            v = f.read().strip()
+        if v:
+            return v
+    except Exception:
+        pass
+    try:
+        for a in load().get('accounts') or []:
+            if 'естов' in (a.get('label') or ''):
+                return str(a.get('id') or '')
+    except Exception:
+        pass
+    return ''
+
+
+def gm_want_read():
+    """Выбранный вручную режим игры: play, fill или auto."""
+    try:
+        with open(GM_WANT, encoding='utf-8') as f:
+            v = f.read().strip()
+        return v if v in ('play', 'fill') else 'auto'
+    except Exception:
+        return 'auto'
+
+
+def gm_want_write(mode):
+    try:
+        tmp = GM_WANT + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(mode)
+        os.replace(tmp, GM_WANT)
+    except Exception:
+        pass
 
 
 def gm_pids():
@@ -529,7 +569,7 @@ def gm_pids():
 
 
 def gm_status():
-    out = {'running': bool(gm_pids())}
+    out = {'running': bool(gm_pids()), 'acc': gm_acc(), 'want': gm_want_read()}
     try:
         with open(GM_STATE, encoding='utf-8') as f:
             out['state'] = json.load(f)
@@ -659,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
         data = self._body()
         # Любой меняющий состояние запрос принимаем только со своей страницы.
         if path in ('/add', '/active', '/rename', '/remove', '/gold/run', '/gold/auto',
-                    '/gemmerge/start', '/gemmerge/stop') and not _same_origin(self):
+                    '/gemmerge/start', '/gemmerge/stop', '/gemmerge/mode') and not _same_origin(self):
             self._send(403, {'ok': False, 'error': 'запрос отклонён: не удалось подтвердить источник'})
             return
         with LOCK:
@@ -715,6 +755,13 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/gemmerge/stop':
                 ok, err = gm_stop()
                 self._send(200 if ok else 400, {'ok': ok, 'note': err, 'error': '' if ok else err})
+            elif path == '/gemmerge/mode':
+                mode = str(data.get('mode') or 'auto').strip()
+                if mode not in ('auto', 'play', 'fill'):
+                    self._send(400, {'ok': False, 'error': 'неизвестный режим'})
+                    return
+                gm_want_write(mode)
+                self._send(200, {'ok': True, 'want': gm_want_read()})
             else:
                 self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
 

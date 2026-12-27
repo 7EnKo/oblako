@@ -14,6 +14,7 @@ PORT = "9225"
 S = 1080.0 / 640.0          # design px -> device px
 WIN_H = 1307.6844783715014  # visible design height
 STATE_FILE = "/var/lib/tb-gold/gemmerge.json"
+WANT_FILE = "/var/lib/tb-gold/gemmerge.want"
 FILL_AFTER = 5              # столько уровней обычной игрой, потом сыпать в центр до Game Over
 
 def sh(args):
@@ -34,6 +35,23 @@ def save_state(**kw):
         os.replace(tmp, STATE_FILE)
     except Exception:
         pass
+
+def want_mode():
+    try:
+        with open(WANT_FILE, encoding="utf-8") as f:
+            v = f.read().strip()
+        return v if v in ("play", "fill") else "auto"
+    except Exception:
+        return "auto"
+
+
+def set_want(mode):
+    try:
+        with open(WANT_FILE, "w", encoding="utf-8") as f:
+            f.write(mode)
+    except Exception:
+        pass
+
 
 def forward():
     pid = adb("shell", "pidof", "com.dubox.drive").strip()
@@ -204,10 +222,16 @@ def main():
         labels = {l["t"]: l for l in st.get("labels", [])}
         lv = level_no(st.get("labels", []))
         fruits = len(st.get("fruits") or [])
+        want = want_mode()
+        new_mode = want if want != "auto" else ("fill" if cleared >= FILL_AFTER else "play")
+        if new_mode != mode:
+            log("режим:", "наполняем поле" if new_mode == "fill" else "играем",
+                "— выбран вручную" if want != "auto" else "— по счёту уровней")
+            mode = new_mode
 
         def report(status="идёт", **kw):
             d = dict(status=status, score=st.get("score"), level=lv, fruits=fruits,
-                     cleared=cleared, mode=mode)
+                     cleared=cleared, mode=mode, want=want_mode())
             d.update(kw)
             save_state(**d)
 
@@ -223,6 +247,7 @@ def main():
             log("начинаем партию", tap_world(cdp, l["x"], l["y"]))
             cleared = 0
             mode = "play"
+            set_want("auto")
             report(status="новая игра")
             time.sleep(3)
             continue
@@ -230,7 +255,6 @@ def main():
             l = labels["Next Level"]
             log("уровень пройден, идём дальше", tap_world(cdp, l["x"], l["y"]))
             cleared += 1
-            mode = "fill" if cleared >= FILL_AFTER else "play"
             report(status="уровень пройден")
             time.sleep(3)
             continue

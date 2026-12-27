@@ -73,3 +73,9 @@ export function gemStart() {
 export function gemStop() {
   return act('/gemmerge/stop', {});
 }
+
+/* Режим игры: auto — сам переходит на «наполняем поле» после пяти
+   пройденных уровней, play — играть, fill — сыпать в центр. */
+export function gemMode(mode) {
+  return act('/gemmerge/mode', { mode });
+}

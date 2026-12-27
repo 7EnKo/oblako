@@ -134,6 +134,19 @@
     gemBusy = false;
   }
 
+  async function gemMode(m) {
+    if (gemBusy) return;
+    gemBusy = true;
+    gemNote = '';
+    try {
+      await gold.gemMode(m);
+      await loadGem();
+    } catch (e) {
+      gemNote = (e && e.message) || 'Не удалось переключить режим.';
+    }
+    gemBusy = false;
+  }
+
   function atTime(ts) {
     if (!ts) return '';
     try {
@@ -202,6 +215,7 @@
     {#if note}<div class="gold-note">{note}</div>{/if}
   </div>
 
+  {#if gem && String(gem.acc) === String(st.id)}
   <h2 class="g-h2">Gem Merge — игра на эмуляторе</h2>
   <div class="gm-card">
     <div class="gm-top">
@@ -227,7 +241,13 @@
         <div class="gm-stat"><span class="gm-v">{gem.state.level ?? '—'}</span><span class="gm-k">уровень</span></div>
         <div class="gm-stat"><span class="gm-v">{gem.state.cleared ?? 0}</span><span class="gm-k">уровней пройдено</span></div>
         <div class="gm-stat"><span class="gm-v">{gem.state.fruits ?? '—'}</span><span class="gm-k">камней на поле</span></div>
-        <div class="gm-stat"><span class="gm-v">{gem.state.mode === 'fill' ? 'наполняем поле' : 'играем'}</span><span class="gm-k">режим</span></div>
+        <div class="gm-stat"><span class="gm-v">{gem.state.mode === 'fill' ? 'наполняем поле' : 'играем'}</span><span class="gm-k">сейчас</span></div>
+      </div>
+      <div class="gm-modes">
+        <span class="gm-modes-cap">Режим{gem.want === 'auto' ? ' (авто: наполняем после 5 уровней)' : ' — выбран вручную, до конца партии'}:</span>
+        <button class="chip" class:on={gem.want === 'auto'} onclick={() => gemMode('auto')} disabled={gemBusy}>Авто</button>
+        <button class="chip" class:on={gem.want === 'play'} onclick={() => gemMode('play')} disabled={gemBusy}>Играем</button>
+        <button class="chip" class:on={gem.want === 'fill'} onclick={() => gemMode('fill')} disabled={gemBusy}>Наполняем поле</button>
       </div>
     {/if}
 
@@ -242,6 +262,7 @@
       Если поверх всплывает реклама — приложение перезапускается, прогресс игры сохраняется.
     </div>
   </div>
+  {/if}
 
   <h2 class="g-h2">Что можно собрать</h2>
   {#if !todo.length}
@@ -396,6 +417,12 @@
     white-space: pre;
   }
   .gm-hint { font-size: 12px; color: var(--muted); margin-top: 12px; line-height: 1.5; }
+  .gm-modes { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .gm-modes-cap { font-size: 12px; color: var(--muted); }
+
+  @media (max-width: 700px) {
+    .gm-modes-cap { flex: 1 0 100%; }
+  }
 
   @media (max-width: 700px) {
     .g-row .g-prog { display: none; }
