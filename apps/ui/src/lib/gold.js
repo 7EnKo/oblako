@@ -79,3 +79,9 @@ export function gemStop() {
 export function gemMode(mode) {
   return act('/gemmerge/mode', { mode });
 }
+
+/* Сколько партий в день играть: после этого платформа платит 1 Gold
+   за уровень вместо 3, поэтому дальше скрипт сам останавливается. */
+export function gemLimit(limit) {
+  return act('/gemmerge/limit', { limit: Number(limit) });
+}

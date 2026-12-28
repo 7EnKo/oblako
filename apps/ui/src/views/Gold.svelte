@@ -122,6 +122,9 @@
 
   let last = $derived(st && st.last ? st.last : null);
 
+  /* Дневной предел партий исчерпан: платформа платит по 1 Gold за уровень. */
+  let gemDailyFull = $derived(!!(gem && gem.daily && (gem.daily.cut || (gem.daily.games || 0) >= (gem.limit || 11))));
+
   /* Состояние Gem Merge спрашиваем раз в пять секунд: идёт ли прогон,
      счёт, уровень, сколько камней на поле и хвост журнала. */
   async function loadGem() {
@@ -150,6 +153,21 @@
       await loadGem();
     } catch (e) {
       gemNote = (e && e.message) || 'Не удалось переключить режим.';
+    }
+    gemBusy = false;
+  }
+
+  async function gemLimit(n) {
+    if (gemBusy) return;
+    const v = Math.round(Number(n));
+    if (!(v >= 1 && v <= 200)) { gemNote = 'Число партий — от 1 до 200.'; return; }
+    gemBusy = true;
+    gemNote = '';
+    try {
+      await gold.gemLimit(v);
+      await loadGem();
+    } catch (e) {
+      gemNote = (e && e.message) || 'Не удалось сохранить число партий.';
     }
     gemBusy = false;
   }
@@ -253,6 +271,7 @@
       <span class="gm-status">
         {#if !gem}Спрашиваем состояние…
         {:else if gem.running}{(gem.state && gem.state.status) || 'идёт'}
+        {:else if gemDailyFull}дневной предел — до завтра
         {:else}остановлено{/if}
       </span>
       {#if gem && gem.state && gem.state.ts}
@@ -278,6 +297,19 @@
         <button class="chip" class:on={gem.want === 'auto'} onclick={() => gemMode('auto')} disabled={gemBusy}>Авто</button>
         <button class="chip" class:on={gem.want === 'play'} onclick={() => gemMode('play')} disabled={gemBusy}>Играем</button>
         <button class="chip" class:on={gem.want === 'fill'} onclick={() => gemMode('fill')} disabled={gemBusy}>Наполняем поле</button>
+      </div>
+    {/if}
+
+    {#if gem && gem.daily}
+      <div class="gm-daily" class:full={gemDailyFull}>
+        Сегодня: <b>{gem.daily.games || 0}</b> из {gem.limit || 11} партий · <b>{gem.daily.gold || 0}</b> Gold
+        {#if gemDailyFull}· предел на день — дальше платят по 1 Gold за уровень{/if}
+      </div>
+      <div class="gm-modes">
+        <span class="gm-modes-cap">Партий в день:</span>
+        {#each [8, 11, 15, 20] as n (n)}
+          <button class="chip" class:on={(gem.limit || 11) === n} onclick={() => gemLimit(n)} disabled={gemBusy}>{n}</button>
+        {/each}
       </div>
     {/if}
 
@@ -468,6 +500,9 @@
   .gm-hint { font-size: 12px; color: var(--muted); margin-top: 12px; line-height: 1.5; }
   .gm-modes { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
   .gm-modes-cap { font-size: 12px; color: var(--muted); }
+  .gm-daily { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+  .gm-daily b { color: var(--text); }
+  .gm-daily.full { color: #c9761a; }
   .gm-screentog { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
   .gm-screen { margin-top: 10px; }
   .gm-screen img {

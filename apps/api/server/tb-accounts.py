@@ -519,6 +519,9 @@ GM_STATE = '/var/lib/tb-gold/gemmerge.json'
 GM_LOG = '/var/lib/tb-gold/gemmerge.log'
 GM_WANT = '/var/lib/tb-gold/gemmerge.want'
 GM_ACC = '/var/lib/tb-gold/gemmerge.acc'
+GM_DAILY = '/var/lib/tb-gold/gm_daily.json'
+GM_LIMIT = '/var/lib/tb-gold/gm_daily_limit'
+GM_DAILY_LIMIT = 11
 
 
 def gm_acc():
@@ -555,6 +558,26 @@ def gm_want_write(mode):
         with open(tmp, 'w', encoding='utf-8') as f:
             f.write(mode)
         os.replace(tmp, GM_WANT)
+    except Exception:
+        pass
+
+
+def gm_limit_read():
+    """Сколько партий в день разрешено: после этого игра платит 1 Gold за уровень."""
+    try:
+        with open(GM_LIMIT, encoding='utf-8') as f:
+            v = int(f.read().strip())
+        return v if 1 <= v <= 200 else GM_DAILY_LIMIT
+    except Exception:
+        return GM_DAILY_LIMIT
+
+
+def gm_limit_write(n):
+    try:
+        tmp = GM_LIMIT + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(str(int(n)))
+        os.replace(tmp, GM_LIMIT)
     except Exception:
         pass
 
@@ -728,6 +751,12 @@ def gm_stream_leave():
 
 def gm_status():
     out = {'running': bool(gm_pids()), 'acc': gm_acc(), 'want': gm_want_read()}
+    try:
+        with open(GM_DAILY, encoding='utf-8') as f:
+            out['daily'] = json.load(f)
+    except Exception:
+        out['daily'] = None
+    out['limit'] = gm_limit_read()
     try:
         with open(GM_STATE, encoding='utf-8') as f:
             out['state'] = json.load(f)
@@ -922,7 +951,7 @@ class Handler(BaseHTTPRequestHandler):
         data = self._body()
         # Любой меняющий состояние запрос принимаем только со своей страницы.
         if path in ('/add', '/active', '/rename', '/remove', '/gold/run', '/gold/auto',
-                    '/gemmerge/start', '/gemmerge/stop', '/gemmerge/mode') and not _same_origin(self):
+                    '/gemmerge/start', '/gemmerge/stop', '/gemmerge/mode', '/gemmerge/limit') and not _same_origin(self):
             self._send(403, {'ok': False, 'error': 'запрос отклонён: не удалось подтвердить источник'})
             return
         with LOCK:
@@ -985,6 +1014,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 gm_want_write(mode)
                 self._send(200, {'ok': True, 'want': gm_want_read()})
+            elif path == '/gemmerge/limit':
+                try:
+                    n = int(data.get('limit'))
+                except Exception:
+                    n = 0
+                if not (1 <= n <= 200):
+                    self._send(400, {'ok': False, 'error': 'нужно число от 1 до 200'})
+                    return
+                gm_limit_write(n)
+                self._send(200, {'ok': True, 'limit': gm_limit_read()})
             else:
                 self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
 

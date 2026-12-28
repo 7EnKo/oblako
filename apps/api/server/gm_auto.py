@@ -16,6 +16,9 @@ WIN_H = 1307.6844783715014  # visible design height
 STATE_FILE = "/var/lib/tb-gold/gemmerge.json"
 WANT_FILE = "/var/lib/tb-gold/gemmerge.want"
 FILL_AFTER = 5              # столько уровней обычной игрой, потом сыпать в центр до Game Over
+DAILY_FILE = "/var/lib/tb-gold/gm_daily.json"
+LIMIT_FILE = "/var/lib/tb-gold/gm_daily_limit"
+DAILY_LIMIT = 11            # партий в день: дальше игра платит не 3 Gold за уровень, а 1
 
 def sh(args):
     return subprocess.run(args, capture_output=True, text=True, timeout=90).stdout
@@ -52,6 +55,48 @@ def set_want(mode):
     except Exception:
         pass
 
+
+def today_key():
+    return time.strftime("%Y-%m-%d")
+
+def daily_load():
+    d = None
+    try:
+        with open(DAILY_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = None
+    if not isinstance(d, dict) or d.get("date") != today_key():
+        d = {"date": today_key(), "games": 0, "gold": 0, "levels": 0, "cut": False, "low": 0}
+    return d
+
+def daily_save(d):
+    try:
+        tmp = DAILY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, DAILY_FILE)
+    except Exception:
+        pass
+
+def daily_limit():
+    try:
+        with open(LIMIT_FILE, encoding="utf-8") as f:
+            v = int(f.read().strip())
+        return v if 1 <= v <= 200 else DAILY_LIMIT
+    except Exception:
+        return DAILY_LIMIT
+
+def daily_full(d=None):
+    d = d or daily_load()
+    return bool(d.get("cut")) or int(d.get("games") or 0) >= daily_limit()
+
+def game_gold(texts):
+    for t in texts:
+        m = re.search(r"\+(\d+)\s*Gold", t or "", re.I)
+        if m:
+            return int(m.group(1))
+    return None
 
 def forward():
     pid = adb("shell", "pidof", "com.dubox.drive").strip()
@@ -232,6 +277,7 @@ def main():
     last_drop_at = 0.0
     err_seen = 0
     prev_score = None    # счёт на прошлом круге: по нему видно начало новой партии
+    day_counted = False  # эта партия уже учтена в дневном счёте
     mode = "play"        # play | fill
     save_state(status="запуск", cleared=0, mode=mode, score=None, level=None, fruits=0)
     for i in range(rounds):
@@ -292,7 +338,8 @@ def main():
                 return
             last_report = now
             d = dict(status=status, score=st.get("score"), level=lv, fruits=fruits,
-                     cleared=cleared, mode=mode, want=want_mode())
+                     cleared=cleared, mode=mode, want=want_mode(),
+                     daily=daily_load(), limit=daily_limit())
             d.update(kw)
             save_state(**d)
 
@@ -300,14 +347,22 @@ def main():
             key = "Confirm" if "Confirm" in labels else "OK"
             l = labels[key]
             log("окно на экране: нажимаем", key, tap_world(cdp, l["x"], l["y"]))
+            day_counted = False
             report(status="диалог: " + key)
             time.sleep(1.5)
             continue
         if "Start Game" in labels:
+            if daily_full():
+                log("дневной предел: %d партий за день — больше не начинаем" % daily_load().get("games", 0))
+                save_state(status="дневной предел", score=st.get("score"), level=lv, fruits=fruits,
+                           cleared=0, mode=mode, want=want_mode(),
+                           daily=daily_load(), limit=daily_limit(), running=False)
+                return
             l = labels["Start Game"]
             log("начинаем партию", tap_world(cdp, l["x"], l["y"]))
             cleared = 0
             drops = 0
+            day_counted = False
             mode = "play"
             set_want("auto")
             report(status="новая игра")
@@ -324,6 +379,30 @@ def main():
             l = labels["Restart"]
             texts = [x["t"] for x in st.get("labels", [])]
             log("окно конца партии:", "; ".join(texts[:24]))
+            if not day_counted:
+                day_counted = True
+                g = game_gold(texts)
+                d = daily_load()
+                d["games"] = int(d.get("games") or 0) + 1
+                d["levels"] = int(d.get("levels") or 0) + cleared
+                if g is not None:
+                    d["gold"] = int(d.get("gold") or 0) + g
+                    # после нескольких партий игра платит 1 Gold за уровень вместо 3
+                    if cleared >= 4 and g <= cleared * 1.2:
+                        d["low"] = int(d.get("low") or 0) + 1
+                        if d["low"] >= 2 and not d.get("cut"):
+                            d["cut"] = True
+                            log("ставка упала: за %d уровней всего %d Gold — на сегодня заканчиваем" % (cleared, g))
+                    else:
+                        d["low"] = 0
+                daily_save(d)
+                log("дневной счёт: партий %d из %d, Gold за день %d" % (d["games"], daily_limit(), d["gold"]))
+                if daily_full(d):
+                    log("дневной предел достигнут — останавливаемся до завтра")
+                    save_state(status="дневной предел: %d партий, %d Gold" % (d["games"], d["gold"]),
+                               score=st.get("score"), level=lv, fruits=fruits, cleared=cleared,
+                               mode=mode, want=want_mode(), daily=d, limit=daily_limit(), running=False)
+                    return
             log("окно на экране: перезапускаем партию", tap_world(cdp, l["x"], l["y"]))
             cleared = 0
             drops = 0
