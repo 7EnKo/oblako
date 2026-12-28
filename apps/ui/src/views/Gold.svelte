@@ -30,6 +30,7 @@
 
   /* Показ экрана эмулятора: по умолчанию скрыт, включается кнопкой. */
   let showScreen = $state(false);
+  let live = $state(true);       /* живой поток кадров; при сбое — отдельные кадры */
   let shotN = $state(0);
   let shotErr = $state(false);
   let shotTimer = null;
@@ -157,12 +158,19 @@
     showScreen = !showScreen;
     shotErr = false;
     if (showScreen) {
+      live = true;
       shotN = Date.now();
-      if (!shotTimer) shotTimer = setInterval(() => { shotN = Date.now(); }, 1700);
-    } else if (shotTimer) {
-      clearInterval(shotTimer);
-      shotTimer = null;
+    } else {
+      if (shotTimer) { clearInterval(shotTimer); shotTimer = null; }
     }
+  }
+
+  /* Живой поток не поднялся — переходим на отдельные кадры. */
+  function liveFailed() {
+    live = false;
+    shotErr = false;
+    shotN = Date.now();
+    if (!shotTimer) shotTimer = setInterval(() => { shotN = Date.now(); }, 1700);
   }
 
   function atTime(ts) {
@@ -277,11 +285,15 @@
 
     <div class="gm-screentog">
       <button class="chip" onclick={toggleScreen}>{showScreen ? 'Скрыть экран' : 'Показать экран'}</button>
-      {#if showScreen}<span class="gm-ts">кадр обновляется примерно раз в две секунды</span>{/if}
+      {#if showScreen}
+        <span class="gm-ts">{live ? 'живой экран' : 'живой поток недоступен — показываем отдельные кадры'}</span>
+      {/if}
     </div>
     {#if showScreen}
       <div class="gm-screen">
-        {#if shotErr}
+        {#if live}
+          <img src="/tbaccounts/gemmerge/stream?t={shotN}" alt="Экран эмулятора" onerror={liveFailed} />
+        {:else if shotErr}
           <div class="gm-screenerr">Кадр сейчас не приходит — эмулятор занят или приложение перезапускается.</div>
         {:else}
           <img src="/tbaccounts/gemmerge/shot?t={shotN}" alt="Экран эмулятора"

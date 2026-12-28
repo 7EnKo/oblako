@@ -616,6 +616,115 @@ def gm_shot():
             GM_SHOT['data'] = data
         return data or GM_SHOT['data']
 
+GM_STREAM_CV = threading.Condition()
+GM_STREAM = {'thread': None, 'viewers': 0, 'last_leave': 0.0, 'seq': 0,
+             'data': b'', 'ts': 0.0, 'procs': None}
+GM_STREAM_MAX = 4
+
+
+def gm_stream_pipeline():
+    """Живой конвейер: screenrecord с эмулятора -> ffmpeg -> JPEG-кадры.
+    Работает, пока в GM_STREAM['procs'] лежат процессы (их гасит gm_stream_leave)."""
+    env = _adb_env()
+    adb = ['/opt/android/sdk/platform-tools/adb', 'exec-out', 'screenrecord',
+           '--output-format=h264', '--size', '540x1170', '--bit-rate', '1500000',
+           '--time-limit', '170', '-']
+    ff = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-threads', '1',
+          '-probesize', '32', '-analyzeduration', '0', '-f', 'h264', '-i', '-',
+          '-threads', '1', '-vf', 'fps=10,scale=360:-2,format=yuvj420p',
+          '-q:v', '9', '-strict', 'unofficial',
+          '-flush_packets', '1', '-avioflags', 'direct',
+          '-f', 'image2pipe', '-c:v', 'mjpeg', '-']
+    try:
+        ps = subprocess.Popen(adb, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+        pf = subprocess.Popen(ff, stdin=ps.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ps.stdout.close()
+    except Exception:
+        return
+    with GM_STREAM_CV:
+        GM_STREAM['procs'] = (ps, pf)
+        GM_STREAM_CV.notify_all()
+    buf = bytearray()
+    try:
+        while True:
+            chunk = pf.stdout.read(8192)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                i = buf.find(b'\xff\xd8')
+                if i < 0:
+                    del buf[:-1]
+                    break
+                j = buf.find(b'\xff\xd9', i + 2)
+                if j < 0:
+                    if i:
+                        del buf[:i]
+                    break
+                frame = bytes(buf[i:j + 2])
+                del buf[:j + 2]
+                with GM_STREAM_CV:
+                    GM_STREAM['data'] = frame
+                    GM_STREAM['seq'] += 1
+                    GM_STREAM['ts'] = time.time()
+                    GM_STREAM_CV.notify_all()
+    except Exception:
+        pass
+    finally:
+        for p in (pf, ps):
+            try:
+                p.kill()
+            except Exception:
+                pass
+        with GM_STREAM_CV:
+            if GM_STREAM['procs'] == (ps, pf):
+                GM_STREAM['procs'] = None
+
+
+def gm_stream_loop():
+    """Держит конвейер, пока есть зрители; после ухода последнего гасит его."""
+    try:
+        while True:
+            with GM_STREAM_CV:
+                if GM_STREAM['viewers'] <= 0 and time.time() - GM_STREAM['last_leave'] > 1.0:
+                    GM_STREAM['thread'] = None
+                    return
+            gm_stream_pipeline()
+            with GM_STREAM_CV:
+                if GM_STREAM['viewers'] <= 0 and time.time() - GM_STREAM['last_leave'] > 1.0:
+                    GM_STREAM['thread'] = None
+                    return
+            time.sleep(0.3)
+    except Exception:
+        with GM_STREAM_CV:
+            GM_STREAM['thread'] = None
+
+
+def gm_stream_join():
+    with GM_STREAM_CV:
+        GM_STREAM['viewers'] += 1
+        t = GM_STREAM['thread']
+        if t is None or not t.is_alive():
+            t = threading.Thread(target=gm_stream_loop, daemon=True)
+            GM_STREAM['thread'] = t
+            t.start()
+        return GM_STREAM['seq']
+
+
+def gm_stream_leave():
+    procs = None
+    with GM_STREAM_CV:
+        GM_STREAM['viewers'] = max(0, GM_STREAM['viewers'] - 1)
+        GM_STREAM['last_leave'] = time.time()
+        if GM_STREAM['viewers'] == 0:
+            procs = GM_STREAM['procs']
+    if procs:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
 
 def gm_status():
     out = {'running': bool(gm_pids()), 'acc': gm_acc(), 'want': gm_want_read()}
@@ -718,6 +827,52 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _stream(self):
+        """Живой экран эмулятора: поток JPEG-кадров (multipart/x-mixed-replace)."""
+        with GM_STREAM_CV:
+            if GM_STREAM['viewers'] >= GM_STREAM_MAX:
+                self._send(503, {'ok': False, 'error': 'слишком много зрителей'})
+                return
+        last = gm_stream_join()
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=gmframe')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+        except Exception:
+            gm_stream_leave()
+            return
+        self.close_connection = True
+        misses = 0
+        try:
+            while True:
+                with GM_STREAM_CV:
+                    GM_STREAM_CV.wait_for(
+                        lambda: GM_STREAM['seq'] != last or GM_STREAM['thread'] is None,
+                        timeout=10)
+                    seq = GM_STREAM['seq']
+                    data = GM_STREAM['data']
+                    alive = GM_STREAM['thread'] is not None
+                if seq == last:
+                    if not alive:
+                        break
+                    misses += 1
+                    if misses >= 3:
+                        break
+                    continue
+                misses = 0
+                last = seq
+                head = (b'--gmframe\r\nContent-Type: image/jpeg\r\nContent-Length: '
+                        + str(len(data)).encode() + b'\r\n\r\n')
+                self.wfile.write(head + data + b'\r\n')
+                self.wfile.flush()
+        except Exception:
+            pass
+        finally:
+            gm_stream_leave()
+
     def _body(self):
         try:
             n = int(self.headers.get('Content-Length') or 0)
@@ -757,6 +912,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, {'ok': False, 'error': 'кадр экрана не получился'})
                 return
             self._send_bytes(200, 'image/jpeg', data)
+        elif path == '/gemmerge/stream':
+            self._stream()
         else:
             self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
 
