@@ -204,9 +204,16 @@
   }
 
   function screenDown(e) {
+    /* гасим штатное поведение браузера: иначе он начинает перетаскивать
+       саму картинку и свайп не доходит до эмулятора */
+    e.preventDefault();
     const p = screenPoint(e);
     touchFrom = { x: p.x, y: p.y, t: Date.now() };
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* не обязательно */ }
+  }
+
+  function screenCancel() {
+    touchFrom = null;
   }
 
   async function screenUp(e) {
@@ -387,13 +394,15 @@
       <div class="gm-screen">
         {#if live}
           <img src="/tbaccounts/gemmerge/stream?t={shotN}" alt="Экран эмулятора" onerror={liveFailed}
-               onpointerdown={screenDown} onpointerup={screenUp} />
+               draggable="false" ondragstart={(e) => e.preventDefault()}
+               onpointerdown={screenDown} onpointerup={screenUp} onpointercancel={screenCancel} />
         {:else if shotErr}
           <div class="gm-screenerr">Кадр сейчас не приходит — эмулятор занят или приложение перезапускается.</div>
         {:else}
           <img src="/tbaccounts/gemmerge/shot?t={shotN}" alt="Экран эмулятора"
                onerror={() => { shotErr = true; }} onload={() => { shotErr = false; }}
-               onpointerdown={screenDown} onpointerup={screenUp} />
+               draggable="false" ondragstart={(e) => e.preventDefault()}
+               onpointerdown={screenDown} onpointerup={screenUp} onpointercancel={screenCancel} />
         {/if}
       </div>
     {/if}
@@ -580,7 +589,7 @@
     background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; outline: none;
   }
   .gm-ctlnote { font-size: 12px; color: #c9761a; margin-top: 8px; }
-  .gm-screen img { touch-action: none; cursor: pointer; user-select: none; }
+  .gm-screen img { touch-action: none; cursor: pointer; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; -webkit-touch-callout: none; }
 
   @media (max-width: 700px) {
     .gm-modes-cap { flex: 1 0 100%; }
