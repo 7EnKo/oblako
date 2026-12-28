@@ -261,7 +261,9 @@ def main():
         if "Restart" in labels:
             l = labels["Restart"]
             log("окно на экране: перезапускаем партию", tap_world(cdp, l["x"], l["y"]))
-            report(status="перезапуск партии")
+            cleared = 0
+            set_want("auto")
+            report(status="партия окончена")
             time.sleep(3)
             continue
         if not st.get("cur"):
