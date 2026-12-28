@@ -186,6 +186,7 @@ def main():
         save_state(status="нет связи с игрой", running=False)
         return
     cleared = 0          # сколько уровней пройдено в этом забеге
+    drops = 0            # сколько камней брошено в этом забеге
     prev_score = None    # счёт на прошлом круге: по нему видно начало новой партии
     mode = "play"        # play | fill
     save_state(status="запуск", cleared=0, mode=mode, score=None, level=None, fruits=0)
@@ -226,6 +227,7 @@ def main():
         sc = st.get("score")
         if prev_score is not None and sc is not None and (prev_score - sc) > 50:
             cleared = 0
+            drops = 0
             if want_mode() != "auto":
                 set_want("auto")
             log("новая партия — счёт уровней с нуля")
@@ -254,6 +256,7 @@ def main():
             l = labels["Start Game"]
             log("начинаем партию", tap_world(cdp, l["x"], l["y"]))
             cleared = 0
+            drops = 0
             mode = "play"
             set_want("auto")
             report(status="новая игра")
@@ -270,6 +273,7 @@ def main():
             l = labels["Restart"]
             log("окно на экране: перезапускаем партию", tap_world(cdp, l["x"], l["y"]))
             cleared = 0
+            drops = 0
             set_want("auto")
             report(status="партия окончена")
             time.sleep(3)
@@ -281,8 +285,9 @@ def main():
             continue
         tx = pick(st) if mode == "play" else 0
         drop_at(tx)
-        if i % 5 == 0:
-            log("бросок %d · счёт %s · камней %s · в точку %s · режим %s · пройдено %d" % (i, st.get("score"), fruits, tx, "наполняем" if mode == "fill" else "играем", cleared))
+        drops += 1
+        if drops % 5 == 0:
+            log("бросок %d · счёт %s · камней %s · в точку %s · режим %s · пройдено %d" % (drops, st.get("score"), fruits, tx, "наполняем" if mode == "fill" else "играем", cleared))
         report()
         time.sleep(1.8)
     log("круги закончились")
