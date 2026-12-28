@@ -568,6 +568,55 @@ def gm_pids():
         return []
 
 
+GM_SHOT_LOCK = threading.Lock()
+GM_SHOT = {'ts': 0.0, 'data': b''}
+HAVE_PIL = True
+try:
+    from PIL import Image
+    import io as _io
+except Exception:
+    HAVE_PIL = False
+
+
+def _adb_env():
+    env = dict(os.environ)
+    env['HOME'] = '/var/lib/tb-gold'
+    env['ANDROID_USER_HOME'] = '/var/lib/tb-gold/.android'
+    env['PATH'] = '/usr/local/bin:/usr/bin:/bin:' + (env.get('PATH') or '')
+    return env
+
+
+def gm_shot():
+    """Кадр экрана эмулятора (JPEG). Кэш на секунду: несколько зрителей
+    не должны дёргать эмулятор одновременно."""
+    with GM_SHOT_LOCK:
+        if time.time() - GM_SHOT['ts'] < 1.2 and GM_SHOT['data']:
+            return GM_SHOT['data']
+        try:
+            p = subprocess.run(['/opt/android/sdk/platform-tools/adb', 'exec-out',
+                                'screencap', '-p'], capture_output=True,
+                               timeout=40, env=_adb_env())
+            png = p.stdout
+        except Exception:
+            png = b''
+        if not png:
+            return GM_SHOT['data']
+        data = b''
+        if HAVE_PIL:
+            try:
+                img = Image.open(_io.BytesIO(png)).convert('RGB')
+                img.thumbnail((540, 1200))
+                buf = _io.BytesIO()
+                img.save(buf, 'JPEG', quality=70)
+                data = buf.getvalue()
+            except Exception:
+                data = b''
+        if data:
+            GM_SHOT['ts'] = time.time()
+            GM_SHOT['data'] = data
+        return data or GM_SHOT['data']
+
+
 def gm_status():
     out = {'running': bool(gm_pids()), 'acc': gm_acc(), 'want': gm_want_read()}
     try:
@@ -658,6 +707,17 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _send_bytes(self, code, ctype, data):
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
+
     def _body(self):
         try:
             n = int(self.headers.get('Content-Length') or 0)
@@ -691,6 +751,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, gold_info(acc, force=force))
         elif path == '/gemmerge':
             self._send(200, gm_status())
+        elif path == '/gemmerge/shot':
+            data = gm_shot()
+            if not data:
+                self._send(503, {'ok': False, 'error': 'кадр экрана не получился'})
+                return
+            self._send_bytes(200, 'image/jpeg', data)
         else:
             self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
 

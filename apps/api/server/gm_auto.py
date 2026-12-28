@@ -271,6 +271,8 @@ def main():
             continue
         if "Restart" in labels:
             l = labels["Restart"]
+            texts = [x["t"] for x in st.get("labels", [])]
+            log("окно конца партии:", "; ".join(texts[:24]))
             log("окно на экране: перезапускаем партию", tap_world(cdp, l["x"], l["y"]))
             cleared = 0
             drops = 0

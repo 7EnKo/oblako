@@ -28,6 +28,12 @@
   let gemNote = $state('');
   let gemTimer = null;
 
+  /* Показ экрана эмулятора: по умолчанию скрыт, включается кнопкой. */
+  let showScreen = $state(false);
+  let shotN = $state(0);
+  let shotErr = $state(false);
+  let shotTimer = null;
+
   const STATE_LABEL = {
     ready: 'награда готова',
     available: 'доступно',
@@ -147,6 +153,18 @@
     gemBusy = false;
   }
 
+  function toggleScreen() {
+    showScreen = !showScreen;
+    shotErr = false;
+    if (showScreen) {
+      shotN = Date.now();
+      if (!shotTimer) shotTimer = setInterval(() => { shotN = Date.now(); }, 1700);
+    } else if (shotTimer) {
+      clearInterval(shotTimer);
+      shotTimer = null;
+    }
+  }
+
   function atTime(ts) {
     if (!ts) return '';
     try {
@@ -155,7 +173,11 @@
   }
 
   onMount(() => { load(false); loadGem(); gemTimer = setInterval(loadGem, 5000); });
-  onDestroy(() => { stopWatch(); if (gemTimer) clearInterval(gemTimer); });
+  onDestroy(() => {
+    stopWatch();
+    if (gemTimer) clearInterval(gemTimer);
+    if (shotTimer) clearInterval(shotTimer);
+  });
 </script>
 
 <div class="bar">
@@ -252,6 +274,21 @@
     {/if}
 
     {#if gemNote}<div class="gold-note">{gemNote}</div>{/if}
+
+    <div class="gm-screentog">
+      <button class="chip" onclick={toggleScreen}>{showScreen ? 'Скрыть экран' : 'Показать экран'}</button>
+      {#if showScreen}<span class="gm-ts">кадр обновляется примерно раз в две секунды</span>{/if}
+    </div>
+    {#if showScreen}
+      <div class="gm-screen">
+        {#if shotErr}
+          <div class="gm-screenerr">Кадр сейчас не приходит — эмулятор занят или приложение перезапускается.</div>
+        {:else}
+          <img src="/tbaccounts/gemmerge/shot?t={shotN}" alt="Экран эмулятора"
+               onerror={() => { shotErr = true; }} onload={() => { shotErr = false; }} />
+        {/if}
+      </div>
+    {/if}
 
     {#if gem && gem.log && gem.log.length}
       <pre class="gm-log">{gem.log.join('\n')}</pre>
@@ -419,6 +456,13 @@
   .gm-hint { font-size: 12px; color: var(--muted); margin-top: 12px; line-height: 1.5; }
   .gm-modes { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
   .gm-modes-cap { font-size: 12px; color: var(--muted); }
+  .gm-screentog { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+  .gm-screen { margin-top: 10px; }
+  .gm-screen img {
+    display: block; width: 100%; max-width: 300px; height: auto;
+    border: 1px solid var(--line); border-radius: var(--r-md); background: #000;
+  }
+  .gm-screenerr { font-size: 12.5px; color: var(--warn); }
 
   @media (max-width: 700px) {
     .gm-modes-cap { flex: 1 0 100%; }
