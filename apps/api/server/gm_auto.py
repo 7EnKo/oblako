@@ -186,6 +186,7 @@ def main():
         save_state(status="нет связи с игрой", running=False)
         return
     cleared = 0          # сколько уровней пройдено в этом забеге
+    prev_score = None    # счёт на прошлом круге: по нему видно начало новой партии
     mode = "play"        # play | fill
     save_state(status="запуск", cleared=0, mode=mode, score=None, level=None, fruits=0)
     for i in range(rounds):
@@ -222,6 +223,13 @@ def main():
         labels = {l["t"]: l for l in st.get("labels", [])}
         lv = level_no(st.get("labels", []))
         fruits = len(st.get("fruits") or [])
+        sc = st.get("score")
+        if prev_score is not None and sc is not None and (prev_score - sc) > 50:
+            cleared = 0
+            if want_mode() != "auto":
+                set_want("auto")
+            log("новая партия — счёт уровней с нуля")
+        prev_score = sc
         want = want_mode()
         new_mode = want if want != "auto" else ("fill" if cleared >= FILL_AFTER else "play")
         if new_mode != mode:
