@@ -639,6 +639,74 @@ def gm_shot():
             GM_SHOT['data'] = data
         return data or GM_SHOT['data']
 
+GM_INPUT_LOCK = threading.Lock()
+GM_SIZE = {'w': 0, 'h': 0, 'ts': 0.0}
+GM_KEYS = {'back': 'KEYCODE_BACK', 'home': 'KEYCODE_HOME', 'recent': 'KEYCODE_APP_SWITCH',
+           'enter': 'KEYCODE_ENTER', 'del': 'KEYCODE_DEL', 'power': 'KEYCODE_POWER',
+           'volup': 'KEYCODE_VOLUME_UP', 'voldown': 'KEYCODE_VOLUME_DOWN'}
+
+
+def gm_screen_size():
+    """Размер экрана эмулятора в пикселях (запоминаем на пять минут)."""
+    if GM_SIZE['w'] and time.time() - GM_SIZE['ts'] < 300:
+        return GM_SIZE['w'], GM_SIZE['h']
+    try:
+        p = subprocess.run(['/opt/android/sdk/platform-tools/adb', 'shell', 'wm', 'size'],
+                           capture_output=True, text=True, timeout=15, env=_adb_env())
+        m = re.search(r'(\d+)x(\d+)', p.stdout or '')
+        if m:
+            GM_SIZE.update(w=int(m.group(1)), h=int(m.group(2)), ts=time.time())
+    except Exception:
+        pass
+    if not GM_SIZE['w']:
+        return 1080, 2340
+    return GM_SIZE['w'], GM_SIZE['h']
+
+
+def gm_adb_input(args, timeout=25):
+    """Команда ввода в эмулятор (касание, свайп, клавиша): по одной за раз."""
+    with GM_INPUT_LOCK:
+        try:
+            p = subprocess.run(['/opt/android/sdk/platform-tools/adb', 'shell'] + args,
+                               capture_output=True, text=True, timeout=timeout, env=_adb_env())
+        except Exception as e:
+            return False, str(e)[:120]
+        if p.returncode != 0:
+            return False, (p.stderr or p.stdout or 'эмулятор не принял ввод').strip()[:120]
+        return True, ''
+
+
+def gm_tap(nx, ny):
+    w, h = gm_screen_size()
+    x = min(w - 1, max(0, int(round(float(nx) * w))))
+    y = min(h - 1, max(0, int(round(float(ny) * h))))
+    return gm_adb_input(['input', 'tap', str(x), str(y)])
+
+
+def gm_swipe(nx1, ny1, nx2, ny2, ms):
+    w, h = gm_screen_size()
+    x1 = min(w - 1, max(0, int(round(float(nx1) * w))))
+    y1 = min(h - 1, max(0, int(round(float(ny1) * h))))
+    x2 = min(w - 1, max(0, int(round(float(nx2) * w))))
+    y2 = min(h - 1, max(0, int(round(float(ny2) * h))))
+    dur = min(2000, max(60, int(ms or 300)))
+    return gm_adb_input(['input', 'swipe', str(x1), str(y1), str(x2), str(y2), str(dur)])
+
+
+def gm_key(name):
+    code = GM_KEYS.get(str(name or '').strip().lower())
+    if not code:
+        return False, 'неизвестная клавиша'
+    return gm_adb_input(['input', 'keyevent', code])
+
+
+def gm_text(text):
+    s = ''.join(c for c in str(text or '')[:200] if c.isalnum() or c in ' @._-+')
+    if not s.strip():
+        return False, 'пустой текст'
+    return gm_adb_input(['input', 'text', s.replace(' ', '%s')])
+
+
 GM_STREAM_CV = threading.Condition()
 GM_STREAM = {'thread': None, 'viewers': 0, 'last_leave': 0.0, 'seq': 0,
              'data': b'', 'ts': 0.0, 'procs': None}
@@ -749,13 +817,23 @@ def gm_stream_leave():
                 pass
 
 
-def gm_status():
-    out = {'running': bool(gm_pids()), 'acc': gm_acc(), 'want': gm_want_read()}
+def gm_daily_read():
+    """Дневной счёт партий: с наступлением новых суток показываем нули."""
+    today = time.strftime('%Y-%m-%d')
+    empty = {'date': today, 'games': 0, 'gold': 0, 'levels': 0, 'cut': False, 'low': 0}
     try:
         with open(GM_DAILY, encoding='utf-8') as f:
-            out['daily'] = json.load(f)
+            d = json.load(f)
     except Exception:
-        out['daily'] = None
+        return empty
+    if not isinstance(d, dict) or d.get('date') != today:
+        return empty
+    return d
+
+
+def gm_status():
+    out = {'running': bool(gm_pids()), 'acc': gm_acc(), 'want': gm_want_read()}
+    out['daily'] = gm_daily_read()
     out['limit'] = gm_limit_read()
     try:
         with open(GM_STATE, encoding='utf-8') as f:
@@ -951,7 +1029,8 @@ class Handler(BaseHTTPRequestHandler):
         data = self._body()
         # Любой меняющий состояние запрос принимаем только со своей страницы.
         if path in ('/add', '/active', '/rename', '/remove', '/gold/run', '/gold/auto',
-                    '/gemmerge/start', '/gemmerge/stop', '/gemmerge/mode', '/gemmerge/limit') and not _same_origin(self):
+                    '/gemmerge/start', '/gemmerge/stop', '/gemmerge/mode', '/gemmerge/limit',
+                    '/gemmerge/tap', '/gemmerge/swipe', '/gemmerge/key', '/gemmerge/text') and not _same_origin(self):
             self._send(403, {'ok': False, 'error': 'запрос отклонён: не удалось подтвердить источник'})
             return
         with LOCK:
@@ -1024,6 +1103,28 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 gm_limit_write(n)
                 self._send(200, {'ok': True, 'limit': gm_limit_read()})
+            elif path in ('/gemmerge/tap', '/gemmerge/swipe', '/gemmerge/key', '/gemmerge/text'):
+                ok, err = False, 'неизвестное действие'
+                if path == '/gemmerge/tap':
+                    try:
+                        x = float(data.get('x')); y = float(data.get('y'))
+                        if 0 <= x <= 1 and 0 <= y <= 1:
+                            ok, err = gm_tap(x, y)
+                        else:
+                            err = 'координаты вне экрана'
+                    except Exception:
+                        err = 'нужны координаты касания'
+                elif path == '/gemmerge/swipe':
+                    try:
+                        ok, err = gm_swipe(data.get('x1'), data.get('y1'),
+                                           data.get('x2'), data.get('y2'), data.get('ms'))
+                    except Exception:
+                        err = 'нужны координаты свайпа'
+                elif path == '/gemmerge/key':
+                    ok, err = gm_key(data.get('key'))
+                else:
+                    ok, err = gm_text(data.get('text'))
+                self._send(200 if ok else 400, {'ok': ok, 'error': '' if ok else err})
             else:
                 self._send(404, {'ok': False, 'error': 'неизвестный запрос'})
 

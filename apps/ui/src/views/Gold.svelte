@@ -191,6 +191,57 @@
     if (!shotTimer) shotTimer = setInterval(() => { shotN = Date.now(); }, 1700);
   }
 
+  /* Ручное управление эмулятором: нажатие — касание, протяжка — свайп. */
+  let touchFrom = null;
+  let ctlText = $state('');
+
+  function screenPoint(e) {
+    const r = e.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+      y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))
+    };
+  }
+
+  function screenDown(e) {
+    const p = screenPoint(e);
+    touchFrom = { x: p.x, y: p.y, t: Date.now() };
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* не обязательно */ }
+  }
+
+  async function screenUp(e) {
+    if (!touchFrom) return;
+    const s = touchFrom;
+    touchFrom = null;
+    const p = screenPoint(e);
+    const dist = Math.hypot(p.x - s.x, p.y - s.y);
+    gemNote = '';
+    try {
+      if (dist < 0.012) {
+        await gold.gemTap(p.x, p.y);
+      } else {
+        const ms = Math.max(150, Math.min(900, Date.now() - s.t));
+        await gold.gemSwipe(s.x, s.y, p.x, p.y, ms);
+      }
+    } catch (err) {
+      gemNote = (err && err.message) || 'Касание не дошло до эмулятора.';
+    }
+  }
+
+  async function screenKey(k) {
+    gemNote = '';
+    try { await gold.gemKey(k); }
+    catch (err) { gemNote = (err && err.message) || 'Клавиша не дошла до эмулятора.'; }
+  }
+
+  async function sendText() {
+    const s = (ctlText || '').trim();
+    if (!s) return;
+    gemNote = '';
+    try { await gold.gemText(s); ctlText = ''; }
+    catch (err) { gemNote = (err && err.message) || 'Текст не дошёл до эмулятора.'; }
+  }
+
   function atTime(ts) {
     if (!ts) return '';
     try {
@@ -318,18 +369,31 @@
     <div class="gm-screentog">
       <button class="chip" onclick={toggleScreen}>{showScreen ? 'Скрыть экран' : 'Показать экран'}</button>
       {#if showScreen}
-        <span class="gm-ts">{live ? 'живой экран' : 'живой поток недоступен — показываем отдельные кадры'}</span>
+        <span class="gm-ts">{live ? 'живой экран' : 'живой поток недоступен — показываем отдельные кадры'} · нажмите на экран — касание, проведите — свайп</span>
       {/if}
     </div>
     {#if showScreen}
+      <div class="gm-ctl">
+        <button class="chip" onclick={() => screenKey('back')}>Назад</button>
+        <button class="chip" onclick={() => screenKey('home')}>Домой</button>
+        <button class="chip" onclick={() => screenKey('recent')}>Недавние</button>
+        <input class="gm-ctlinput" type="text" placeholder="текст для ввода" bind:value={ctlText}
+               onkeydown={(e) => { if (e.key === 'Enter') sendText(); }} />
+        <button class="chip" onclick={sendText}>Ввести</button>
+      </div>
+      {#if gem && gem.running}
+        <div class="gm-ctlnote">Автоматизация сейчас идёт — ручные касания могут ей помешать.</div>
+      {/if}
       <div class="gm-screen">
         {#if live}
-          <img src="/tbaccounts/gemmerge/stream?t={shotN}" alt="Экран эмулятора" onerror={liveFailed} />
+          <img src="/tbaccounts/gemmerge/stream?t={shotN}" alt="Экран эмулятора" onerror={liveFailed}
+               onpointerdown={screenDown} onpointerup={screenUp} />
         {:else if shotErr}
           <div class="gm-screenerr">Кадр сейчас не приходит — эмулятор занят или приложение перезапускается.</div>
         {:else}
           <img src="/tbaccounts/gemmerge/shot?t={shotN}" alt="Экран эмулятора"
-               onerror={() => { shotErr = true; }} onload={() => { shotErr = false; }} />
+               onerror={() => { shotErr = true; }} onload={() => { shotErr = false; }}
+               onpointerdown={screenDown} onpointerup={screenUp} />
         {/if}
       </div>
     {/if}
@@ -510,6 +574,13 @@
     border: 1px solid var(--line); border-radius: var(--r-md); background: #000;
   }
   .gm-screenerr { font-size: 12.5px; color: var(--warn); }
+  .gm-ctl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .gm-ctlinput {
+    width: 150px; padding: 6px 10px; font-size: 12.5px; color: var(--text);
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; outline: none;
+  }
+  .gm-ctlnote { font-size: 12px; color: #c9761a; margin-top: 8px; }
+  .gm-screen img { touch-action: none; cursor: pointer; user-select: none; }
 
   @media (max-width: 700px) {
     .gm-modes-cap { flex: 1 0 100%; }

@@ -85,3 +85,21 @@ export function gemMode(mode) {
 export function gemLimit(limit) {
   return act('/gemmerge/limit', { limit: Number(limit) });
 }
+
+/* Ручное управление эмулятором: касание, свайп, клавиши, текст.
+   Координаты — доли экрана от 0 до 1. */
+export function gemTap(x, y) {
+  return act('/gemmerge/tap', { x, y });
+}
+
+export function gemSwipe(x1, y1, x2, y2, ms) {
+  return act('/gemmerge/swipe', { x1, y1, x2, y2, ms });
+}
+
+export function gemKey(key) {
+  return act('/gemmerge/key', { key });
+}
+
+export function gemText(text) {
+  return act('/gemmerge/text', { text });
+}
