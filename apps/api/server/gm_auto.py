@@ -18,6 +18,7 @@ WANT_FILE = "/var/lib/tb-gold/gemmerge.want"
 FILL_AFTER = 5              # столько уровней обычной игрой, потом сыпать в центр до Game Over
 DAILY_FILE = "/var/lib/tb-gold/gm_daily.json"
 LIMIT_FILE = "/var/lib/tb-gold/gm_daily_limit"
+FLAGS_FILE = "/var/lib/tb-gold/gm_flags.json"
 DAILY_LIMIT = 11            # партий в день: дальше игра платит не 3 Gold за уровень, а 1
 
 def sh(args):
@@ -55,6 +56,15 @@ def set_want(mode):
     except Exception:
         pass
 
+
+def flags_read():
+    """Два независимых выключателя: играть уровни и запускать новые партии."""
+    try:
+        with open(FLAGS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return bool(d.get("play", True)), bool(d.get("start", True))
+    except Exception:
+        return True, True
 
 def today_key():
     return time.strftime("%Y-%m-%d")
@@ -343,6 +353,24 @@ def main():
             d.update(kw)
             save_state(**d)
 
+        play_on, start_on = flags_read()
+        if not play_on and not start_on:
+            log("оба выключателя выключены — останавливаемся")
+            save_state(status="остановлено", score=None, level=None, fruits=0,
+                       cleared=cleared, mode=mode, running=False)
+            return
+        # окна запуска новой партии — только при включённом автозапуске игр
+        if (("Confirm" in labels or "OK" in labels or "Start Game" in labels
+             or "Restart" in labels) and not start_on):
+            report(status="пауза: автозапуск новых игр выключен")
+            time.sleep(0.4)
+            continue
+        # прохождение уровней — только при включённой автоматизации уровней
+        if "Next Level" in labels and not play_on:
+            report(status="пауза: уровни выключены")
+            time.sleep(0.4)
+            continue
+
         if "Confirm" in labels or "OK" in labels:
             key = "Confirm" if "Confirm" in labels else "OK"
             l = labels[key]
@@ -425,6 +453,10 @@ def main():
                 last_wait_log = time.time()
                 log("ждём новый камешек")
             report(status="ждём камешек")
+            continue
+        if not play_on:
+            report(status="пауза: уровни выключены")
+            time.sleep(0.4)
             continue
         tx = pick(st) if mode == "play" else 0
         how = drop_at(tx, cdp)

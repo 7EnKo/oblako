@@ -74,6 +74,12 @@ export function gemStop() {
   return act('/gemmerge/stop', {});
 }
 
+/* Два независимых выключателя: прохождение уровней и запуск новых партий.
+   Когда оба включены — полная автоматизация, как раньше. */
+export function gemAuto(play, start) {
+  return act('/gemmerge/auto', { play: !!play, start: !!start });
+}
+
 /* Режим игры: auto — сам переходит на «наполняем поле» после пяти
    пройденных уровней, play — играть, fill — сыпать в центр. */
 export function gemMode(mode) {

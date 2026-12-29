@@ -131,15 +131,17 @@
     try { gem = await gold.gemStatus(); } catch (e) { /* попробуем ещё раз через пять секунд */ }
   }
 
-  async function gemToggle(on) {
-    if (gemBusy) return;
+  async function gemFlag(which) {
+    if (gemBusy || !gem) return;
     gemBusy = true;
     gemNote = '';
     try {
-      if (on) await gold.gemStart(); else await gold.gemStop();
+      const f = gem.flags || { play: true, start: true };
+      if (which === 'play') await gold.gemAuto(!f.play, f.start);
+      else await gold.gemAuto(f.play, !f.start);
       await loadGem();
     } catch (e) {
-      gemNote = (e && e.message) || 'Не удалось переключить игру.';
+      gemNote = (e && e.message) || 'Не удалось переключить автоматизацию.';
     }
     gemBusy = false;
   }
@@ -336,10 +338,14 @@
         <span class="gm-ts">обновлено {atTime(gem.state.ts)}</span>
       {/if}
       <span class="gm-spacer"></span>
-      <button class="btn primary" onclick={() => gemToggle(true)} disabled={gemBusy || (gem && gem.running)}>
-        {gem && gem.running ? 'Игра идёт' : 'Запустить'}
+      <button class="chip" class:on={gem && gem.flags && gem.flags.play}
+              onclick={() => gemFlag('play')} disabled={gemBusy || !gem}>
+        Уровни: {gem && gem.flags && gem.flags.play ? 'вкл' : 'выкл'}
       </button>
-      <button class="chip" onclick={() => gemToggle(false)} disabled={gemBusy || !(gem && gem.running)}>Остановить</button>
+      <button class="chip" class:on={gem && gem.flags && gem.flags.start}
+              onclick={() => gemFlag('start')} disabled={gemBusy || !gem}>
+        Новые игры: {gem && gem.flags && gem.flags.start ? 'вкл' : 'выкл'}
+      </button>
     </div>
 
     {#if gem && gem.state}
@@ -412,8 +418,9 @@
     {/if}
 
     <div class="gm-hint">
-      Игра идёт в самом приложении TeraBox на эмуляторе: скрипт сам начинает партию, проходит уровни и забирает награду Gold.
-      Если поверх всплывает реклама — приложение перезапускается, прогресс игры сохраняется.
+      Игра идёт в самом приложении TeraBox на эмуляторе. Два независимых выключателя:
+      «Уровни» — скрипт сам бросает камни и жмёт «Next Level», «Новые игры» — сам запускает партию после Game Over.
+      Вместе — полная автоматизация. Если поверх всплывает реклама — приложение перезапускается, прогресс игры сохраняется.
     </div>
   </div>
   {/if}

@@ -522,6 +522,7 @@ GM_ACC = '/var/lib/tb-gold/gemmerge.acc'
 GM_DAILY = '/var/lib/tb-gold/gm_daily.json'
 GM_LIMIT = '/var/lib/tb-gold/gm_daily_limit'
 GM_DAILY_LIMIT = 11
+GM_FLAGS = '/var/lib/tb-gold/gm_flags.json'
 
 
 def gm_acc():
@@ -560,6 +561,32 @@ def gm_want_write(mode):
         os.replace(tmp, GM_WANT)
     except Exception:
         pass
+
+
+def gm_flags_read():
+    """Два выключателя: автоматизация уровней и автозапуск новых игр."""
+    try:
+        with open(GM_FLAGS, encoding='utf-8') as f:
+            d = json.load(f)
+        return {'play': bool(d.get('play', True)), 'start': bool(d.get('start', True))}
+    except Exception:
+        return {'play': True, 'start': True}
+
+
+def gm_flags_write(play=None, start=None):
+    cur = gm_flags_read()
+    if play is not None:
+        cur['play'] = bool(play)
+    if start is not None:
+        cur['start'] = bool(start)
+    try:
+        tmp = GM_FLAGS + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(cur, f, ensure_ascii=False)
+        os.replace(tmp, GM_FLAGS)
+    except Exception:
+        pass
+    return cur
 
 
 def gm_limit_read():
@@ -835,6 +862,7 @@ def gm_status():
     out = {'running': bool(gm_pids()), 'acc': gm_acc(), 'want': gm_want_read()}
     out['daily'] = gm_daily_read()
     out['limit'] = gm_limit_read()
+    out['flags'] = gm_flags_read()
     try:
         with open(GM_STATE, encoding='utf-8') as f:
             out['state'] = json.load(f)
@@ -1030,6 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
         # Любой меняющий состояние запрос принимаем только со своей страницы.
         if path in ('/add', '/active', '/rename', '/remove', '/gold/run', '/gold/auto',
                     '/gemmerge/start', '/gemmerge/stop', '/gemmerge/mode', '/gemmerge/limit',
+                    '/gemmerge/auto',
                     '/gemmerge/tap', '/gemmerge/swipe', '/gemmerge/key', '/gemmerge/text') and not _same_origin(self):
             self._send(403, {'ok': False, 'error': 'запрос отклонён: не удалось подтвердить источник'})
             return
@@ -1081,6 +1110,7 @@ class Handler(BaseHTTPRequestHandler):
                 gold_auto_write(flags)
                 self._send(200, {'ok': True, 'auto': flags[acc]})
             elif path == '/gemmerge/start':
+                gm_flags_write(True, True)
                 ok, err = gm_start()
                 self._send(200 if ok else 400, {'ok': ok, 'note': err, 'error': '' if ok else err})
             elif path == '/gemmerge/stop':
@@ -1093,6 +1123,17 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 gm_want_write(mode)
                 self._send(200, {'ok': True, 'want': gm_want_read()})
+            elif path == '/gemmerge/auto':
+                cur = gm_flags_read()
+                play = data.get('play', cur['play'])
+                start = data.get('start', cur['start'])
+                cur = gm_flags_write(bool(play), bool(start))
+                if cur['play'] or cur['start']:
+                    ok, err = gm_start()
+                else:
+                    ok, err = gm_stop()
+                self._send(200 if ok else 400,
+                           {'ok': ok, 'error': '' if ok else err, 'flags': cur})
             elif path == '/gemmerge/limit':
                 try:
                     n = int(data.get('limit'))
