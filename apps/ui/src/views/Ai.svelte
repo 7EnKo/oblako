@@ -2497,15 +2497,24 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
 
   /* Держим строку на месте несколько раз подряд: высоты строк устаиваются не
      сразу (картинки, развёрнутые «Размышления», дочитанные ответы). */
+  let spotRaf = 0;
   function settleSpot(sp) {
     if (!sp) return;
     pendingSpot = sp;
+    const until = Date.now() + 1500;
     placeSpot(sp);
-    requestAnimationFrame(() => placeSpot(sp));
-    setTimeout(() => placeSpot(sp), 120);
-    setTimeout(() => placeSpot(sp), 400);
-    setTimeout(() => placeSpot(sp), 900);
-    setTimeout(() => { if (pendingSpot === sp) pendingSpot = null; }, 1300);
+    if (spotRaf) { try { cancelAnimationFrame(spotRaf); } catch (e) { /* необязательно */ } spotRaf = 0; }
+    /* Держим строку на месте каждый кадр, пока устаиваются высоты строк.
+       Именно каждый кадр, а не по таймеру: поправка до отрисовки не видна, а
+       поправки по таймеру читатель видел как рывки-тряску. */
+    const step = () => {
+      spotRaf = 0;
+      if (pendingSpot !== sp) return;
+      if (Date.now() > until) { pendingSpot = null; return; }
+      placeSpot(sp);
+      spotRaf = requestAnimationFrame(step);
+    };
+    spotRaf = requestAnimationFrame(step);
   }
 
   /* Запоминаем место чтения: держимся за первое видимое сообщение и после
@@ -8023,11 +8032,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     vOn = want;
     if (!sp) return;
     await tick();
-    placeSpot(sp);
-    requestAnimationFrame(() => placeSpot(sp));
-    setTimeout(() => placeSpot(sp), 120);
-    setTimeout(() => placeSpot(sp), 400);
-    setTimeout(() => placeSpot(sp), 900);
+    settleSpot(sp);
   }
 
   run_1(() => {
