@@ -8724,7 +8724,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           <span class="pick-path">{pickDir}</span>
         </div>
         <div class="pick-list">
-          {#if pickBusy}<div class="pick-note">Открываем…</div>
+          {#if pickBusy}<div class="pick-note"><Busy text="Открываем…" /></div>
           {:else if pickErr}<div class="pick-note bad">{pickErr}</div>
           {:else if !pickItems.length}<div class="pick-note">Здесь пусто</div>
           {:else}
@@ -8911,7 +8911,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <div class="pv-note"><Busy text={pvNote} /></div>
           {/if}
         {:else if pv.busy}
-          <div class="pv-note">Открываем…</div>
+          <div class="pv-note"><Busy text="Открываем…" /></div>
         {:else if !pv.link}
           <div class="pv-note">{pvNote || 'Служба не дала предпросмотр для этого файла. Скачать его можно кнопкой вверху.'}</div>
         {:else if pv.kind === 'pdf'}

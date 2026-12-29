@@ -1514,7 +1514,7 @@
           <span class="pk-dir">{pk.dir === '/' ? 'Мои файлы' : pk.dir}</span>
         </div>
         <div class="pk-list">
-          {#if pk.busy}<div class="pk-empty">Открываем папку…</div>
+          {#if pk.busy}<div class="pk-empty"><span class="pv-spin"></span>Открываем папку…</div>
           {:else if pk.err}<div class="pk-empty">{pk.err}</div>
           {:else if !pk.list.length}<div class="pk-empty">Вложенных папок нет.</div>
           {:else}
