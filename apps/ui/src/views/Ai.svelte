@@ -2446,6 +2446,68 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   }
   function pvShare() { if (pv) { const f = pv.cur || pv.items[pv.index]; if (f) share(f, pvCtx); } }
 
+  /* Место чтения: запоминаем строку, которая перед глазами, и где её верх
+     стоит в окне ленты. */
+  function readSpot() {
+    if (!logEl) return null;
+    const id = topVisibleId();
+    if (!id) return null;
+    const el = logEl.querySelector('[data-mid="' + id + '"]');
+    if (!el) return null;
+    return { id: id, off: el.getBoundingClientRect().top - logEl.getBoundingClientRect().top, at: Date.now() };
+  }
+
+  /* Возвращаем эту строку на то же место экрана. В «оконном» показе место
+     берём из раскладки самого окна: строки выше видимых ещё не мерены и стоят
+     по средней высоте, а в разметке их и вовсе нет — по одному лишь месту в
+     разметке прежнюю позицию не вернуть. */
+  function placeSpot(sp) {
+    if (!logEl || !sp) return;
+    /* Читатель сам взялся листать после того, как мы запомнили место, —
+       больше его не держим. Нажатие на саму кнопку «Загрузить ещё» тоже
+       помечается как касание, но оно было до запоминания, и ему не верим. */
+    if (sp.at && logUserAt > sp.at) { pendingSpot = null; return; }
+    /* Строка на экране — сверяемся по ней самой: только так видно настоящее
+       место с учётом того, что строки над ней уже померены. */
+    const now = logEl.querySelector('[data-mid="' + sp.id + '"]');
+    if (now) {
+      const d = now.getBoundingClientRect().top - logEl.getBoundingClientRect().top - sp.off;
+      if (Math.abs(d) > 0.5) logEl.scrollTop += d;
+      return;
+    }
+    /* Строки нет в разметке (окно её ещё не нарисовало) — считаем по
+       раскладке окна: строки выше видимых стоят по средней высоте. */
+    if (vOn) {
+      const i = messages.findIndex((m) => m && m.id === sp.id);
+      if (i >= 0) {
+        try {
+          const it = $vz.getMeasurements()[i];
+          if (it && it.key === sp.id) {
+            const want = Math.max(0, it.start - aboveH - sp.off);
+            if (Math.abs(logEl.scrollTop - want) > 0.5) logEl.scrollTop = want;
+          }
+        } catch (e) { /* необязательно */ }
+      }
+    }
+  }
+
+  /* Место чтения, которое удерживаем прямо сейчас: подгрузка старых и
+     переключение «оконного» показа идут вместе, и якорь у них один. */
+  let pendingSpot = null;
+
+  /* Держим строку на месте несколько раз подряд: высоты строк устаиваются не
+     сразу (картинки, развёрнутые «Размышления», дочитанные ответы). */
+  function settleSpot(sp) {
+    if (!sp) return;
+    pendingSpot = sp;
+    placeSpot(sp);
+    requestAnimationFrame(() => placeSpot(sp));
+    setTimeout(() => placeSpot(sp), 120);
+    setTimeout(() => placeSpot(sp), 400);
+    setTimeout(() => placeSpot(sp), 900);
+    setTimeout(() => { if (pendingSpot === sp) pendingSpot = null; }, 1300);
+  }
+
   /* Запоминаем место чтения: держимся за первое видимое сообщение и после
      подстановки старых возвращаем его на то же место на экране. */
   function captureAnchor(id) {
@@ -2468,9 +2530,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      встают сразу, а ответы (текст и файлы) подставляются в них по мере
      чтения — как в официальной ленте. */
   async function placeOlder(d, older, anchorId, filled) {
-    const fix = captureAnchor(anchorId || (messages.length ? messages[0].id : ''));
+    const spot = readSpot();
+    const fix = spot ? null : captureAnchor(anchorId || (messages.length ? messages[0].id : ''));
     messages = uniqRows(older.concat(messages));
     await tick();
+    if (spot) settleSpot(spot);
     if (fix) fix();
     /* И ещё раз на следующем кадре: высоты строк устаиваются чуть позже,
        так место чтения закрепляется точно и лента не дёргается. */
@@ -7408,9 +7472,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
 
   /* Строки подставляем и держим место чтения — то же, что при обычной порции. */
   async function pasteOlder(d, older, anchorId) {
-    const fix = captureAnchor(anchorId || '');
+    const spot = readSpot();
+    const fix = spot ? null : captureAnchor(anchorId || '');
     messages = uniqRows(older.concat(messages));
     await tick();
+    if (spot) settleSpot(spot);
     if (fix) fix();
     requestAnimationFrame(() => { if (fix) fix(); });
     storeMsgs(d, messages);
@@ -7948,46 +8014,20 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   }
 
   /* Включаем и выключаем показ окном, не сдвигая место чтения: строка, что
-     была перед глазами, остаётся на том же месте экрана. Без этого на первой
-     же подгрузке старых (когда строк становится больше сорока) ленту
-     выбрасывало к началу беседы. */
+     была перед глазами, остаётся на том же месте экрана. Якорь берём тот же,
+     что удержвает идущая рядом подгрузка старых: в этот миг лента уже успела
+     переставиться, и заново снятое место было бы уже сдвинутым. */
   async function switchVirt(want) {
     if (want === vOn) return;
-    const id = logEl ? topVisibleId() : '';
-    const el = (id && logEl) ? logEl.querySelector('[data-mid="' + id + '"]') : null;
-    const off = el ? el.getBoundingClientRect().top - logEl.getBoundingClientRect().top : null;
+    const sp = pendingSpot || readSpot();
     vOn = want;
-    if (!el || off === null) return;
-    const place = () => {
-      if (!logEl) return;
-      const now = logEl.querySelector('[data-mid="' + id + '"]');
-      if (!now) return;
-      const d = now.getBoundingClientRect().top - logEl.getBoundingClientRect().top - off;
-      if (Math.abs(d) > 0.5) logEl.scrollTop += d;
-    };
+    if (!sp) return;
     await tick();
-    if (want) {
-      /* У окна выше видимого ещe нет своих мерок: оно считает их по средней
-         высоте. Ставим якорь туда, где ему полагается быть по этим меркам,
-         а потом поправляем по его настоящему месту на экране. */
-      const i = messages.findIndex((m) => m && m.id === id);
-      if (i >= 0) {
-        try {
-          const it = $vz.getMeasurements()[i];
-          if (it) logEl.scrollTop = Math.max(0, it.start - aboveH);
-        } catch (e) { /* необязательно */ }
-      }
-      await tick();
-      place();
-    }
-    /* Высоты строк устаиваются не сразу (картинки, развёрнутые «Размышления»),
-       поэтому место чтения подправляем ещe несколько раз. */
-    requestAnimationFrame(() => {
-      place();
-      setTimeout(place, 120);
-      setTimeout(place, 400);
-      setTimeout(place, 900);
-    });
+    placeSpot(sp);
+    requestAnimationFrame(() => placeSpot(sp));
+    setTimeout(() => placeSpot(sp), 120);
+    setTimeout(() => placeSpot(sp), 400);
+    setTimeout(() => placeSpot(sp), 900);
   }
 
   run_1(() => {
