@@ -460,7 +460,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   let dragDepth = 0;
   let demoTimer = null;
   let pendingChat = $state('');
-  let adopting = {};          /* номера бесед, которые прямо сейчас заводим */
+  let adopting = {};          /* ожидание по номерам, которые прямо сейчас заводим */
   /* Беседы, показанные из своей копии оглавления. Если служба их не
      подтвердит — уходят из панели: копия лишь ускоряет показ. */
   let fromCopyChats = [];
@@ -657,7 +657,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        новый чат. Номер при этом из адреса уходит — его ставит сам чат. */
     adoptById(cid, true).then((ok) => {
       const dd = byChat(cid);
-      if (ok && dd) { openDialog(dd.id); return; }
+      if (ok && dd) {
+        /* Беседа уже открыта — второй раз её не перезагружаем. */
+        if (currentId !== dd.id) openDialog(dd.id);
+        return;
+      }
       if (!currentId || !messages.length) startChat();
     });
   }
@@ -665,25 +669,30 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* Беседа, пропавшая из списка службы, но живая по номеру: держим её у
      себя и показываем наравне с прочими. Пустой номер (ни названия, ни
      строк) в список не тащим. */
+  /* Заведение одной и той же беседы могут попросить сразу двое (вход
+     на страницу и адрес в пути): второй ждёт тот же ответ, а не получает
+     «нет» — иначе он решал бы, что беседу не завести, и открывал новый
+     диалог. Так после перезагрузки перед нужной беседой и мелькал пустой чат. */
   async function adoptById(cid, quiet) {
     if (!cid || demo) return false;
     if (byChat(cid)) return true;
-    if (adopting[cid]) return false;
-    adopting[cid] = true;
-    let info = { name: '', rows: 0, reachable: false, ok: false };
-    try { info = await api.savedChatInfo(cid); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
-    adopting[cid] = false;
-    if (!info.ok) { if (!quiet) say('Беседу по этому номеру служба не отдаёт'); return false; }
-    let d = byChat(cid);
-    if (!d) {
-      d = { id: 'k' + cid, chatId: cid, title: info.name || 'Беседа', at: Date.now(),
-            remote: true, saved: true, restored: true, loaded: false, msgs: [] };
-      dialogs = [d].concat(dialogs);
-      dialogs = dialogs.slice();
-    }
-    api.saveChatRecord(cid, info.name || d.title, d.at || Date.now());
-    saveChatListCopy();
-    return true;
+    if (adopting[cid]) return adopting[cid];
+    adopting[cid] = (async () => {
+      let info = { name: '', rows: 0, reachable: false, ok: false };
+      try { info = await api.savedChatInfo(cid); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
+      if (!info.ok) { if (!quiet) say('Беседу по этому номеру служба не отдаёт'); return false; }
+      let d = byChat(cid);
+      if (!d) {
+        d = { id: 'k' + cid, chatId: cid, title: info.name || 'Беседа', at: Date.now(),
+              remote: true, saved: true, restored: true, loaded: false, msgs: [] };
+        dialogs = [d].concat(dialogs);
+        dialogs = dialogs.slice();
+      }
+      api.saveChatRecord(cid, info.name || d.title, d.at || Date.now());
+      saveChatListCopy();
+      return true;
+    })();
+    try { return await adopting[cid]; } finally { delete adopting[cid]; }
   }
 
   /* Беседы, которые держим у себя всегда: их запись из списка службы пропала,
