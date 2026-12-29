@@ -241,6 +241,16 @@ DROP_JS = """(tx) => { try {
   const cb = gm.getChildByName('colliderBox');
   const comp = (cb._components || []).find(c => 'currentLevel' in c);
   if (comp.isCreating) return 'busy';
+  // 1) пока на экране окно (уровень пройден, настройки, конец партии) — физика
+  //    выключена: брошенный камешек так и висит в точке появления, а на него
+  //    через 0.3 с ложится следующий. После закрытия окна они «выстреливают»
+  //    друг из друга, камешек остаётся в верхней зоне и через секунду игра
+  //    объявляет GAME OVER при почти пустом поле.
+  if (!cc.director.getPhysicsManager().enabled) return 'paused';
+  const dl = cc.find('Canvas/DialogLayer/root');
+  if (dl && dl.children.some(n => n.name === 'maskNode')) return 'paused';
+  // 2) не бросаем, если камешек в руке — это на самом деле уже летящий
+  if (!comp.currentFruit || comp.currentFruit === comp.fallingFruit) return 'busy';
   const ev = { getLocation: () => cc.v2(tx + 320, 500) };
   comp.onTouchStart(ev);
   comp.onTouchEnd(ev);
@@ -255,6 +265,8 @@ def drop_at(tx, c=None):
             r = c.ev('(%s)(%d)' % (DROP_JS, int(tx)))
             if r == 'ok':
                 return 'js'
+            if r in ('paused', 'busy'):
+                return r
         except Exception:
             pass
     px = int(round((tx + 320.0) * S))
@@ -285,6 +297,7 @@ def main():
     last_wait_log = 0.0
     last_report = 0.0
     last_drop_at = 0.0
+    pause_logged = False
     err_seen = 0
     prev_score = None    # счёт на прошлом круге: по нему видно начало новой партии
     day_counted = False  # эта партия уже учтена в дневном счёте
@@ -460,6 +473,15 @@ def main():
             continue
         tx = pick(st) if mode == "play" else 0
         how = drop_at(tx, cdp)
+        if how in ("paused", "busy"):
+            # окно на экране / камешек ещё в руке — не бросаем, ждём
+            if how == "paused" and not pause_logged:
+                pause_logged = True
+                log("игра на паузе (открыто окно) — не бросаем, пока оно не закроется")
+            report(status="пауза в игре" if how == "paused" else "ждём камешек")
+            time.sleep(0.2)
+            continue
+        pause_logged = False
         drops += 1
         last_drop_at = time.time()
         if drops % 10 == 0:
