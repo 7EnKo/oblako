@@ -313,21 +313,26 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        от этого лента и уезжала. */
     getItemKey: (i) => { const m = messages[i]; return (m && m.id) || ('i' + i); }
   });
+  /* Место чтения держим сами (см. holdResize): своя поправка окна на тот же
+     сдвиг давала мелкое дрожание ленты. */
+  try { $vz.shouldAdjustScrollPositionOnItemSizeChange = () => false; } catch (e) { /* необязательно */ }
   let vzCount = $state(-1), vzMargin = $state(-1), vzOn = $state(null), vzHead = $state(''), vzTail = $state('');
   /* Размер строки меряем по её же настоящей высоте: строки у нас меняются
      (разворачиваются «Размышления», подходят картинки). */
   function vmeasure(node, on) {
     let ro = null;
     const run = () => { if (!on) return; try { $vz.measureElement(node); } catch (e) { /* не мешаем показу */ } };
-    const watch = () => { if (!on || ro) return; try { ro = new ResizeObserver(run); ro.observe(node); } catch (e) { ro = null; } };
+    /* Высоту строки слушаем всегда, даже без «оконного» показа: если строка
+       над читателем подрастёт (дочитался ответ, подставились картинки), место
+       чтения надо удержать, иначе лента уедет у него из-под глаз. */
+    const watch = () => {
+      if (ro) return;
+      try { ro = new ResizeObserver(() => { run(); holdResize(); }); ro.observe(node); } catch (e) { ro = null; }
+    };
     run(); watch();
     return {
-      update(now) {
-        if (now && !on) { on = true; run(); watch(); }
-        else if (!now && on) { on = false; if (ro) { ro.disconnect(); ro = null; } }
-        else run();
-      },
-      destroy() { if (ro) ro.disconnect(); }
+      update(now) { on = !!now; run(); },
+      destroy() { if (ro) { ro.disconnect(); ro = null; } }
     };
   }
   function virtBottom() {
@@ -2450,7 +2455,16 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      стоит в окне ленты. */
   function readSpot() {
     if (!logEl) return null;
-    const id = topVisibleId();
+    /* Якорь — первая строка, которая начинается в окне ленты (или ниже).
+       Тогда строка над ней может расти вверх: её низ остаётся на месте, а
+       всё, что ниже читателя, растёт вниз. */
+    let id = '';
+    const box = logEl.getBoundingClientRect();
+    const list = logEl.querySelectorAll('.msg[data-mid]');
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].getBoundingClientRect().top >= box.top - 2) { id = list[i].getAttribute('data-mid') || ''; break; }
+    }
+    if (!id) id = topVisibleId();
     if (!id) return null;
     const el = logEl.querySelector('[data-mid="' + id + '"]');
     if (!el) return null;
@@ -2494,20 +2508,43 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* Место чтения, которое удерживаем прямо сейчас: подгрузка старых и
      переключение «оконного» показа идут вместе, и якорь у них один. */
   let pendingSpot = null;
+  /* Где читатель стоит сейчас: строка у верхнего края ленты и её место.
+     Пока строки над ней подрастают, держим её на месте — тогда то, что выше
+     читателя, растёт вверх, а то, что ниже, — вниз, как он и просил. */
+  let keepSpot = null;
+  let keepAt = 0;
+  function holdResize() {
+    if (!logEl) return;
+    const sp = pendingSpot || keepSpot;
+    if (!sp) return;
+    /* У самого низа читатель держится за низ — там своя слежка, не мешаем ей. */
+    if (stickBottom && nearLogBottom()) return;
+    /* Читатель сам листает — не мешаем ему. */
+    if (Date.now() - logUserAt < 250) return;
+    /* Свежесть места здесь уже проверена по времени, поэтому отметку ручной
+       прокрутки не сверяем — иначе одна случайная прокрутка колесом
+       навсегда закрывала бы удержание. */
+    placeSpot({ id: sp.id, off: sp.off, at: 0 });
+  }
+  function keepReading() {
+    /* Пока идёт удержание после подгрузки, место уже запомнено — не читаем
+       его заново: промежуточные поправки давали бы накопленный сдвиг. */
+    if (pendingSpot) return;
+    const now = Date.now();
+    if (now - keepAt < 80) return;
+    keepAt = now;
+    const sp = readSpot();
+    if (sp) keepSpot = sp;
+  }
 
   /* Держим строку на месте несколько раз подряд: высоты строк устаиваются не
      сразу (картинки, развёрнутые «Размышления», дочитанные ответы). */
   let spotRaf = 0;
-  /* Пока мы держим место чтения, «окно» не должно подправлять прокрутку само:
-     две поправки на один и тот же сдвиг давали мелкое дрожание ленты. */
-  function vzOwnAdjust(off) {
-    try { $vz.shouldAdjustScrollPositionOnItemSizeChange = off ? undefined : () => false; } catch (e) { /* необязательно */ }
-  }
   function settleSpot(sp) {
     if (!sp) return;
     pendingSpot = sp;
+    keepSpot = sp;
     const until = Date.now() + 1500;
-    vzOwnAdjust(false);
     placeSpot(sp);
     if (spotRaf) { try { cancelAnimationFrame(spotRaf); } catch (e) { /* необязательно */ } spotRaf = 0; }
     /* Держим строку на месте каждый кадр, пока устаиваются высоты строк.
@@ -2515,8 +2552,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        поправки по таймеру читатель видел как рывки-тряску. */
     const step = () => {
       spotRaf = 0;
-      if (pendingSpot !== sp) { vzOwnAdjust(true); return; }
-      if (Date.now() > until) { pendingSpot = null; vzOwnAdjust(true); return; }
+      if (pendingSpot !== sp) return;
+      if (Date.now() > until) { pendingSpot = null; return; }
       placeSpot(sp);
       spotRaf = requestAnimationFrame(step);
     };
@@ -2805,7 +2842,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        читателя не считаем — иначе удержание низа гасло, и вид застревал на
        старом сообщении. */
     if (Date.now() - logOpenAt < 2500 && (Date.now() - logUserAt) > 1500 && !answerGoing()) {
-      stickBottom = true; holdBottomNow(); logLastTop = top; logLastH = h; logUpAcc = 0; return;
+      stickBottom = true; holdBottomNow(); logLastTop = top; logLastH = h; logUpAcc = 0; keepReading(); return;
     }
     const up = logLastTop - top;          /* движение вверх с прошлого раза */
     const grew = h - logLastH;            /* лента подросла */
@@ -2823,6 +2860,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        кнопка «Загрузить ещё», и порцию подаёт она. Прокрутка только ведёт
        учёт движения — удержание низа работает как раньше. */
     logLastTop = top; logLastH = h;
+    keepReading();
   }
 
   async function removeDialog(id, ev) {
@@ -8034,7 +8072,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      переставиться, и заново снятое место было бы уже сдвинутым. */
   async function switchVirt(want) {
     if (want === vOn) return;
-    const sp = pendingSpot || readSpot();
+    const sp = pendingSpot || keepSpot || readSpot();
     vOn = want;
     if (!sp) return;
     await tick();
