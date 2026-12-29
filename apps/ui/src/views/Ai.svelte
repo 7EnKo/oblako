@@ -306,7 +306,12 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     getScrollElement: () => logEl,
     estimateSize: () => 260,
     overscan: 6,
-    scrollMargin: 0
+    scrollMargin: 0,
+    /* Строку узнаём по её собственному номеру, а не по месту в списке:
+       когда сверху встают старшие строки, номера мест сдвигаются, и мерки
+       высот, записанные по номеру места, оказывались бы у чужих строк —
+       от этого лента и уезжала. */
+    getItemKey: (i) => { const m = messages[i]; return (m && m.id) || ('i' + i); }
   });
   let vzCount = $state(-1), vzMargin = $state(-1), vzOn = $state(null), vzHead = $state(''), vzTail = $state('');
   /* Размер строки меряем по её же настоящей высоте: строки у нас меняются
@@ -2027,7 +2032,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       if (missing.length) await fillAnswers(missing);
       await tick();
       storeMsgs(d, messages);
-      if (atBottom) scrollDown();
+      if (atBottom && !answerGoing()) scrollDown();
     } catch (e) { /* не вышло — остаётся то, что показано */ }
   }
 
@@ -2352,7 +2357,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     logWatchEl = logEl;
     try {
       logWatch = new MutationObserver(() => {
-        if (!stickBottom) return;
+        if (!stickBottom || answerGoing()) return;
         requestAnimationFrame(holdBottomNow);
       });
       logWatch.observe(logEl, { childList: true, subtree: true, characterData: true });
@@ -2384,7 +2389,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     let n = 0;
     bottomPin = setInterval(() => {
       n++;
-      if (stickBottom) holdBottomNow();
+      if (stickBottom && !answerGoing()) holdBottomNow();
       if (n >= 8) { clearInterval(bottomPin); bottomPin = 0; }
     }, 250);
   }
@@ -2720,7 +2725,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        (подстановка сохранённого места чтения, подгрузка переписки) за уход
        читателя не считаем — иначе удержание низа гасло, и вид застревал на
        старом сообщении. */
-    if (Date.now() - logOpenAt < 2500 && (Date.now() - logUserAt) > 1500) {
+    if (Date.now() - logOpenAt < 2500 && (Date.now() - logUserAt) > 1500 && !answerGoing()) {
       stickBottom = true; holdBottomNow(); logLastTop = top; logLastH = h; logUpAcc = 0; return;
     }
     const up = logLastTop - top;          /* движение вверх с прошлого раза */
@@ -2789,6 +2794,18 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     return (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 140;
   }
 
+  /* Идёт ли сейчас ответ. Пока он пишется, вид не двигаем сами: лента
+     растёт, а место чтения остаётся там, где его оставил читатель. */
+  function answerGoing() {
+    return !!stream || !!recoverMid || !!busy;
+  }
+
+  /* Ответ закончился — отпускаем низ, чтобы вид не уехал вниз уже после
+     последнего слова ответа (и не уехал тем более через паузу). */
+  function dropBottom() {
+    stickBottom = false;
+  }
+
   function patch(id, fn, stick) {
     const toBottom = stick === undefined ? stickBottom : !!stick;
     messages = messages.map((m) => {
@@ -2801,7 +2818,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       if (wasLive && !isLiveMsg(upd) && !Number(upd.answerTime || 0) && !upd.endedAt) upd.endedAt = Date.now();
       return upd;
     });
-    if (toBottom) scrollDown();
+    /* Пока ответ пишется, к низу не тянемся: ход генерации не должен
+       двигать ленту — читатель сам решает, где ему смотреть. */
+    if (toBottom && !answerGoing()) scrollDown();
   }
 
   function patchLast(fn, stick) {
@@ -3595,6 +3614,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       dbg('страховка:сработала');
       closeStream();
       busy = false;
+      dropBottom();
       endRecover();
       const d = liveDlg();
       unStash(currentId);
@@ -3647,6 +3667,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         dbg('тишина:привязка замолчала');
         closeStream();
         busy = false;
+        dropBottom();
         resumeRebuild = false;
         resumeBehind = false;
         resumeLen = 0;
@@ -3834,14 +3855,14 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       return String(c.text || '').length + ((c.blocks && c.blocks.length) ? c.blocks.length * 40 : 0);
     };
 
-    const take = () => { if (!own) { dbg('присмотр:беру на себя', mid); own = true; busy = true; stickBottom = true; beginRecoverLook(mid); syncCurrent(); } };
+    const take = () => { if (!own) { dbg('присмотр:беру на себя', mid); own = true; busy = true; beginRecoverLook(mid); syncCurrent(); } };
     const release = () => {
       dbg('присмотр:отпускаю', { был: own });
       endRecover();
       if (own) own = false;
       /* Живой вид и «Остановить» гасим только тогда, когда свой поток уже
          не пишет: иначе кнопка оставалась бы гореть над готовым ответом. */
-      if (!stream) { busy = false; syncCurrent(); }
+      if (!stream) { busy = false; dropBottom(); syncCurrent(); }
     };
 
     /* Наша реплика могла быть заменена версией из беседы (у неё есть номер
@@ -3915,7 +3936,6 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       streamOpenedAt = Date.now();
       tipAtRenew = tipLen();
       busy = true;
-      stickBottom = true;
       gotText = false;
       chatId = d.chatId;
       queryId = cur.queryId;
@@ -4422,6 +4442,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             else { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
           });
           busy = false;
+          dropBottom();
           endRecover();
           syncCurrent();
           return;
@@ -4433,6 +4454,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             m.note = 'Ответ ещё готовится…';
           });
           busy = false;
+          dropBottom();
           endRecover();
         }
         if (d && d.chatId) refreshNewest(d).then(() => { if (!busy) watchTail(d, true); });
@@ -4475,6 +4497,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           else { m.status = 'waiting'; m.note = 'Ответ ещё готовится…'; }
         });
         busy = false;
+        dropBottom();
         endRecover();
         /* Один раз сверяемся с беседой — это завершение своего же вопроса,
            а не присмотр: дальше ничего само не повторяется. */
@@ -4490,6 +4513,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     endRecover();
     patchLast((m) => { m.status = 'failed'; m.note = msg || 'Ответ не получился'; m.steps = closeSteps(m.steps); });
     busy = false;
+    dropBottom();
     /* Записи о незаконченном ответе не убираем: если страницу перезагрузят
        посреди ответа (а соединение при этом рушится), по ней тот же ответ
        можно добрать из беседы — вместе с вопросом и вложениями. */
@@ -5020,6 +5044,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     livePaintText = null;
     livePaintId = '';
     messages = messages.concat(um, am);
+    /* Свой вопрос — единственный случай, когда вид едет к низу сам: человек
+       только что его отправил и ждёт ответа перед глазами. Дальше, пока ответ
+       пишется, ленту не двигаем. */
+    stickBottom = true;
+    scrollDown();
     startBottomPin();
     if (!(await lockBeforeSend())) {
       /* Беседа занята: показанное убираем, написанное возвращаем на место. */
@@ -5395,6 +5424,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const ids = { chatId: chatId, queryId: queryId, messageId: messageId };
     patchLast((m) => { m.status = 'stopped'; m.steps = closeSteps(m.steps); });
     busy = false;
+    dropBottom();
     clearInflight(liveDlg());
     /* Помним в этой сессии, что ответ остановили именно мы: служба закроет
        обмен чуть позже, а страница уже не должна считать его идущим. */
@@ -7917,8 +7947,51 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     svcShow = Object.assign({}, svcShow, { [k]: !svcOpenNow(m) });
   }
 
+  /* Включаем и выключаем показ окном, не сдвигая место чтения: строка, что
+     была перед глазами, остаётся на том же месте экрана. Без этого на первой
+     же подгрузке старых (когда строк становится больше сорока) ленту
+     выбрасывало к началу беседы. */
+  async function switchVirt(want) {
+    if (want === vOn) return;
+    const id = logEl ? topVisibleId() : '';
+    const el = (id && logEl) ? logEl.querySelector('[data-mid="' + id + '"]') : null;
+    const off = el ? el.getBoundingClientRect().top - logEl.getBoundingClientRect().top : null;
+    vOn = want;
+    if (!el || off === null) return;
+    const place = () => {
+      if (!logEl) return;
+      const now = logEl.querySelector('[data-mid="' + id + '"]');
+      if (!now) return;
+      const d = now.getBoundingClientRect().top - logEl.getBoundingClientRect().top - off;
+      if (Math.abs(d) > 0.5) logEl.scrollTop += d;
+    };
+    await tick();
+    if (want) {
+      /* У окна выше видимого ещe нет своих мерок: оно считает их по средней
+         высоте. Ставим якорь туда, где ему полагается быть по этим меркам,
+         а потом поправляем по его настоящему месту на экране. */
+      const i = messages.findIndex((m) => m && m.id === id);
+      if (i >= 0) {
+        try {
+          const it = $vz.getMeasurements()[i];
+          if (it) logEl.scrollTop = Math.max(0, it.start - aboveH);
+        } catch (e) { /* необязательно */ }
+      }
+      await tick();
+      place();
+    }
+    /* Высоты строк устаиваются не сразу (картинки, развёрнутые «Размышления»),
+       поэтому место чтения подправляем ещe несколько раз. */
+    requestAnimationFrame(() => {
+      place();
+      setTimeout(place, 120);
+      setTimeout(place, 400);
+      setTimeout(place, 900);
+    });
+  }
+
   run_1(() => {
-    vOn = messages.length > 40 && !mineJump;
+    switchVirt(messages.length > 40 && !mineJump);
   });
   run_1(() => {
     const head = messages.length ? messages[0].id : '';
