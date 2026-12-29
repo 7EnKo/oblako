@@ -2209,7 +2209,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     /* Очень старый пустой ответ: служба его уже не допишет — закрываем
        спокойно, без вечных повторных загрузок. */
     const gone = pendingTail();
-    if (gone && isGone(gone)) { restTail(gone); return; }
+    if (gone && isGone(gone) && !busy && !stream) { restTail(gone); return; }
     /* Ответ пишется, а на экране только надпись «готовится»: показываем его
        живым и даём кнопку «Остановить». Дальше присмотр ведёт живой вид. */
     if (liveTakeOver(d)) return;
@@ -2231,7 +2231,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
         if (currentId !== token) return;
         if (!alive()) { restLiveView(); return; }
         const t = pendingTail();
-        if (t && isGone(t)) { restTail(t); return; }
+        if (t && isGone(t) && !busy && !stream) { restTail(t); return; }
         /* И прямо спрашиваем службу: она одна знает, живой ли ответ. */
         return askTailSvc(d).catch(() => null).then((s) => {
           if (currentId !== token) return;
@@ -2251,10 +2251,16 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      Закрываем его спокойно, с понятной подсказкой. */
   function restTail(m) {
     if (!m) return;
+    /* Ответ ведётся у нас живьём (идёт поток): закрывать его нельзя — он
+       дописывается прямо сейчас, и пометка «не сохранилась» была бы ложью.
+       Его доведёт до конца сам поток. */
+    if (busy || stream) return;
     patch(m.id, (x) => {
       if (String(x.text || '').trim() || (x.blocks && x.blocks.length)) { x.status = 'done'; x.note = ''; return; }
+      /* Слов нет — о них скажет общая пометка noteFor(); своей подсказки
+         «задайте вопрос ещё раз» этому ответу не нужно. */
       x.status = 'done';
-      x.note = 'Ответ не пришёл — задайте вопрос ещё раз, если он нужен';
+      x.note = '';
       x.steps = closeSteps(x.steps);
     }, false);
   }
@@ -2918,12 +2924,20 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
      сохранилась. Пока ответ пишется, пометку не ставим: слова ещё могут
      прийти. */
   function noAnswer(m) {
-    return !String((m || {}).text || '').trim();
+    const x = m || {};
+    if (String(x.text || '').trim()) return false;
+    if (x.blocks && x.blocks.length) return false;
+    if (x.attachments && x.attachments.length) return false;
+    return true;
   }
 
   function noteFor(m) {
     const x = m || {};
     if (x.status === 'waiting' || x.status === 'loading') return x.note || '';
+    /* Ответ ещё пишется: пометка «мысль не сохранилась» положена только
+       законченному ответу без вывода для человека, а не тому, что прямо
+       сейчас дописывается. */
+    if (liveSteps(x)) return '';
     if (noAnswer(x) && x.status !== 'stopped') {
       /* Подсказка о том, что делать, полезна: оставляем её рядом с пометкой,
          а пустые слова о том же самом не повторяем. */
