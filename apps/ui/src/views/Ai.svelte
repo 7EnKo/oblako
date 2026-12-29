@@ -694,7 +694,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
       let d = byChat(cid);
       if (!d) {
         d = { id: 'k' + cid, chatId: cid, title: info.name || 'Беседа', at: Date.now(),
-              remote: true, saved: true, restored: true, loaded: false, msgs: [] };
+              remote: true, saved: true, restored: api.wasRestored(cid), loaded: false, msgs: [] };
         dialogs = [d].concat(dialogs);
         dialogs = dialogs.slice();
       }
@@ -726,6 +726,21 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* Обновляем корзину — она приходит с нашей машины вместе с общей записью. */
   function refreshTrash() { trashList = api.trashChats(); }
 
+  /* Восстановленные беседы служба отдаёт медленнее прочих: их последнюю
+     порцию начинаем читать заранее, пока человек ещё смотрит на панель, —
+     тогда открытие идёт из готового. Заготовка живёт недолго: если беседу
+     успели дописать, свежее чтение её заменит. */
+  const tailPre = new Map();
+  function prefetchTail(chatId) {
+    const k = String(chatId || '');
+    if (!k || demo) return;
+    const had = tailPre.get(k);
+    if (had && (Date.now() - had.at) < 60000) return;
+    const size = portionSize();
+    const at = Date.now();
+    tailPre.set(k, { at: at, size: size, promise: readPage(k, 1, size, at).catch(() => null) });
+  }
+
   /* Вернуть беседу из корзины: она снова в списке и помечена как восстановленная. */
   function restoreFromTrash(chatId, title) {
     const cid = String(chatId || '');
@@ -739,6 +754,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     }
     saveChatListCopy();
     refreshTrash();
+    prefetchTail(cid);
   }
 
   /* Очистить корзину целиком по просьбе человека. */
@@ -928,7 +944,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
           return;
         }
         dialogs = dialogs.concat([{
-          id: 's' + r.chatId, chatId: r.chatId, title: r.title, at: r.at, remote: true, loaded: false, msgs: []
+          id: 's' + r.chatId, chatId: r.chatId, title: r.title, at: r.at, remote: true,
+          restored: api.wasRestored(r.chatId), loaded: false, msgs: []
         }]);
       });
       /* Из копии остаётся то, что подтвердила служба, — и то, что ещё живо по
@@ -961,25 +978,27 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
          по номеру цела. Те, что служба по этому номеру не отдаёт вовсе
          (например, номер из другого аккаунта), из своего списка убираем —
          чтобы в панели не стояла пустая беседа. */
-      const kept = api.savedChats();
-      for (const r of kept) {
-        if (!r.chatId || byChat(r.chatId)) continue;
+      /* Беседу из адреса открываем, не дожидаясь сверки остальных записей:
+         иначе вход в восстановленную беседу ждал, пока служба ответит по всем
+         сразу. */
+      tryOpenPending();
+      const kept = api.savedChats().filter((r) => r.chatId && !byChat(r.chatId));
+      /* Спрашиваем службу обо всех таких беседах разом: по одной они
+         выстраивались в долгую очередь, и панель наполнялась рывками. */
+      const keptSeen = await Promise.all(kept.map(async (r) => {
         let info = { name: '', rows: 0, reachable: false, ok: false };
         try { info = await api.savedChatInfo(r.chatId); } catch (e) { info = { name: '', rows: 0, reachable: false, ok: false }; }
         /* Беседу показываем только тогда, когда служба отвечает по ней именно
            в этом аккаунте: иначе в панели оказалась бы беседа, записанная за
-           другим аккаунтом. Заминку пережидаем: спрашиваем второй раз, прежде
-           чем убрать её с глаз (в записи она остаётся). */
-        if (!info.ok) {
-          let again = { name: '', rows: 0, reachable: false, ok: false };
-          try { again = await api.savedChatInfo(r.chatId); } catch (e) { again = { name: '', rows: 0, reachable: false, ok: false }; }
-          if (!again.ok) continue;
-          info = again;
-        }
-        dialogs = dialogs.concat([{ id: 'k' + r.chatId, chatId: r.chatId,
-          title: info.name || r.title || 'Беседа', at: r.at || 0, remote: true, saved: true,
-          restored: true, loaded: false, msgs: [] }]);
-      }
+           другим аккаунтом. Не ответила — запись остаётся до следующего раза. */
+        return { r: r, info: info };
+      }));
+      keptSeen.forEach((x) => {
+        if (!x.info.ok || byChat(x.r.chatId)) return;
+        dialogs = dialogs.concat([{ id: 'k' + x.r.chatId, chatId: x.r.chatId,
+          title: x.info.name || x.r.title || 'Беседа', at: x.r.at || 0, remote: true, saved: true,
+          restored: api.wasRestored(x.r.chatId), loaded: false, msgs: [] }]);
+      });
       dialogs = dialogs.slice();
       /* Заводим беседы, которые держим у себя всегда, если их ещё нет. */
       await seedLostChats();
@@ -989,6 +1008,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
          страницу: иначе догруженные беседы пропадали бы после перезагрузки. */
       saveChatListCopy();
       dialogs = dialogs.slice();
+      /* Восстановленные беседы читаются у службы дольше прочих — начинаем
+         читать их заранее, пока человек смотрит на панель. Немного погодя,
+         чтобы не спорить за сеть с самим списком. */
+      const preList = dialogs.filter((d) => d.restored && d.chatId).slice(0, 3);
+      if (preList.length) setTimeout(() => preList.forEach((d) => prefetchTail(d.chatId)), 400);
     } catch (e) {
       if (!demo) gate = (e && e.message) ? e.message : 'Не получилось загрузить прошлые беседы';
     } finally {
@@ -1818,8 +1842,19 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     let page = 0;
     let name = '';
     try {
-      const first = await readPage(d.chatId, 1, histStep, from);
-      if (currentId !== token) return;
+      /* Заготовка, снятая при возврате беседы из корзины: тот же размер
+         порции и свежее время — можно не ждать службу. */
+      let first = null;
+      const pre = tailPre.get(d.chatId);
+      if (pre && pre.size === histStep && (Date.now() - pre.at) < 60000) {
+        tailPre.delete(d.chatId);
+        try { first = await pre.promise; } catch (e) { first = null; }
+        if (currentId !== token) return;
+      }
+      if (!first) {
+        first = await readPage(d.chatId, 1, histStep, from);
+        if (currentId !== token) return;
+      }
       if (first && first.list && first.list.length) {
         name = first.name || '';
         rows = first.list.slice();

@@ -2072,6 +2072,16 @@ export function savedChats() {
     .sort((a, b) => b.at - a.at);
 }
 
+/* Беседа, которую человек сам вернул из корзины. Только она и помечается
+   в панели как восстановленная: беседа, пропавшая из списка службы, но живая
+   по номеру, — обычная, её просто завели заново. */
+export function wasRestored(chatId) {
+  const k = String(chatId || '');
+  if (!k) return false;
+  const st = storeLoad();
+  return !!(st.trash && st.trash[k]);
+}
+
 export function saveChatRecord(chatId, title, at) {
   const k = String(chatId || '');
   if (!k) return;
