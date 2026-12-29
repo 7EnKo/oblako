@@ -2472,7 +2472,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const now = logEl.querySelector('[data-mid="' + sp.id + '"]');
     if (now) {
       const d = now.getBoundingClientRect().top - logEl.getBoundingClientRect().top - sp.off;
-      if (Math.abs(d) > 0.5) logEl.scrollTop += d;
+      if (Math.abs(d) > 1) logEl.scrollTop += d;
       return;
     }
     /* Строки нет в разметке (окно её ещё не нарисовало) — считаем по
@@ -2498,10 +2498,16 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
   /* Держим строку на месте несколько раз подряд: высоты строк устаиваются не
      сразу (картинки, развёрнутые «Размышления», дочитанные ответы). */
   let spotRaf = 0;
+  /* Пока мы держим место чтения, «окно» не должно подправлять прокрутку само:
+     две поправки на один и тот же сдвиг давали мелкое дрожание ленты. */
+  function vzOwnAdjust(off) {
+    try { $vz.shouldAdjustScrollPositionOnItemSizeChange = off ? undefined : () => false; } catch (e) { /* необязательно */ }
+  }
   function settleSpot(sp) {
     if (!sp) return;
     pendingSpot = sp;
     const until = Date.now() + 1500;
+    vzOwnAdjust(false);
     placeSpot(sp);
     if (spotRaf) { try { cancelAnimationFrame(spotRaf); } catch (e) { /* необязательно */ } spotRaf = 0; }
     /* Держим строку на месте каждый кадр, пока устаиваются высоты строк.
@@ -2509,8 +2515,8 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
        поправки по таймеру читатель видел как рывки-тряску. */
     const step = () => {
       spotRaf = 0;
-      if (pendingSpot !== sp) return;
-      if (Date.now() > until) { pendingSpot = null; return; }
+      if (pendingSpot !== sp) { vzOwnAdjust(true); return; }
+      if (Date.now() > until) { pendingSpot = null; vzOwnAdjust(true); return; }
       placeSpot(sp);
       spotRaf = requestAnimationFrame(step);
     };
