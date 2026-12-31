@@ -424,6 +424,7 @@ def quotas_now(d=None):
 
 GOLD_BIN = '/usr/local/bin/tb-gold.py'
 GOLD_AUTO = '/etc/nginx/tb-gold-auto.json'
+GOLD_DAILY = '/etc/nginx/tb-gold-daily.json'
 GOLD_RUN_DIR = '/var/lib/tb-gold'
 GOLD_TTL = 60
 GOLD_CACHE = {}
@@ -448,6 +449,23 @@ def gold_auto_write(flags):
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(flags, f, ensure_ascii=False, indent=1)
     os.replace(tmp, GOLD_AUTO)
+
+
+def gold_daily_read():
+    """Автосбор заданий приложения: про кого не записано — включён."""
+    try:
+        with open(GOLD_DAILY, encoding='utf-8') as f:
+            d = json.load(f)
+        return {str(k): bool(v) for k, v in d.items()} if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def gold_daily_write(flags):
+    tmp = GOLD_DAILY + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(flags, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, GOLD_DAILY)
 
 
 def gold_running(acc_id):
@@ -479,6 +497,7 @@ def gold_info(acc_id, force=False):
             GOLD_CACHE[key] = (now, dict(out))
     out['id'] = key
     out['auto'] = gold_auto_read().get(key, False)
+    out['daily_auto'] = gold_daily_read().get(key, True)
     out['running'] = gold_running(key)
     try:
         with open(os.path.join(GOLD_RUN_DIR, 'state.json'), encoding='utf-8') as f:
@@ -489,7 +508,7 @@ def gold_info(acc_id, force=False):
     return out
 
 
-def gold_start(acc_id):
+def gold_start(acc_id, daily_only=False):
     """Запускаем сбор в отдельном ходе: страница не ждёт его конца."""
     key = str(acc_id)
     if key not in gold_accounts():
@@ -503,7 +522,10 @@ def gold_start(acc_id):
     except Exception:
         pass
     try:
-        subprocess.Popen([sys.executable, GOLD_BIN, '--account', key],
+        cmd = [sys.executable, GOLD_BIN, '--account', key]
+        if daily_only:
+            cmd.append('--daily')
+        subprocess.Popen(cmd,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception as e:
@@ -610,12 +632,30 @@ def gm_limit_write(n):
 
 
 def gm_pids():
+    # Только настоящие процессы скрипта (python ... gm_auto.py),
+    # чтобы случайные упоминания имени в чужих командных строках не считались запуском.
     try:
         p = subprocess.run(['pgrep', '-f', 'gm_auto.py'], capture_output=True,
                            text=True, timeout=5)
-        return [int(x) for x in p.stdout.split() if x.strip().isdigit()]
     except Exception:
         return []
+    out = []
+    for x in p.stdout.split():
+        if not x.strip().isdigit():
+            continue
+        pid = int(x)
+        try:
+            with open('/proc/%d/cmdline' % pid, 'rb') as f:
+                args = [a.decode('utf-8', 'replace') for a in f.read().split(b'\0') if a]
+        except Exception:
+            continue
+        if not args or not os.path.basename(args[0]).startswith('python'):
+            continue
+        if not any(a.endswith('gm_auto.py') for a in args[1:]):
+            continue
+        if pid != os.getpid():
+            out.append(pid)
+    return out
 
 
 GM_SHOT_LOCK = threading.Lock()
@@ -899,6 +939,37 @@ def gm_start():
     return True, ''
 
 
+def gm_manual(kind):
+    """Ручное действие на эмуляторе: перезапуск приложения или открытие игры.
+    Тот же ход, что автоматика делает при рекламе и сбое, только по нажатию
+    из панели: заново открытая беседа с заданием снова даёт бесплатную попытку."""
+    if kind not in ('restart', 'game', 'resume'):
+        return False, 'неизвестное действие'
+    if not os.path.exists(GM_SCRIPT):
+        return False, 'скрипт автоматизации не установлен'
+    # Одно действие за раз: пока идёт прошлое, второе не запускаем.
+    try:
+        with open('/var/lib/tb-gold/gm_manual.json', encoding='utf-8') as f:
+            d = json.load(f)
+        if time.time() - float(d.get('ts') or 0) < 60:
+            return False, 'действие уже идёт — подождите'
+    except Exception:
+        pass
+    try:
+        env = dict(os.environ)
+        env['HOME'] = '/var/lib/tb-gold'
+        env['ANDROID_USER_HOME'] = '/var/lib/tb-gold/.android'
+        env['PATH'] = '/usr/local/bin:/usr/bin:/bin:' + (env.get('PATH') or '')
+        os.makedirs('/var/lib/tb-gold/.android', exist_ok=True)
+        with open(GM_LOG, 'a') as lf:
+            subprocess.Popen([GM_BIN, GM_SCRIPT, '--' + kind], stdin=subprocess.DEVNULL,
+                             stdout=lf, stderr=subprocess.STDOUT, env=env,
+                             start_new_session=True)
+    except Exception as e:
+        return False, 'не удалось запустить: %s' % str(e)[:120]
+    return True, ''
+
+
 def gm_stop():
     pids = gm_pids()
     if not pids:
@@ -1057,9 +1128,11 @@ class Handler(BaseHTTPRequestHandler):
         data = self._body()
         # Любой меняющий состояние запрос принимаем только со своей страницы.
         if path in ('/add', '/active', '/rename', '/remove', '/gold/run', '/gold/auto',
+                    '/gold/daily', '/gold/dailyrun',
                     '/gemmerge/start', '/gemmerge/stop', '/gemmerge/mode', '/gemmerge/limit',
                     '/gemmerge/auto',
-                    '/gemmerge/tap', '/gemmerge/swipe', '/gemmerge/key', '/gemmerge/text') and not _same_origin(self):
+                    '/gemmerge/tap', '/gemmerge/swipe', '/gemmerge/key', '/gemmerge/text',
+                    '/gemmerge/restart', '/gemmerge/game') and not _same_origin(self):
             self._send(403, {'ok': False, 'error': 'запрос отклонён: не удалось подтвердить источник'})
             return
         with LOCK:
@@ -1109,6 +1182,20 @@ class Handler(BaseHTTPRequestHandler):
                 flags[acc] = bool(data.get('on'))
                 gold_auto_write(flags)
                 self._send(200, {'ok': True, 'auto': flags[acc]})
+            elif path == '/gold/daily':
+                acc = str(data.get('acc') or '').strip() or str(load().get('active') or '')
+                if acc not in gold_accounts():
+                    self._send(400, {'ok': False, 'error': 'аккаунт не найден'})
+                    return
+                flags = gold_daily_read()
+                flags[acc] = bool(data.get('on'))
+                gold_daily_write(flags)
+                self._send(200, {'ok': True, 'daily': flags[acc]})
+            elif path == '/gold/dailyrun':
+                acc = str(data.get('acc') or '').strip() or str(load().get('active') or '')
+                ok, err = gold_start(acc, daily_only=True)
+                GOLD_CACHE.pop(acc, None)
+                self._send(200 if ok else 400, {'ok': ok, 'note': err, 'error': '' if ok else err})
             elif path == '/gemmerge/start':
                 gm_flags_write(True, True)
                 ok, err = gm_start()
@@ -1134,6 +1221,9 @@ class Handler(BaseHTTPRequestHandler):
                     ok, err = gm_stop()
                 self._send(200 if ok else 400,
                            {'ok': ok, 'error': '' if ok else err, 'flags': cur})
+            elif path in ('/gemmerge/restart', '/gemmerge/game'):
+                ok, err = gm_manual(path.rsplit('/', 1)[-1])
+                self._send(200 if ok else 400, {'ok': ok, 'note': err, 'error': '' if ok else err})
             elif path == '/gemmerge/limit':
                 try:
                     n = int(data.get('limit'))
