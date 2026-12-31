@@ -55,6 +55,16 @@ export function setAuto(on, acc) {
   return act('/gold/auto', { acc: accId(acc), on: !!on });
 }
 
+/* Задания приложения (Vault, загрузка файлов, TeraTV, просмотр видео и т.д.) —
+   свой отдельный выключатель автосбора и свой отдельный запуск «только их». */
+export function setDaily(on, acc) {
+  return act('/gold/daily', { acc: accId(acc), on: !!on });
+}
+
+export function runDaily(acc) {
+  return act('/gold/dailyrun', { acc: accId(acc) });
+}
+
 /* Автоматизация игры Gem Merge на эмуляторе: состояние, запуск, остановка. */
 export async function gemStatus() {
   const res = await fetch('/tbaccounts/gemmerge', {
@@ -72,6 +82,18 @@ export function gemStart() {
 
 export function gemStop() {
   return act('/gemmerge/stop', {});
+}
+
+/* Ручной перезапуск приложения на эмуляторе: то же, что автоматика делает
+   при рекламе и сбое. Приложение открывается заново на списке заданий, и
+   бесплатная попытка снова доступна. */
+export function gemRestart() {
+  return act('/gemmerge/restart', {});
+}
+
+/* Ручной запуск игры из списка заданий (нажимает Play у Gem Merge). */
+export function gemOpen() {
+  return act('/gemmerge/game', {});
 }
 
 /* Два независимых выключателя: прохождение уровней и запуск новых партий.

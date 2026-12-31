@@ -18,6 +18,7 @@
   let busy = $state(false);
   let runBusy = $state(false);
   let autoBusy = $state(false);
+  let dailyBusy = $state(false);
   let note = $state('');
   let timer = null;
   let ticks = 0;
@@ -112,6 +113,36 @@
     autoBusy = false;
   }
 
+  /* Задания приложения (Vault, загрузка, TeraTV, просмотр видео) — отдельно:
+     свой выключатель автосбора и свой запуск только этих заданий. */
+  async function toggleDaily() {
+    if (!st || dailyBusy || demo) return;
+    dailyBusy = true;
+    note = '';
+    try {
+      const r = await gold.setDaily(!st.daily_auto);
+      st = Object.assign({}, st, { daily_auto: !!r.daily });
+    } catch (e) {
+      note = (e && e.message) || 'Не удалось переключить задания приложения.';
+    }
+    dailyBusy = false;
+  }
+
+  async function collectDaily() {
+    if (runBusy || demo) return;
+    runBusy = true;
+    note = '';
+    try {
+      const r = await gold.runDaily();
+      note = (r && r.note) || '';
+      st = Object.assign({}, st, { running: true });
+      watch();
+    } catch (e) {
+      runBusy = false;
+      note = (e && e.message) || 'Не удалось запустить сбор заданий приложения.';
+    }
+  }
+
   function when(ts) {
     if (!ts) return '';
     try {
@@ -124,6 +155,15 @@
 
   /* Дневной предел партий исчерпан: платформа платит по 1 Gold за уровень. */
   let gemDailyFull = $derived(!!(gem && gem.daily && (gem.daily.cut || (gem.daily.games || 0) >= (gem.limit || 11))));
+
+  /* Итог ручного действия (перезапуск приложения, запуск игры): автоматика
+     в этот момент стоит, поэтому её обычную строку состояния не показывают. */
+  let gemManualNote = $derived(
+    gem && !gem.running && gem.state && gem.state.status
+      && (Date.now() / 1000 - Number(gem.state.ts || 0)) < 600
+      && /вручную|перезапущ|не найден|не открылась/i.test(gem.state.status)
+      ? gem.state.status : ''
+  );
 
   /* Состояние Gem Merge спрашиваем раз в пять секунд: идёт ли прогон,
      счёт, уровень, сколько камней на поле и хвост журнала. */
@@ -155,6 +195,23 @@
       await loadGem();
     } catch (e) {
       gemNote = (e && e.message) || 'Не удалось переключить режим.';
+    }
+    gemBusy = false;
+  }
+
+  /* Ручной перезапуск приложения и запуск игры: то же самое, что автоматика
+     делает при рекламе и сбое. Заново открытая беседа с заданием снова даёт
+     бесплатную попытку — без покупки за 9 Gold. */
+  async function gemManual(kind) {
+    if (gemBusy) return;
+    gemBusy = true;
+    gemNote = '';
+    try {
+      if (kind === 'restart') await gold.gemRestart();
+      else await gold.gemOpen();
+      await loadGem();
+    } catch (e) {
+      gemNote = (e && e.message) || 'Не удалось выполнить действие на эмуляторе.';
     }
     gemBusy = false;
   }
@@ -299,6 +356,12 @@
       <button class="chip" class:on={st.auto} onclick={toggleAuto} disabled={autoBusy}>
         Автосбор: {st.auto ? 'включён' : 'выключен'}
       </button>
+      <button class="chip" class:on={st.daily_auto} onclick={toggleDaily} disabled={dailyBusy}>
+        Задания приложения: {st.daily_auto ? 'вкл' : 'выкл'}
+      </button>
+      <button class="chip" onclick={collectDaily} disabled={runBusy || st.running || busy}>
+        Собрать задания приложения
+      </button>
     </div>
 
     <div class="gold-last">
@@ -318,6 +381,7 @@
         <span class="gl-dim">Сбор ещё не запускался</span>
       {/if}
       {#if st.auto}<span class="gl-dim">· автосбор идёт каждые 6 часов</span>{/if}
+      {#if st.daily_auto}<span class="gl-dim">· задания приложения тоже собираются каждые 6 часов</span>{/if}
     </div>
 
     {#if note}<div class="gold-note">{note}</div>{/if}
@@ -331,6 +395,7 @@
       <span class="gm-status">
         {#if !gem}Спрашиваем состояние…
         {:else if gem.running}{(gem.state && gem.state.status) || 'идёт'}
+        {:else if gemManualNote}{gemManualNote}
         {:else if gemDailyFull}дневной предел — до завтра
         {:else}остановлено{/if}
       </span>
@@ -376,6 +441,18 @@
         {/each}
       </div>
     {/if}
+
+    <div class="gm-modes">
+      <span class="gm-modes-cap">Вручную:</span>
+      <button class="chip" onclick={() => gemManual('restart')} disabled={gemBusy}>Перезапустить приложение</button>
+      <button class="chip" onclick={() => gemManual('game')} disabled={gemBusy}>Открыть игру</button>
+    </div>
+    <div class="gm-manual-note">
+      Перезапуск приложения делает то же, что автоматика при рекламе: TeraBox открывается заново
+      на списке заданий, и бесплатная попытка снова доступна — без покупки за 9 Gold.
+      «Открыть игру» нажимает Play у Gem Merge; если список заданий не открыт, приложение
+      перезапустится само. Действие занимает около полуминуты.
+    </div>
 
     {#if gemNote}<div class="gold-note">{gemNote}</div>{/if}
 
@@ -446,7 +523,7 @@
 
   {#if appOnly.length}
     <div class="g-note">
-      Через веб не выполнить — только в приложении:
+      Видны только в приложении и собираются отдельным шагом «Задания приложения»:
       {#each appOnly as t, i (t.id)}{i ? ', ' : ''}{t.title} (+{t.reward}){/each}.
     </div>
   {/if}
@@ -578,6 +655,7 @@
     white-space: pre;
   }
   .gm-hint { font-size: 12px; color: var(--muted); margin-top: 12px; line-height: 1.5; }
+  .gm-manual-note { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
   .gm-modes { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
   .gm-modes-cap { font-size: 12px; color: var(--muted); }
   .gm-daily { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
