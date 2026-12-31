@@ -3537,6 +3537,13 @@ function stepPayload(frame) {
     try { r = JSON.parse(s); } catch (e) { return null; }
   }
   if (!r || typeof r !== 'object' || typeof r.type !== 'string') return null;
+  /* Общий снимок ответа приходит без имени вида: в нём сразу все части
+     ответа, в том числе счёт токенов. Даём ему своё имя, иначе он теряется
+     по дороге. */
+  if (!r.type) {
+    if (!Array.isArray(r.output)) return null;
+    r.type = 'answer_snapshot';
+  }
   return r;
 }
 
@@ -3586,6 +3593,75 @@ function textPiece(x) {
     if (typeof v === 'string' && v) return v;
   }
   return '';
+}
+
+/* Счёт токенов по уже готовому ответу. Служба отдаёт его в общем снимке
+   ответа, а снимок можно получить, попросив поток по возврату к этому
+   ответу — даже если ответ закончился давно. Читаем поток ровно до снимка
+   и сразу закрываем: сам ответ нам не нужен. */
+export async function aiUsage(o) {
+  if (demoToggle) return null;
+  const ids = o || {};
+  if (!ids.chatId || !ids.messageId) return null;
+  const ctrl = new AbortController();
+  const stop = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 20000);
+  const body = {
+    messages: [{ role: 'user', content: '', attachments: [] }],
+    is_first: false,
+    is_rechat: false,
+    chat_id: ids.chatId,
+    chat_scene: 0,
+    is_resume: true,
+    query_id: ids.queryId || '',
+    id: ids.messageId
+  };
+  try {
+    const res = await fetch('/ai/proxy/agent/stream?' + enc({ language: 'ru', client_source: 1, clienttype: 0 }), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal
+    });
+    if (!res.ok || !res.body) return null;
+    const rd = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    const take = (rr) => {
+      if (!rr || typeof rr !== 'object') return null;
+      const items = Array.isArray(rr.output) ? rr.output : [rr];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const m = it && it.metadata;
+        if (it && String(it.type) === 'token_stat' && m && m.usage) {
+          return { usage: m.usage, model: m.model || '' };
+        }
+      }
+      return null;
+    };
+    for (;;) {
+      const part = await rd.read();
+      if (part.done) break;
+      buf += dec.decode(part.value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (line.indexOf('data:') !== 0) continue;
+        let j;
+        try { j = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+        if (!j || j.event !== 'generating') continue;
+        const r = (j.data && j.data.result) || '';
+        if (!r) continue;
+        let rr;
+        try { rr = JSON.parse(r); } catch (e) { continue; }
+        const got = take(rr);
+        if (got) { try { ctrl.abort(); } catch (e) {} return got; }
+      }
+    }
+  } catch (e) { /* поток закрылся — не беда */ }
+  clearTimeout(stop);
+  return null;
 }
 
 /* Остановить ответ. Как в официальном клиенте: об остановке сообщаем самой

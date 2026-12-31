@@ -26,6 +26,7 @@
   import { chatPick, startPickForChat, takePickForChat } from '../lib/chatpick.js';
   import { saveName, startDownload } from '../lib/savefile.js';
   import { chatNav, msgNav, titleFrom, when, wipeSnapshots } from '../lib/store.js';
+  import { cnyRub, cnyRubKnown } from '../lib/rate.js';
   import { stepTick, stepTitle, stepAlt, slimSteps, ruPhrase, addAnswerEvents, deriveAnswer, eventKey, contentKey } from '../lib/aiSteps.js';
   import { esc, docKind, isCodeName, codeLang, renderCodeFile, renderMarkdown, renderDocx, DOCX_STYLE_MAP, tidy,
     docxTablePlan, docxLayoutPlan, decorateDocx, docxWarn, docHasRevisions,
@@ -3082,7 +3083,53 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     /* Живой ответ: текст берём из того же разбора, что и блоки, — тогда
        места блоков и текст не разъезжаются (из-за этого текст и рвался). */
     if (live && d.text) x.text = d.text;
+    /* У готового ответа счёта токенов может не оказаться в его файле
+       (прерванный или очень старый ответ) — спросим у службы потоком. */
+    if (!live && !(d.steps && d.steps.tok)) queueTokens(x);
     return true;
+  }
+
+  /* ---------- счёт токенов у готового ответа ----------
+     Служба отдаёт счёт в общем снимке ответа; снимок приходит и в файле
+     ответа, и в потоке по возврату к этому ответу. Если в файле его нет —
+     просим поток один раз и кладём счёт в те же события, откуда строится
+     лента шагов. */
+  const tokTried = new Set();
+  const tokWait = [];
+  let tokTimer = 0;
+  function queueTokens(x) {
+    if (!x || !x.queryId || !x.messageId) return;
+    const key = String(x.queryId) + '|' + String(x.messageId);
+    if (tokTried.has(key)) return;
+    tokTried.add(key);
+    tokWait.push({ key: key, id: x.id, chatId: chatId, queryId: x.queryId, messageId: x.messageId });
+    if (tokTimer) return;
+    tokTimer = setTimeout(runTokens, 400);
+  }
+  async function runTokens() {
+    if (tokTimer) { clearTimeout(tokTimer); tokTimer = 0; }
+    const batch = tokWait.splice(0, tokWait.length);
+    for (let i = 0; i < batch.length; i++) {
+      const q = batch[i];
+      if (!q.chatId) continue;
+      /* Смотрим, что с сообщением сейчас: пока ответ пишется или счёт уже
+         пришёл из файла, спрашивать службу незачем. */
+      const cur = messages.filter((z) => z.id === q.id)[0];
+      if (!cur || isLiveMsg(cur) || (cur.steps && cur.steps.tok)) continue;
+      let got = null;
+      try { got = await api.aiUsage({ chatId: q.chatId, queryId: q.queryId, messageId: q.messageId }); } catch (e) { got = null; }
+      if (!got || !got.usage) continue;
+      patch(q.id, (y) => {
+        if (!Array.isArray(y.events)) y.events = [];
+        /* Счёт кладём отдельным событием с особым номером — тем же путём,
+           каким он приходит от службы. */
+        const ev = { type: 'token_stat', object: 'message', status: 'completed',
+          sequence_number: 900000001, metadata: { usage: got.usage, model: got.model || '' } };
+        addAnswerEvents(y.events, [ev]);
+        const d2 = deriveAnswer(y.events, { live: false });
+        y.steps = d2.steps;
+      }, false);
+    }
   }
 
   function putEvents(mid, list, live, force) {
@@ -3363,6 +3410,76 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     if (n >= 10) return Math.round(n) + ' с';
     if (n >= 0.1) return n.toFixed(1) + ' с';
     return 'меньше 0,1 с';
+  }
+
+  /* Счёт токенов за ответ — по нему видно и объём ответа, и сколько
+     модель размышляла. Служба присылает его вместе с итогом по реплике. */
+  function fmtTok(v) {
+    return String(Math.round(Number(v) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  }
+  function tokLine(t) {
+    const all = Number(t && t.t) || 0;
+    if (!all) return '';
+    const r = Number(t && t.r) || 0;
+    return fmtTok(all) + ' ' + wordTokens(all) + (r > 0 ? ' · размышление ' + fmtTok(r) : '');
+  }
+  function wordTokens(n) {
+    const a = Math.abs(Number(n) || 0) % 100;
+    const b = a % 10;
+    if (a > 10 && a < 20) return 'токенов';
+    if (b === 1) return 'токен';
+    if (b >= 2 && b <= 4) return 'токена';
+    return 'токенов';
+  }
+  function tokTitle(t, atMs, rate) {
+    const p = Number(t.p) || 0;
+    const k = Number(t.k) || 0;
+    const parts = ['вопрос ' + fmtTok(p)];
+    if (k > 0) parts.push('из них в кэше ' + fmtTok(k) + ' (' + Math.round(k / Math.max(1, p) * 100) + '%)');
+    parts.push('ответ ' + fmtTok(t.c));
+    if (Number(t.r) > 0) parts.push('размышление ' + fmtTok(t.r));
+    if (Number(t.n) > 1) parts.push('кругов ' + t.n);
+    parts.push('по прайсу ' + tokCost(t, atMs, rate));
+    if (t.m) parts.push('модель ' + t.m);
+    return parts.join(' · ');
+  }
+  /* Оценка стоимости по прайсу провайдера (元 за миллион токенов): обычный
+     вход, попадание в кэш и выход — от самого дешёвого тарифа к самому дорогому. */
+  /* Когда ответ закончился — по этому времени и видно, попал ли он в пик
+     (у службы answer_time в секундах). */
+  function answerAtOf(m) {
+    const a = Number((m && m.answerTime) || 0);
+    if (a > 0) return a * 1000;
+    if (m && Number(m.endedAt || 0) > 0) return Number(m.endedAt);
+    return Number((m && m.created) || 0);
+  }
+  /* Пик у провайдера — рабочие дни, 09:00–12:00 и 14:00–18:00 по Пекину
+     (UTC+8), в остальное время и в выходные — вне пика. Учитывается время
+     завершения ответа. Китайские праздники не учитываем — их календаря нет. */
+  function isPeak(atMs) {
+    const at = Number(atMs) || 0;
+    if (!at) return null;
+    const d = new Date(at + 8 * 3600 * 1000);
+    const wd = d.getUTCDay();              /* 0 — воскресенье */
+    if (wd === 0 || wd === 6) return false;
+    const h = d.getUTCHours();
+    return (h >= 9 && h < 12) || (h >= 14 && h < 18);
+  }
+  function tokCost(t, atMs, rate) {
+    const p = Number(t.p) || 0, k = Math.min(p, Number(t.k) || 0), c = Number(t.c) || 0;
+    const unc = Math.max(0, p - k);
+    const idle = (unc * 1.00 + k * 0.02 + c * 4.00) / 1e6;
+    const peak = (unc * 2.00 + k * 0.04 + c * 8.00) / 1e6;
+    const money = (v) => (v >= 0.1 ? v.toFixed(2) : v.toFixed(3)).replace('.', ',') + ' 元';
+    /* Пересчёт в рубли — только для подсказки; курс узнаём у сервера. */
+    const r = Number(rate) || 0;
+    /* Рубли считаем от той же суммы, что и показана в юанях, — иначе
+       округление в выводе даёт расхождение вроде «0,008 元 ≈ 0,09 ₽». */
+    const shown = (v) => (v >= 0.1 ? Math.round(v * 100) / 100 : Math.round(v * 1000) / 1000);
+    const rubOf = (v) => (shown(v) * r).toFixed(shown(v) * r >= 10 ? 1 : 2).replace('.', ',') + ' ₽';
+    const pk = isPeak(atMs);
+    if (pk === null) return money(idle) + '–' + money(peak) + (r > 0 ? ' ≈ ' + rubOf(idle) + '–' + rubOf(peak) : '');
+    return (pk ? money(peak) + ' (пик)' : money(idle) + ' (вне пика)') + (r > 0 ? ' ≈ ' + rubOf(pk ? peak : idle) : '');
   }
 
   /* Последний блок ленты — тот, что доходит до конца ответа. Только по нему
@@ -7751,6 +7868,11 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
     const t = setTimeout(checkBuild, 2500);
     return () => { clearInterval(h); clearTimeout(t); };
   });
+  /* Курс юаня к рублю для показа стоимости ответа в рублях. */
+  let cnyRubRate = cnyRubKnown();
+  onMount(() => {
+    cnyRub().then((v) => { if (v > 0) cnyRubRate = v; }).catch(() => {});
+  });
 
   const PARTIAL_KEY = 'tb.ai.showMessages';
   let partialLoad = $state(true);
@@ -8778,6 +8900,9 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
                       {#if isLiveMsg(m)}{'идёт '}{:else}{'за '}{/if}{fmtSpan(msgSpan(m))}
                     </span>
                   {/if}
+                  {#if m.role === 'ai' && m.steps && m.steps.tok && tokLine(m.steps.tok)}
+                    <span class="mt-tok" title={tokTitle(m.steps.tok, answerAtOf(m), cnyRubRate)}>{tokLine(m.steps.tok)}</span>
+                  {/if}
                 </div>
               {/if}
               <div class="acts">
@@ -9003,7 +9128,7 @@ import { looksPacked, gzToZip, tarToZip } from '../lib/repack.js';
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="#fff" stroke-width="1.3" stroke-linecap="round"></path></svg>
           </button>
   {/snippet}
-      <div class="pv-body" class:jr-fill={pvRun && pvCanRun} class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length }) && !pvFillNow} class:fill={pvFillNow} bind:this={pvBody}
+      <div class="pv-body" class:jr-fill={pvRun && pvCanRun} class:center={centerBody({ busy: pv.busy, note: pvNote, single: pv.kind !== 'file', list: pvEntries.length }) && !pvFillNow && pv.kind !== 'pdf'} class:fill={pvFillNow} bind:this={pvBody}
            onscroll={pvScroll} onwheel={pvTouched} ontouchstart={pvTouched} onpointerdown={pvTouched}>
         {#if pv.kind === 'file'}
           {#if pv.busy}

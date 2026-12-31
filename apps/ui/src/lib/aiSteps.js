@@ -73,7 +73,7 @@ function hostOf(u) {
 }
 
 export function newSteps() {
-  return { parts: [], title: '', chatTitle: '', active: false, done: false, secs: 0, tools: 0, toolBreak: {}, open: null };
+  return { parts: [], title: '', chatTitle: '', active: false, done: false, secs: 0, tools: 0, toolBreak: {}, tok: null, open: null };
 }
 
 /* Пустая ли лента (чтобы не показывать пустую плашку). */
@@ -241,6 +241,7 @@ function cloneState(st) {
     secs: num(st.secs),
     tools: num(st.tools),
     toolBreak: Object.assign({}, st.toolBreak || {}),
+    tok: st.tok ? Object.assign({}, st.tok) : null,
     open: st.open || null
   };
 }
@@ -608,6 +609,39 @@ function applyStep(st, p, ctx) {
       if (ts && typeof ts === 'object') st.toolBreak = ts;
     } catch (e) { /* оставим как было */ }
     return st;
+  }
+
+  /* Счёт токенов за ответ: сколько ушло на вопрос, на ответ и на
+     размышление. Служба присылает его по каждому кругу (с обращением к
+     инструменту кругов бывает несколько) — складываем всё вместе. Лежит он
+     либо отдельным событием, либо частью общего события ответа. */
+  if (type === 'token_stat' || Array.isArray(p.output)) {
+    const add = (it) => {
+      const m = (it && it.metadata && typeof it.metadata === 'object') ? it.metadata : null;
+      if (!m) return false;
+      const u = (m.usage && typeof m.usage === 'object') ? m.usage : null;
+      if (!u) return false;
+      const det = (u.completion_tokens_details && typeof u.completion_tokens_details === 'object') ? u.completion_tokens_details : {};
+      const pdet = (u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object') ? u.prompt_tokens_details : {};
+      const t = st.tok ? Object.assign({}, st.tok) : { p: 0, c: 0, r: 0, t: 0, n: 0, k: 0, m: '' };
+      const p = num(u.prompt_tokens);
+      const c = num(u.completion_tokens);
+      t.p += p;
+      t.c += c;
+      t.r += num(det.reasoning_tokens);
+      /* Часть вопроса, которая уже лежала в кэше: служба считает её по
+         отдельной, гораздо меньшей цене. */
+      t.k += num(pdet.cached_tokens);
+      t.t += num(u.total_tokens) || (p + c);
+      t.n += 1;
+      if (m.model) t.m = str(m.model).slice(0, 80);
+      st.tok = t;
+      return true;
+    };
+    let got = false;
+    if (type === 'token_stat') got = add(p) || got;
+    (p.output || []).forEach((it) => { if (it && String(it.type) === 'token_stat') got = add(it) || got; });
+    if (type === 'token_stat') return st;
   }
 
   /* Тема беседы, как её назвал сам сервис. */
@@ -1140,6 +1174,14 @@ function slimItem(s) {
 
 function hasList(v) { return Array.isArray(v) && v.length > 0; }
 
+/* Счёт токенов в сохранённом виде: только числа и название модели. */
+function slimTok(t) {
+  if (!t || typeof t !== 'object') return null;
+  const o = { p: num(t.p) | 0, c: num(t.c) | 0, r: num(t.r) | 0, t: num(t.t) | 0, n: num(t.n) | 0, k: num(t.k) | 0 };
+  if (t.m) o.m = str(t.m).slice(0, 80);
+  return (o.t || o.p || o.c) ? o : null;
+}
+
 export function slimSteps(st) {
   if (!st) return null;
   const brk = {};
@@ -1153,6 +1195,7 @@ export function slimSteps(st) {
       secs: num(st.secs),
       tools: num(st.tools),
       toolBreak: brk,
+      tok: slimTok(st.tok),
       parts: st.parts.slice(0, 40).map((g) => ({
         at: Math.max(0, num(g.at) | 0),
         title: str(g.title).slice(0, CAP.title),
@@ -1170,6 +1213,7 @@ export function slimSteps(st) {
       secs: num(st.secs),
       tools: num(st.tools),
       toolBreak: brk,
+      tok: slimTok(st.tok),
       items: (st.items || []).slice(0, 40).map(slimItem)
     };
   }

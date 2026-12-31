@@ -384,6 +384,7 @@ select.chip{appearance:none;padding-right:26px;background-image:linear-gradient(
 .mt-at{white-space:nowrap}
 .mt-span{white-space:nowrap}
 .mt-span.live{color:var(--accent)}
+.mt-tok{white-space:nowrap;cursor:help}
 .msg:hover .acts,.acts:focus-within{opacity:1}
 .link-btn{background:none;border:0;color:var(--muted);font-size:12px;cursor:pointer;padding:0}
 .link-btn:hover{color:var(--accent)}

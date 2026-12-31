@@ -134,8 +134,11 @@ export function parseAnswer(raw) {
     const p = linePayload(line);
     if (!p) { if (!done && endMark(line)) done = true; return; }
     if (!done && isEndMark(p)) done = true;
-    /* Все содержательные события собираем: из них строится лента шагов. */
+    /* Все содержательные события собираем: из них строится лента шагов.
+       Общий снимок ответа приходит без имени вида — в нём сразу все части
+       ответа, в том числе счёт токенов; без имени он бы терялся. */
     if (typeof p.type === 'string' && p.type) payloads.push(p);
+    else if (!p.type && Array.isArray(p.output)) payloads.push(Object.assign({}, p, { type: 'answer_snapshot' }));
     if (p.type === 'text') {
       const id = (p.object === 'message' ? (p.id || p.msg_id) : (p.msg_id || p.id)) || 'text';
       const t = typeof p.text === 'string' ? p.text : '';
