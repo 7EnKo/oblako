@@ -1147,17 +1147,24 @@ class Handler(BaseHTTPRequestHandler):
                 with GM_STREAM_CV:
                     GM_STREAM_CV.wait_for(
                         lambda: GM_STREAM['seq'] != last or GM_STREAM['thread'] is None,
-                        timeout=10)
+                        timeout=1.2)
                     seq = GM_STREAM['seq']
                     data = GM_STREAM['data']
                     alive = GM_STREAM['thread'] is not None
                 if seq == last:
                     if not alive:
                         break
-                    misses += 1
-                    if misses >= 3:
-                        break
-                    continue
+                    # Экран не меняется — кодировщик новых кадров не шлёт, и поток
+                    # замирал бы. Тогда берём отдельный снимок экрана: он и
+                    # держит картинку, и не даёт соединению закрыться.
+                    snap = gm_shot()
+                    if snap and time.time() - GM_SHOT['ts'] < 20:
+                        data = snap
+                    else:
+                        misses += 1
+                        if misses >= 3:
+                            break
+                        continue
                 misses = 0
                 last = seq
                 head = (b'--gmframe\r\nContent-Type: image/jpeg\r\nContent-Length: '
