@@ -131,3 +131,21 @@ export function gemKey(key) {
 export function gemText(text) {
   return act('/gemmerge/text', { text });
 }
+
+/* Эмулятор Android целиком: состояние и перезапуск из панели.
+   Перезапуск помогает, когда после долгой работы игра начинает тормозить:
+   Android поднимается заново и освобождает память. Автоматизация игры при
+   этом останавливается, приложение на эмуляторе закрывается. */
+export async function emuStatus() {
+  const res = await fetch('/tbaccounts/emulator', {
+    credentials: 'same-origin', cache: 'no-store'
+  });
+  let d = null;
+  try { d = await res.json(); } catch (e) { d = null; }
+  if (!res.ok || !d) throw new Error('состояние эмулятора сейчас недоступно');
+  return d;
+}
+
+export function emuRestart() {
+  return act('/emulator/restart', {});
+}

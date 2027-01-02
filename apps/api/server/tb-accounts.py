@@ -982,6 +982,96 @@ def gm_stop():
     return True, ''
 
 
+# ---------- эмулятор Android: перезапуск из панели ----------
+
+EMU_UNIT = 'emu-tb'
+EMU_LOCK = threading.Lock()
+EMU = {'restarting': False, 'stage': '', 'error': '', 'ts': 0.0}
+
+
+def _emu_adb(*args, timeout=10):
+    try:
+        p = subprocess.run(['/opt/android/sdk/platform-tools/adb'] + list(args),
+                           capture_output=True, text=True, timeout=timeout, env=_adb_env())
+        return (p.stdout or '').strip(), p.returncode
+    except Exception:
+        return '', 1
+
+
+def emu_status():
+    """Что сейчас с эмулятором: служба, связь adb и загрузилась ли система."""
+    with EMU_LOCK:
+        cur = dict(EMU)
+    unit = ''
+    try:
+        p = subprocess.run(['systemctl', 'is-active', EMU_UNIT], capture_output=True,
+                           text=True, timeout=5)
+        unit = (p.stdout or '').strip()
+    except Exception:
+        pass
+    adb = _emu_adb('get-state', timeout=6)[0] or 'none'
+    booted = False
+    if adb == 'device':
+        booted = _emu_adb('shell', 'getprop', 'sys.boot_completed', timeout=8)[0] == '1'
+    return {'ok': True, 'unit': unit, 'adb': adb, 'booted': booted,
+            'restarting': cur['restarting'], 'stage': cur['stage'],
+            'error': cur['error'], 'ts': cur['ts']}
+
+
+def _emu_restart_do():
+    def stage(s, err=''):
+        with EMU_LOCK:
+            EMU['stage'] = s
+            EMU['error'] = err
+            EMU['ts'] = time.time()
+    try:
+        gm_stop()
+        stage('останавливаем эмулятор')
+        subprocess.run(['systemctl', 'stop', EMU_UNIT], capture_output=True, timeout=90)
+        subprocess.run(['pkill', '-TERM', '-f', 'qemu-system-x86_64-headless'], capture_output=True)
+        for _ in range(45):
+            if subprocess.run(['pgrep', '-f', 'qemu-system-x86_64-headless'],
+                              capture_output=True).returncode != 0:
+                break
+            time.sleep(1)
+        else:
+            subprocess.run(['pkill', '-KILL', '-f', 'qemu-system-x86_64-headless'], capture_output=True)
+            time.sleep(3)
+        stage('запускаем эмулятор')
+        p = subprocess.run(['systemctl', 'start', EMU_UNIT], capture_output=True,
+                           text=True, timeout=60)
+        if p.returncode != 0:
+            stage('ошибка запуска', (p.stderr or p.stdout or '').strip()[:200])
+            return
+        stage('ждём загрузки')
+        for _ in range(90):
+            adb = _emu_adb('get-state', timeout=6)[0]
+            if adb == 'device' and _emu_adb('shell', 'getprop', 'sys.boot_completed', timeout=8)[0] == '1':
+                stage('эмулятор перезапущен')
+                return
+            time.sleep(3)
+        stage('эмулятор не ответил', 'загрузка не завершилась за отведённое время')
+    except Exception as e:
+        stage('ошибка', str(e)[:200])
+    finally:
+        with EMU_LOCK:
+            EMU['restarting'] = False
+
+
+def emu_restart():
+    """Перезапуск эмулятора по нажатию из панели. Сама работа — в отдельном
+    потоке: ответ приходит сразу, страница следит за ходом по состоянию."""
+    with EMU_LOCK:
+        if EMU['restarting']:
+            return False, 'перезапуск уже идёт — подождите'
+        EMU['restarting'] = True
+        EMU['stage'] = 'начинаем'
+        EMU['error'] = ''
+        EMU['ts'] = time.time()
+    threading.Thread(target=_emu_restart_do, daemon=True).start()
+    return True, ''
+
+
 def _same_origin(srv):
     """Пришёл ли запрос с той же страницы, что и наш сервер.
 
@@ -1110,6 +1200,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             force = (qs.get('fresh') or [''])[0] == '1'
             self._send(200, gold_info(acc, force=force))
+        elif path == '/emulator':
+            self._send(200, emu_status())
         elif path == '/gemmerge':
             self._send(200, gm_status())
         elif path == '/gemmerge/shot':
@@ -1132,7 +1224,7 @@ class Handler(BaseHTTPRequestHandler):
                     '/gemmerge/start', '/gemmerge/stop', '/gemmerge/mode', '/gemmerge/limit',
                     '/gemmerge/auto',
                     '/gemmerge/tap', '/gemmerge/swipe', '/gemmerge/key', '/gemmerge/text',
-                    '/gemmerge/restart', '/gemmerge/game') and not _same_origin(self):
+                    '/gemmerge/restart', '/gemmerge/game', '/emulator/restart') and not _same_origin(self):
             self._send(403, {'ok': False, 'error': 'запрос отклонён: не удалось подтвердить источник'})
             return
         with LOCK:
@@ -1221,6 +1313,9 @@ class Handler(BaseHTTPRequestHandler):
                     ok, err = gm_stop()
                 self._send(200 if ok else 400,
                            {'ok': ok, 'error': '' if ok else err, 'flags': cur})
+            elif path == '/emulator/restart':
+                ok, err = emu_restart()
+                self._send(200 if ok else 400, {'ok': ok, 'error': '' if ok else err})
             elif path in ('/gemmerge/restart', '/gemmerge/game'):
                 ok, err = gm_manual(path.rsplit('/', 1)[-1])
                 self._send(200 if ok else 400, {'ok': ok, 'note': err, 'error': '' if ok else err})

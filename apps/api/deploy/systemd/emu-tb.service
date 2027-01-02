@@ -1,0 +1,20 @@
+[Unit]
+Description=Android-эмулятор tb (без окна) для игры и заданий
+After=network.target
+
+[Service]
+Type=simple
+Environment=ANDROID_SDK_ROOT=/opt/android/sdk
+Environment=ANDROID_HOME=/opt/android/sdk
+Environment=ANDROID_AVD_HOME=/root/.android/avd
+Environment=HOME=/root
+Environment=PATH=/opt/android/sdk/platform-tools:/opt/android/sdk/emulator:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/root/emu_start.sh
+StandardOutput=append:/opt/android/emu.log
+StandardError=append:/opt/android/emu.log
+KillMode=process
+Restart=no
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

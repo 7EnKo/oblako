@@ -29,6 +29,13 @@
   let gemNote = $state('');
   let gemTimer = null;
 
+  /* Эмулятор Android целиком: перезапуск из панели — когда игра начинает
+     тормозить после долгой работы. */
+  let emu = $state(null);
+  let emuBusy = $state(false);
+  let emuNote = $state('');
+  let emuTimer = null;
+
   /* Показ экрана эмулятора: по умолчанию скрыт, включается кнопкой. */
   let showScreen = $state(false);
   let live = $state(true);       /* живой поток кадров; при сбое — отдельные кадры */
@@ -170,6 +177,33 @@
   async function loadGem() {
     try { gem = await gold.gemStatus(); } catch (e) { /* попробуем ещё раз через пять секунд */ }
   }
+
+  /* Состояние эмулятора: работает ли, загружается, идёт ли перезапуск. */
+  async function loadEmu() {
+    try { emu = await gold.emuStatus(); } catch (e) { /* попробуем через пять секунд */ }
+  }
+
+  async function emuRestartNow() {
+    if (emuBusy || (emu && emu.restarting)) return;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+        && !window.confirm('Перезапустить эмулятор? Приложение и игра на нём закроются, автоматизация остановится. Загрузка занимает около минуты.')) {
+      return;
+    }
+    emuBusy = true;
+    emuNote = '';
+    try {
+      await gold.emuRestart();
+      await loadEmu();
+    } catch (e) {
+      emuNote = (e && e.message) || 'Не удалось перезапустить эмулятор.';
+    }
+    emuBusy = false;
+  }
+
+  let emuText = $derived(!emu ? ''
+    : emu.restarting ? (emu.stage || 'перезапускаем…')
+    : emu.booted ? 'работает'
+    : (emu.adb === 'device' ? 'загружается…' : 'не запущен'));
 
   async function gemFlag(which) {
     if (gemBusy || !gem) return;
@@ -315,10 +349,17 @@
     } catch (e) { return ''; }
   }
 
-  onMount(() => { load(false); loadGem(); gemTimer = setInterval(loadGem, 5000); });
+  onMount(() => {
+    load(false);
+    loadGem();
+    loadEmu();
+    gemTimer = setInterval(loadGem, 5000);
+    emuTimer = setInterval(loadEmu, 5000);
+  });
   onDestroy(() => {
     stopWatch();
     if (gemTimer) clearInterval(gemTimer);
+    if (emuTimer) clearInterval(emuTimer);
     if (shotTimer) clearInterval(shotTimer);
   });
 </script>
@@ -455,6 +496,21 @@
     </div>
 
     {#if gemNote}<div class="gold-note">{gemNote}</div>{/if}
+
+    <div class="gm-modes">
+      <span class="gm-modes-cap">Эмулятор:</span>
+      <span class="gm-ts">{emuText}</span>
+      <button class="chip" onclick={emuRestartNow} disabled={emuBusy || (emu && emu.restarting)}>
+        {emu && emu.restarting ? 'Перезапускаем…' : 'Перезапустить эмулятор'}
+      </button>
+    </div>
+    {#if emu && emu.error}<div class="gold-note">{emu.error}</div>{/if}
+    {#if emuNote}<div class="gold-note">{emuNote}</div>{/if}
+    <div class="gm-manual-note">
+      Перезапуск эмулятора полностью перезапускает Android на сервере — помогает, когда игра
+      начинает тормозить после долгой работы. Автоматизация игры при этом останавливается,
+      приложение на эмуляторе закрывается; загрузка занимает около минуты.
+    </div>
 
     <div class="gm-screentog">
       <button class="chip" onclick={toggleScreen}>{showScreen ? 'Скрыть экран' : 'Показать экран'}</button>
